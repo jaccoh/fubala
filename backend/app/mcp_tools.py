@@ -1385,6 +1385,8 @@ async def retry_story(
     per base_ref). Spec and base_ref are kept; the run is recorded as an
     operator retry. 409s from any other status, 400 on an unknown stage.
     To discard the spec, use respec_story (REST: POST /stories/{id}/re-spec).
+    A story whose last fail was a deliberate fail in its spec phase gets 409
+    ("failed in its spec phase: use respec_story") at every stage.
     After a deliberate code-stage fail, post the decision with
     add_story_note(as_feedback=true), then retry to "queued" or "executing":
     both keep spec, base_ref and the branch. A description edit alone does
@@ -1639,7 +1641,8 @@ async def create_project(
     """Create a project (workspace). executor "internal" | "headless";
     delivery "merge" | "push" (push opens a PR through pr_api_base/pr_repo; pr_web_base is the
     optional public Gitea URL used for stored PR links). forge "gitea" (default) |
-    "azure_devops" | "github" | "bitbucket" (github refuses the merge train); azure_devops needs delivery=push, pr_api_base, pr_repo as
+    "azure_devops" | "github" | "bitbucket" (github refuses the merge train); azure_devops needs
+    delivery=push, pr_api_base, pr_repo as
     "<project>/<repo>", pr_base_branch and pr_token_file, and no merge train; bitbucket
     needs the same, with pr_repo as "<workspace>/<repo>" and pr_api_base e.g.
     https://api.bitbucket.org. extra_repo_ids: \
@@ -1693,7 +1696,8 @@ async def update_project(project_id: str, fields: dict, raw: bool = False) -> st
     merge_train is on), post_merge_on_red ("alert" | "pause_landing"; null
     reads as "alert"), enabled, executor, delivery,
     pr_api_base, pr_web_base, pr_repo, pr_base_branch, pr_token_file, forge
-    ("gitea" | "azure_devops" | "github" | "bitbucket"; null or "" = gitea; github refuses the merge train),
+    ("gitea" | "azure_devops" | "github" | "bitbucket"; null or "" = gitea; github refuses the
+    merge train),
     default_gate_spec, default_gate_code, protected_globs, frozen_globs,
     regenerate_on_conflict (list of {glob, command}; null or [] clears it),
     auto_max_diff_lines, merge_train, land_job (false = this repo has no CI

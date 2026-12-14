@@ -85,6 +85,7 @@ from ..runner import (
     _land_conflict_gate,
     _land_local_merge,
     _landing_publish,
+    _latest_note_value,
     _record_landed,
     provides_of,
     queued_pickup_order,
@@ -3023,6 +3024,14 @@ def _fresh_branch_reset(story_id: str, payload: RetryBody, request: Request) -> 
     return {"old_base_ref": old_base_ref, "new_base_ref": new_base_ref}
 
 
+def _spec_phase_fail(db, story: Story) -> bool:
+    """True when the story's last failure was a deliberate fail in its spec
+    phase: only the newest `deliberate_fail` note counts."""
+    if story.status != StoryStatus.FAILED or story.fail_kind != "deliberate":
+        return False
+    return _latest_note_value(db, story.id, "deliberate_fail", {"phase": 1}) == {"phase": "spec"}
+
+
 @router.post("/{story_id}/retry", response_model=StoryOut)
 def retry_story(story_id: str, payload: RetryBody, request: Request) -> StoryOut:
     """Resume a failed/backlog/queued story at a chosen pipeline stage.
@@ -3045,6 +3054,10 @@ def retry_story(story_id: str, payload: RetryBody, request: Request) -> StoryOut
     it to spec generation (base_ref, spec history and events are kept), and
     `executing`, `ai_review` and `human_review` answer 409 naming respec_story.
 
+    A story whose last fail was a deliberate fail in its spec phase answers
+    409 at every stage ("failed in its spec phase: use respec_story"), before
+    anything is reset: it needs a fresh spec, not a coder run.
+
     Worktree liveness: a failed coder run may still hold its worktree —
     retrying to `executing`/`ai_review` reuses it on purpose, preserving
     partial work. Call /re-spec (or /discard) first to start clean.
@@ -3057,6 +3070,13 @@ def retry_story(story_id: str, payload: RetryBody, request: Request) -> StoryOut
             status_code=400,
             detail=f"stage must be one of {sorted(RETRY_STAGES)} (got {payload.stage!r})",
         )
+    with session_scope(request.app.state.engine) as db:
+        early = db.get(Story, story_id)
+        if early is not None and _spec_phase_fail(db, early):
+            raise HTTPException(
+                status_code=409,
+                detail="failed in its spec phase: use respec_story",
+            )
     fresh: dict | None = None
     if payload.fresh_branch:
         if stage not in ("queued", "executing"):

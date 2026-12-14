@@ -31,7 +31,9 @@ RUN uv --version \
  && grep -q cpython-3.15.3 /tmp/pylist \
  && rm /tmp/pylist
 WORKDIR /app/backend
-COPY backend/pyproject.toml backend/uv.lock ./
+# .python-version pins the venv to 3.14: without it uv takes the newest managed
+# interpreter (3.15.3), which has no httptools/uvloop wheels, and there is no cc
+COPY backend/pyproject.toml backend/uv.lock backend/.python-version ./
 # the coder's allowlisted `python`/`python3` commands need one on PATH
 RUN uv python install 3.12 3.14 3.15.3 && uv sync --locked --no-dev --no-install-project \
  && ln -s "$(uv python find 3.14)" /usr/local/bin/python3 \
@@ -41,6 +43,14 @@ RUN uv python install 3.12 3.14 3.15.3 && uv sync --locked --no-dev --no-install
 # 3.15.3, so stderr must not reach the file, and the grep is anchored to the exact line.
 RUN uv run --no-project --python 3.15.3 python -V > /tmp/pyver; \
     cat /tmp/pyver && grep -q '^Python 3\.15\.3$' /tmp/pyver && rm /tmp/pyver
+# the backend venv runs 3.14 (locked binary wheels for every dependency); grep decides
+RUN /app/backend/.venv/bin/python -V > /tmp/venvpyver; \
+    cat /tmp/venvpyver && grep -q '^Python 3\.14\.' /tmp/venvpyver && rm /tmp/venvpyver
+# uvicorn serves HTTP with httptools and uvloop in the venv (stub app: the real one needs a DB)
+COPY docker/uvicorn_smoke.py /tmp/uvicorn_smoke.py
+RUN /app/backend/.venv/bin/python -I /tmp/uvicorn_smoke.py && rm /tmp/uvicorn_smoke.py
+# no C toolchain in the image: a dependency without a wheel must fail loudly, not build
+RUN ! command -v cc && ! command -v gcc && ! command -v c++
 
 # Tests run inside the build: a red test means no image (house pattern, ems).
 # --reruns: CI-only stopgap for the three known timing flakes (CLAUDE.md
@@ -137,6 +147,8 @@ COPY docs/mcp-instructions.md /app/docs/mcp-instructions.md
 COPY --from=test /tests-passed /tests-passed
 COPY --from=frontend /src/frontend/dist /app/frontend/dist
 COPY docker/entrypoint.sh /usr/local/bin/fubala-entrypoint
+# the sysdeps apt layers must not have pulled a compiler either
+RUN ! command -v cc && ! command -v gcc && ! command -v c++
 USER 10003
 ENV HOME=/data/home FUBALA_HOST=0.0.0.0 FUBALA_PORT=8000 \
     FUBALA_DATABASE_PATH=/data/fubala.db UV_CACHE_DIR=/data/cache/uv \

@@ -5372,6 +5372,9 @@ class StoryRunner:
         # slot: saved status stays queued, no status events, until the gate
         # passes (_commit_pickup). Memory only.
         self._silent_pickup: set[str] = set()
+        # why the last _execute_story call returned without running, per
+        # story id: _run_coder reads it when the story is left stuck
+        self._exec_return_reason: dict[str, str] = {}
         # consecutive provider-error attempts per story id — kept apart from
         # `_backoff` because _tick pops the backoff slot at pickup, and the
         # attempt count must survive that to make max_provider_retries bind
@@ -7401,6 +7404,9 @@ class StoryRunner:
     def _devnode_wait_drop(self, story_id: str) -> None:
         self._devnode_wait_since.pop(story_id, None)
 
+    def _note_exec_return(self, story_id: str, reason: str) -> None:
+        self._exec_return_reason[story_id] = reason
+
     async def _run_coder(self, story_id: str) -> None:
         try:
             # the fallback gate (worker pod / backend-node claim) runs inside
@@ -7417,7 +7423,11 @@ class StoryRunner:
             if stuck:
                 # a silent return left the story in executing with no run: fail
                 # it instead of letting the next tick pick it up again forever
-                self._fail(story_id, "resume found no live run")
+                reason = self._exec_return_reason.pop(
+                    story_id, "_execute_story returned without a recorded reason"
+                )
+                log.warning("story %s: _execute_story returned without a run: %s", story_id, reason)
+                self._fail(story_id, f"resume found no live run: {reason}")
         except _HeadlessRequeued:
             # already requeued with backoff by the headless path; nothing
             # further may run for this attempt
@@ -7430,6 +7440,7 @@ class StoryRunner:
             log.exception("story %s crashed the coder", story_id)
             self._fail(story_id, f"{type(e).__name__}: {e}")
         finally:
+            self._exec_return_reason.pop(story_id, None)
             self._discard_run(story_id)
 
     def _watchdog_drain(self) -> None:
@@ -9902,6 +9913,7 @@ class StoryRunner:
                 story.status == StoryStatus.EXECUTING
                 or (story.status == StoryStatus.QUEUED and story_id in self._silent_pickup)
             ):
+                self._note_exec_return(story_id, "entry status guard")
                 return
             no_spec = not _has_spec(story)
             # per-story budget override (set at the spec gate): a big story's
@@ -9913,6 +9925,7 @@ class StoryRunner:
             project_id = story.project_id
         if no_spec:
             self._fail(story_id, "no spec: run respec_story")
+            self._note_exec_return(story_id, "no spec")
             return
         # no session across the git awaits below (pool exhaustion, 12 Nov)
         proj_root, proj_extras, proj_id = self._project_roots(project_id)
@@ -10004,6 +10017,7 @@ class StoryRunner:
         with session_scope(self.engine) as db:
             story = db.get(Story, story_id)
             if story is None:
+                self._note_exec_return(story_id, "story row gone")
                 return
             if created_new or not story.base_ref:
                 # pin the fork point on first attempt — and re-pin whenever
@@ -10863,6 +10877,7 @@ class StoryRunner:
                     base_ref=_story_base_ref(self, story_id),
                 )
                 if not await take_in_main_and_resolve():
+                    self._note_exec_return(story_id, "take-in-main unresolved")
                     return
                 await asyncio.to_thread(
                     workspaces.commit,
@@ -10928,6 +10943,7 @@ class StoryRunner:
                 base_ref=_story_base_ref(self, story_id),
             )
             if not await take_in_main_and_resolve():
+                self._note_exec_return(story_id, "take-in-main unresolved")
                 return
             # concluding commit: after a coder-RESOLVED conflict MERGE_HEAD is
             # still set, so this is what finishes the merge; when git
@@ -10995,6 +11011,7 @@ class StoryRunner:
                 )
                 if project_root:
                     if not await take_in_main_and_resolve():
+                        self._note_exec_return(story_id, "take-in-main unresolved")
                         return
                     await asyncio.to_thread(
                         workspaces.commit,
@@ -11028,6 +11045,7 @@ class StoryRunner:
                         StoryStatus.EXECUTING,
                         error="coder made no changes after the human reject",
                     )
+                    self._note_exec_return(story_id, "no changes after human reject")
                     return
             with session_scope(self.engine) as db:
                 story = db.get(Story, story_id)
@@ -11090,6 +11108,7 @@ class StoryRunner:
                 # first offense: requeue to the coder so the reason lands in
                 # prev_feedback on the retry (never silently discarded)
                 self._finish(story_id, StoryStatus.QUEUED, StoryStatus.EXECUTING)
+                self._note_exec_return(story_id, "vendored guard requeued")
                 return
             # repeat offense: preserve the work with a visible marker — a
             # human decides, we never delete (the 16 Oct lesson)
@@ -11107,6 +11126,7 @@ class StoryRunner:
                     }
                 ),
             )
+            self._note_exec_return(story_id, "vendored guard failed")
             return
 
         if turn_cap_verify is not None:
@@ -11118,6 +11138,7 @@ class StoryRunner:
                 StoryStatus.EXECUTING,
                 verify_result=json.dumps(turn_cap_verify),
             )
+            self._note_exec_return(story_id, "turn cap reached")
             return
         try:
             verify = await self._verify_and_fix(
@@ -11130,6 +11151,7 @@ class StoryRunner:
                 park_on_round_crash=True,
             )
         except _FixRoundParked:
+            self._note_exec_return(story_id, "fix round parked")
             return
         if verify and project_root and verify.get("tree"):
             # a base merge pending or landed after verify: the tree that
@@ -11149,6 +11171,7 @@ class StoryRunner:
                         park_on_round_crash=True,
                     )
                 except _FixRoundParked:
+                    self._note_exec_return(story_id, "fix round parked")
                     return
                 if (
                     not verify
@@ -11162,6 +11185,7 @@ class StoryRunner:
                         error="tree changed after verify",
                         verify_result=json.dumps(verify) if verify else None,
                     )
+                    self._note_exec_return(story_id, "tree changed after verify")
                     return
         self._finish(
             story_id,

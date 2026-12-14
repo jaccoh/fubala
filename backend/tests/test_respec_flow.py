@@ -394,6 +394,9 @@ def test_respec_from_failed_clears_spec_and_queues(tmp_path, monkeypatch):
         story = create_story(client)
         client.post(f"/api/v1/stories/{story['id']}/queue")
         wait_for_status(client, story["id"], "human_review")
+        # scheduler hard-off: the re-spec below queues the story again, and the live
+        # scheduler (0.05 s poll) would claim it and overwrite the direct "done" write
+        client.portal.call(client.app.state.story_runner.stop)
 
         from sqlmodel import Session
 
