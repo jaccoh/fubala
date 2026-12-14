@@ -33,7 +33,7 @@ export async function performSignIn(token: string): Promise<SignInOutcome> {
  * cookie and is not on loopback. The operator pastes the API token once and
  * the backend mints the cookie; the page then reloads into the normal shell.
  */
-export function SignInView() {
+export function SignInView({ onCancel }: { onCancel?: () => void }) {
   const [token, setToken] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -61,7 +61,7 @@ export function SignInView() {
         </div>
 
         <label className="block space-y-1.5">
-          <span className={FIELD_LABEL}>API token</span>
+          <span className={FIELD_LABEL}>API or human token</span>
           <input
             type="password"
             name="fubala-token"
@@ -87,6 +87,16 @@ export function SignInView() {
         >
           {busy ? "Signing in…" : "Sign in"}
         </button>
+
+        {onCancel && (
+          <button
+            type="button"
+            onClick={onCancel}
+            className="w-full text-center text-[11px] text-zinc-500 hover:text-zinc-300"
+          >
+            Cancel
+          </button>
+        )}
 
         <p className="text-[11px] text-zinc-500">
           Get it from Settings → API token, or ask the coordinator

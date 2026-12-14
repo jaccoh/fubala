@@ -1,14 +1,7 @@
 """Projects and the permission guardrail with live operator decisions."""
 
-import asyncio
-import json
 
 import pytest
-
-from app.agent import run_agent
-from app.agent_tools import ToolBox
-from app.guardrails import GuardedExecutor, ToolPolicy
-from app.providers import Delta, ToolCall, Usage
 
 
 @pytest.fixture
@@ -50,149 +43,6 @@ def test_projects_crud(client):
     assert orphan["project_id"] is None
 
 
-def test_outside_path_blocked_until_granted(two_dirs):
-    project, outside = two_dirs
-    box = ToolBox(engine=None, project_root=str(project))
-    result = box.execute("read_file", json.dumps({"path": str(outside / "notes.txt")}))
-    assert "escapes the project roots" in result
-    assert "request_permission" in result
-
-
-def _perm_gateway():
-    class Gateway:
-        def __init__(self):
-            self.calls = 0
-
-        async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
-            self.calls += 1
-            if self.calls == 1:
-                yield ToolCall(
-                    id="p1",
-                    name="request_permission",
-                    arguments=json.dumps(
-                        {"path": "/abs/elsewhere", "reason": "need shared config"}
-                    ),
-                )
-                yield Usage(prompt_tokens=1, completion_tokens=1)
-            else:
-                assert any(
-                    t["function"]["name"] == "read_file" for t in tools or []
-                )
-                yield Delta(text="permission was ")
-                yield Delta(text="granted, proceeding")
-                yield Usage(prompt_tokens=2, completion_tokens=3)
-
-    return Gateway()
-
-
-def test_permission_live_approve(two_dirs, client):
-    """The model asks; the operator approves live; the run continues."""
-    project, outside = two_dirs
-    # make the requested path the real outside dir
-    box = ToolBox(engine=None, project_root=str(project))
-    policy = ToolPolicy(permission_mode="ask")
-    guarded = GuardedExecutor(
-        box, policy, engine=client.app.state.engine, context={"session_id": "s1"}
-    )
-
-    # point the scripted request at the real outside dir
-    class Gateway:
-        def __init__(self):
-            self.calls = 0
-
-        async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
-            self.calls += 1
-            if self.calls == 1:
-                assert any(t["function"]["name"] == "request_permission" for t in tools or [])
-                yield ToolCall(
-                    id="p1",
-                    name="request_permission",
-                    arguments=json.dumps(
-                        {"path": str(outside), "reason": "need shared config"}
-                    ),
-                )
-                yield Usage(prompt_tokens=1, completion_tokens=1)
-            else:
-                # after approval the outside file must be readable
-                fs = box.execute("read_file", json.dumps({"path": str(outside / "notes.txt")}))
-                assert "outside content" in fs
-                yield Delta(text="approved and read the file")
-                yield Usage(prompt_tokens=2, completion_tokens=2)
-
-    async def approve_when_pending():
-        from sqlmodel import Session, select
-
-        from app.models import PermissionRequest
-
-        for _ in range(100):
-            await asyncio.sleep(0.1)
-            with Session(client.app.state.engine) as db:
-                row = db.exec(
-                    select(PermissionRequest).where(
-                        PermissionRequest.status == "pending"  # type: ignore[arg-type]
-                    )
-                ).first()
-                request_id = row.id if row else None
-            if request_id is None:
-                continue
-            res = client.post(
-                f"/api/v1/permissions/{request_id}/decide",
-                json={"decision": "approve", "remember": False},
-            )
-            assert res.json()["status"] == "approved"
-            return
-        raise AssertionError("no pending permission request appeared")
-
-    async def go():
-        return await run_agent(
-            Gateway(),
-            model="echo/dev",
-            messages=[{"role": "user", "content": "go"}],
-            tools=box.schemas(),
-            execute=guarded,
-        )
-
-    async def scenario():
-        done = await asyncio.wait_for(
-            asyncio.gather(go(), approve_when_pending()), timeout=60
-        )
-        return done[0]
-
-    result = asyncio.run(scenario())
-    assert result.text == "approved and read the file"
-    assert result.tool_calls == 1
-
-
-def test_permission_skip_mode_auto_grants(two_dirs):
-    project, outside = two_dirs
-    box = ToolBox(engine=None, project_root=str(project))
-    guarded = GuardedExecutor(box, ToolPolicy(permission_mode="skip"))
-
-    async def go():
-        return await guarded(
-            "request_permission",
-            json.dumps({"path": str(outside), "reason": "r"}),
-        )
-
-    result = asyncio.run(go())
-    assert "auto-approved" in result
-    # and the root is now usable in this run
-    assert "outside content" in box.execute(
-        "read_file", json.dumps({"path": str(outside / "notes.txt")})
-    )
-
-
-def test_permission_strict_mode_denies(two_dirs):
-    box = ToolBox(engine=None, project_root=str(two_dirs[0]))
-    guarded = GuardedExecutor(box, ToolPolicy(permission_mode="strict"))
-
-    async def go():
-        return await guarded(
-            "request_permission", json.dumps({"path": "/abs/x", "reason": "r"})
-        )
-
-    result = asyncio.run(go())
-    assert "strict mode" in result
 
 
 def test_fs_browse_lists_directories(tmp_path, monkeypatch, client):
@@ -229,10 +79,19 @@ def test_project_executor_defaults_to_internal(client):
 def test_project_executor_set_on_create(client):
     res = client.post(
         "/api/v1/projects",
-        json={"name": "Handoff", "root": "/tmp", "executor": "external"},
+        json={"name": "Handoff", "root": "/tmp", "executor": "headless"},
     )
     assert res.status_code == 201
-    assert res.json()["executor"] == "external"
+    assert res.json()["executor"] == "headless"
+
+
+def test_project_executor_external_on_create_rejected(client):
+    res = client.post(
+        "/api/v1/projects",
+        json={"name": "Ext", "root": "/tmp", "executor": "external"},
+    )
+    assert res.status_code == 400
+    assert "removed" in res.json()["detail"]
 
 
 def test_project_executor_invalid_on_create_rejected(client):
@@ -240,21 +99,27 @@ def test_project_executor_invalid_on_create_rejected(client):
         "/api/v1/projects",
         json={"name": "Bad", "root": "/tmp", "executor": "sidecar"},
     )
-    assert res.status_code == 422
-    assert "executor" in res.json()["detail"][0]["msg"]
+    assert res.status_code == 400
+    assert "executor" in res.json()["detail"]
 
 
 def test_project_executor_toggle_and_validation(client):
-    """PATCH can flip the executor; anything but internal/external is a 400."""
+    """PATCH can flip the executor; external and unknown values are a 400."""
     project = client.post(
         "/api/v1/projects", json={"name": "Flip", "root": "/tmp"}
     ).json()
 
     toggled = client.patch(
-        f"/api/v1/projects/{project['id']}", json={"executor": "external"}
+        f"/api/v1/projects/{project['id']}", json={"executor": "headless"}
     )
     assert toggled.status_code == 200
-    assert toggled.json()["executor"] == "external"
+    assert toggled.json()["executor"] == "headless"
+
+    removed = client.patch(
+        f"/api/v1/projects/{project['id']}", json={"executor": "external"}
+    )
+    assert removed.status_code == 400
+    assert "removed" in removed.json()["detail"]
 
     # and back
     back = client.patch(
@@ -296,13 +161,190 @@ def test_project_executor_toggle_never_rewrites_stories(client):
 
     assert (
         client.patch(
-            f"/api/v1/projects/{project['id']}", json={"executor": "external"}
+            f"/api/v1/projects/{project['id']}", json={"executor": "headless"}
         ).status_code
         == 200
     )
 
     stories = {s["id"]: s for s in client.get("/api/v1/stories").json()}
     assert stories[inheriting["id"]]["execution_override"] is None
-    assert stories[inheriting["id"]]["execution"] == "external"
+    assert stories[inheriting["id"]]["execution"] == "headless"
     assert stories[override["id"]]["execution_override"] == "internal"
     assert stories[override["id"]]["execution"] == "internal"
+
+
+def _project_row(client, pid):
+    return next(p for p in client.get("/api/v1/projects").json() if p["id"] == pid)
+
+
+def test_project_weight_and_max_slots_defaults_and_patch(client):
+    pid = client.post("/api/v1/projects", json={"name": "ws", "root": "/tmp"}).json()["id"]
+    row = _project_row(client, pid)
+    assert row["weight"] == 1 and row["max_slots"] is None
+
+    res = client.patch(f"/api/v1/projects/{pid}", json={"weight": 2, "max_slots": 1})
+    assert res.status_code == 200
+    row = _project_row(client, pid)
+    assert row["weight"] == 2 and row["max_slots"] == 1
+
+    assert client.patch(f"/api/v1/projects/{pid}", json={"weight": 0}).status_code == 422
+    assert client.patch(f"/api/v1/projects/{pid}", json={"max_slots": 0}).status_code == 422
+
+    res = client.patch(f"/api/v1/projects/{pid}", json={"weight": None, "max_slots": None})
+    assert res.status_code == 200
+    row = _project_row(client, pid)
+    assert row["weight"] == 1 and row["max_slots"] is None
+
+
+def test_project_weight_and_max_slots_migrate_legacy_db(tmp_path, monkeypatch):
+    import legacy_schema
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+
+    db_path = tmp_path / "legacy.db"
+    monkeypatch.setenv("FUBALA_DATABASE_PATH", str(db_path))
+    with TestClient(create_app(gateway=object())) as c:
+        pid = c.post("/api/v1/projects", json={"name": "old", "root": "/tmp"}).json()["id"]
+    legacy_schema.drop_columns("projects", ["weight", "max_slots"])
+    with TestClient(create_app(gateway=object())) as c:
+        row = _project_row(c, pid)
+    assert row["weight"] == 1 and row["max_slots"] is None
+
+
+def test_permissions_routes_are_gone(client):
+    # With frontend/dist built, the SPA catch-all answers unknown GETs with 200,
+    # so check the route table, and the 404 only for what the catch-all ignores.
+    paths = {getattr(r, "path", "") for r in client.app.routes}
+    assert not any(p.startswith("/api/v1/permissions") for p in paths)
+    r = client.get("/api/v1/permissions/pending")
+    assert r.status_code == 404 or "text/html" in r.headers.get("content-type", "")
+    r = client.post("/api/v1/permissions/x/decide", json={"decision": "approve"})
+    assert r.status_code in (404, 405)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "https://git.example.com/api/v1",
+        "https://git.example.com/api/v1/",
+        "https://git.example.com/",
+    ],
+)
+def test_pr_api_base_is_normalised_on_create_and_patch(client, raw):
+    want = "https://git.example.com"
+    created = client.post(
+        "/api/v1/projects", json={"name": "n", "root": "/tmp", "pr_api_base": raw}
+    ).json()
+    assert created["pr_api_base"] == want
+    patched = client.patch(
+        f"/api/v1/projects/{created['id']}", json={"pr_api_base": "https://x.test"}
+    ).json()
+    assert patched["pr_api_base"] == "https://x.test"
+    patched = client.patch(
+        f"/api/v1/projects/{created['id']}", json={"pr_api_base": raw}
+    ).json()
+    assert patched["pr_api_base"] == want
+    cleared = client.patch(
+        f"/api/v1/projects/{created['id']}", json={"pr_api_base": None}
+    ).json()
+    assert cleared["pr_api_base"] is None
+
+
+def test_post_merge_settings_default_off(client):
+    project = client.post("/api/v1/projects", json={"name": "pm", "root": "/tmp"}).json()
+    assert project["post_merge_command"] is None
+    assert project["post_merge_on_red"] == "alert"
+    assert project["post_merge_active"] is False
+
+
+def test_post_merge_command_patch_stores_and_blank_clears(client):
+    pid = client.post("/api/v1/projects", json={"name": "pm", "root": "/tmp"}).json()["id"]
+    res = client.patch(f"/api/v1/projects/{pid}", json={"post_merge_command": " make gate "})
+    assert res.status_code == 200
+    assert res.json()["post_merge_command"] == "make gate"
+    assert res.json()["post_merge_active"] is True
+    row = _project_row(client, pid)
+    assert row["post_merge_command"] == "make gate" and row["post_merge_active"] is True
+
+    # a patch that does not name the field leaves it alone
+    client.patch(f"/api/v1/projects/{pid}", json={"name": "pm 2"})
+    assert _project_row(client, pid)["post_merge_command"] == "make gate"
+
+    for blank in ("", "  ", None):
+        client.patch(f"/api/v1/projects/{pid}", json={"post_merge_command": "make gate"})
+        res = client.patch(f"/api/v1/projects/{pid}", json={"post_merge_command": blank})
+        assert res.status_code == 200
+        row = _project_row(client, pid)
+        assert row["post_merge_command"] is None and row["post_merge_active"] is False
+
+
+def test_post_merge_on_red_accepts_only_known_values(client):
+    for value in ("alert", "pause_landing"):
+        res = client.post(
+            "/api/v1/projects",
+            json={"name": value, "root": "/tmp", "post_merge_command": "  ",
+                  "post_merge_on_red": value},
+        )
+        assert res.status_code == 201
+        assert res.json()["post_merge_on_red"] == value
+        assert res.json()["post_merge_command"] is None
+        assert res.json()["post_merge_active"] is False
+    pid = res.json()["id"]
+    for value in ("alert", "pause_landing"):
+        res = client.patch(f"/api/v1/projects/{pid}", json={"post_merge_on_red": value})
+        assert res.status_code == 200
+        assert _project_row(client, pid)["post_merge_on_red"] == value
+    for bad in ("stop", ""):
+        assert client.patch(
+            f"/api/v1/projects/{pid}", json={"post_merge_on_red": bad}
+        ).status_code == 422
+        assert client.post(
+            "/api/v1/projects", json={"name": "bad", "root": "/tmp", "post_merge_on_red": bad}
+        ).status_code == 422
+    assert _project_row(client, pid)["post_merge_on_red"] == "pause_landing"
+    # an explicit null clears it back to the default
+    res = client.patch(f"/api/v1/projects/{pid}", json={"post_merge_on_red": None})
+    assert res.json()["post_merge_on_red"] == "alert"
+
+
+def test_post_merge_active_is_false_while_the_merge_train_is_on(client, tmp_path):
+    project = client.post(
+        "/api/v1/projects",
+        json={
+            "name": "train",
+            "root": str(tmp_path),
+            "delivery": "push",
+            "pr_api_base": "http://127.0.0.1:1",
+            "pr_repo": "acme/app",
+            "pr_base_branch": "main",
+            "pr_token_file": str(tmp_path / "token.txt"),
+            "post_merge_command": "make gate",
+        },
+    ).json()
+    assert project["post_merge_command"] == "make gate"
+    assert project["post_merge_active"] is True
+    res = client.patch(f"/api/v1/projects/{project['id']}", json={"merge_train": True})
+    assert res.status_code == 200, res.text
+    assert res.json()["merge_train"] is True
+    assert res.json()["post_merge_command"] == "make gate"
+    assert res.json()["post_merge_active"] is False
+    res = client.patch(f"/api/v1/projects/{project['id']}", json={"merge_train": False})
+    assert res.json()["post_merge_active"] is True
+
+
+def test_land_job_defaults_true_and_round_trips(client, tmp_path):
+    project = client.post("/api/v1/projects", json={"name": "lj", "root": str(tmp_path)}).json()
+    assert project["land_job"] is True
+    res = client.patch(f"/api/v1/projects/{project['id']}", json={"land_job": False})
+    assert res.status_code == 200, res.text
+    assert res.json()["land_job"] is False
+    res = client.patch(f"/api/v1/projects/{project['id']}", json={"land_job": True})
+    assert res.json()["land_job"] is True
+
+
+def test_mcp_update_project_documents_land_job():
+    from app import mcp_tools
+
+    assert "land_job" in mcp_tools.update_project.__doc__
+    assert "Gitea only" in mcp_tools.update_project.__doc__

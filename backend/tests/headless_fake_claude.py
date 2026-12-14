@@ -18,8 +18,17 @@ wrapper (never an ambient env var, so parallel tests cannot cross-talk):
               incident shape). The reset time defaults to ~1h out in the
               provider's own zone (UTC+8); FAKE_CLAUDE_RESET_AT overrides it
               verbatim ("YYYY-MM-DD HH:MM:SS").
+  synthlimit  exit 1 with NO stderr; the Max limit text sits in a stdout
+              assistant event with model "<synthetic>", zero usage and no
+              isApiErrorMessage/apiError fields (the 17 Nov working cause).
+              The reset is a clock time ~1h ahead in UTC. A non-empty auth
+              token is echoed in a second text block.
+  transient   exit 1 with an ECONNRESET stderr line while the count in
+              $FAKE_CLAUDE_COUNTER is <= $FAKE_CLAUDE_TRANSIENT_TIMES (unset:
+              always); after that behaves like ok.
   exit1       exit 1, silent: no stream, no stderr — a real failure.
   turns       exit 0 with a result whose num_turns == --max-turns (a failure).
+  turns_edit  like turns, after writing feature.py into cwd (capped with work).
   sleep       block forever; records its pid so tests can assert killpg.
   echokey     exit 0, but the stream text includes the auth token — proving
               the redactor sweeps the CLI's own output.
@@ -29,6 +38,8 @@ wrapper (never an ambient env var, so parallel tests cannot cross-talk):
               "=== MERGE CONFLICT RESOLUTION REQUEST ===": resolve rewrites
               each listed file without markers and `git add`s it, markers
               leaves the file untouched, crash exits 3.
+  failblock   exit 0, a result whose final text ends with a FUBALA_FAIL block
+              (reason/missing/unblock): the session fails the run on purpose.
   runtests    the first call emits an init event with a session_id, writes
               feature.py and a session JSONL, and ends with FUBALA_RUN_TESTS.
               A call with --resume appends its argv to $FAKE_CLAUDE_CAPTURE,
@@ -42,6 +53,55 @@ wrapper (never an ambient env var, so parallel tests cannot cross-talk):
               "=== FIX REQUEST ===" (the verify fix round): fix_ok writes
               fixed.txt into cwd and finishes cleanly, fix_crash writes to
               stderr and exits 3.
+  phases      the spec / review / code phases of one story. Every call appends
+              one JSON line to $FAKE_CLAUDE_CAPTURE: `request` (spec,
+              ai_review, code_review, code), `base_url`, `auth_token_set`,
+              `oauth_set`. With `--output-format json` the prompt is read from
+              stdin and ONE result object is printed: a review ending in
+              `VERDICT: APPROVED` for an AI / CODE REVIEW REQUEST, else a spec
+              with every required section heading for a SPEC REQUEST. With
+              stream-json stdin is left alone and the call behaves like ok.
+  script      scripted rounds, driven by baked env. The call kind is taken from
+              the first argv element starting with a round marker: code
+              (CODE REQUEST), fix (FIX REQUEST), conflict (MERGE CONFLICT
+              RESOLUTION REQUEST), reject_retry (CODE REJECT RETRY), else
+              other. Then, in order: log, delay, write, park, finish.
+              FAKE_CLAUDE_PROMPT_LOG  append {"kind", "prompt", "max_turns", "model",
+                                      "system_prompt"} per call (max_turns is
+                                      the parsed --max-turns or null;
+                                      system_prompt the --system-prompt value
+                                      or null); the code round
+                                      number is the count of code lines (no
+                                      log: always round 1).
+              FAKE_CLAUDE_AUTH_FAIL_TIMES
+                                      code rounds <= this value print an
+                                      API Error 401 authentication_error to
+                                      stderr and exit 1 (after the log,
+                                      before any write).
+              FAKE_CLAUDE_DELAY       seconds (float) to sleep before writing.
+              FAKE_CLAUDE_WRITE_PATH / FAKE_CLAUDE_WRITE_CONTENT
+                                      written on code round 1 (and on later
+                                      rounds without REWRITE_CONTENT).
+              FAKE_CLAUDE_REWRITE_CONTENT
+                                      written from code round 2, to
+                                      REWRITE_PATH (default WRITE_PATH).
+              FAKE_CLAUDE_REWRITE_PATH
+                                      optional path for REWRITE_CONTENT.
+              FAKE_CLAUDE_RETRY_CONTENT
+                                      written to WRITE_PATH on reject_retry;
+                                      unset writes nothing.
+              FAKE_CLAUDE_FIX_PATH / FAKE_CLAUDE_FIX_CONTENT
+                                      written on a fix round; no path writes
+                                      nothing.
+              FAKE_CLAUDE_PARK_ON     comma-separated kinds that park after
+                                      writing: pid to PARK_MARKER, then block
+                                      until killed.
+              FAKE_CLAUDE_PARK_MARKER file receiving the parked pid.
+              FAKE_CLAUDE_TURN_CAP_ON comma-separated kinds whose final result
+                                      carries num_turns == --max-turns (the
+                                      turn cap).
+              Conflict and other rounds write nothing. Missing parent dirs
+              are created.
 """
 
 import json
@@ -106,6 +166,34 @@ def result_event(**extra) -> dict:
     return payload
 
 
+if MODE == "phases":
+    kind = "code"
+    if argv[argv.index("--output-format") + 1 : argv.index("--output-format") + 2] == ["json"]:
+        prompt = sys.stdin.read()
+        if "=== AI REVIEW REQUEST ===" in prompt:
+            kind, text = "ai_review", "Looks sound.\n\nVERDICT: APPROVED"
+        elif "=== CODE REVIEW REQUEST ===" in prompt:
+            kind, text = "code_review", "Looks sound.\n\nVERDICT: APPROVED"
+        else:
+            kind = "spec"
+            text = "# Spec\n\n" + "\n\n".join(
+                f"{h}\nDone."
+                for h in ("## Goal", "## Implementation steps", "## Acceptance checks")
+            )
+    target = os.environ.get("FAKE_CLAUDE_CAPTURE", "")
+    if target:
+        with open(target, "a") as fh:
+            fh.write(json.dumps({
+                "request": kind,
+                "base_url": os.environ.get("ANTHROPIC_BASE_URL"),
+                "auth_token_set": bool(os.environ.get("ANTHROPIC_AUTH_TOKEN")),
+                "oauth_set": "CLAUDE_CODE_OAUTH_TOKEN" in os.environ,
+            }) + "\n")
+    if kind != "code":
+        emit(result_event(result=text, num_turns=1, usage={"input_tokens": 5, "output_tokens": 7}))
+        sys.exit(0)
+    MODE = "ok"
+
 if MODE == "sleep":
     marker = os.environ.get("FAKE_CLAUDE_SLEEP_MARKER", "")
     if marker:
@@ -129,6 +217,19 @@ if MODE == "capture":
         except OSError:
             pass
     emit(result_event(result="captured", num_turns=1, usage={}))
+    sys.exit(0)
+
+if MODE == "failblock":
+    emit({"type": "system", "subtype": "init", "session_id": "sess-fail-1"})
+    emit(result_event(
+        result=(
+            "I cannot finish this.\n\nFUBALA_FAIL\n"
+            "reason: the spec names a table that does not exist\n"
+            "missing: the design row for table widgets\n"
+            "unblock: add the widgets design row to the story"
+        ),
+        num_turns=2,
+    ))
     sys.exit(0)
 
 SESSION_ID = "sess-fake-1"
@@ -198,6 +299,23 @@ if MODE == "ratelimit":
     sys.stderr.write("API Error: 429 rate_limit_error (too many requests)\n")
     sys.exit(1)
 
+if MODE == "transient":
+    counter = os.environ.get("FAKE_CLAUDE_COUNTER", "")
+    count = 1
+    if counter:
+        try:
+            with open(counter) as fh:
+                count = int(fh.read().strip() or 0) + 1
+        except (OSError, ValueError):
+            count = 1
+        with open(counter, "w") as fh:
+            fh.write(str(count))
+    times = os.environ.get("FAKE_CLAUDE_TRANSIENT_TIMES", "")
+    if not times or count <= int(times):
+        sys.stderr.write("API Error: Connection error. (ECONNRESET)\n")
+        sys.exit(1)
+    MODE = "ok"
+
 if MODE == "streamlimit":
     # the 26 Oct incident, verbatim except the reset time: exit 1, empty
     # stderr, the 429 living only in the stream as an isApiErrorMessage
@@ -227,6 +345,30 @@ if MODE == "streamlimit":
     )
     sys.exit(1)
 
+if MODE == "synthlimit":
+    reset = datetime.now(timezone(timedelta(0))) + timedelta(hours=1)
+    clock = f"{reset.hour % 12 or 12}:{reset.minute:02d}{'am' if reset.hour < 12 else 'pm'}"
+    content = [
+        {"type": "text", "text": f"You've hit your 5-hour limit \u00b7 resets {clock} (UTC)"}
+    ]
+    token = os.environ.get("ANTHROPIC_AUTH_TOKEN", "")
+    if token:
+        content.append({"type": "text", "text": f"auth was {token}"})
+    emit(
+        {
+            "type": "assistant",
+            "message": {
+                "model": "<synthetic>",
+                "role": "assistant",
+                "stop_reason": "stop_sequence",
+                "type": "message",
+                "usage": {"input_tokens": 0, "output_tokens": 0},
+                "content": content,
+            },
+        }
+    )
+    sys.exit(1)
+
 if MODE == "exit1":
     sys.exit(1)
 
@@ -249,8 +391,92 @@ if MODE == "denials":
     write_transcript()
     sys.exit(0)
 
+if MODE == "turns_edit":
+    with open("feature.py", "w") as fh:
+        fh.write("VALUE = 'headless'\n")
+    MODE = "turns"
+
 if MODE == "turns":
     emit(result_event(result="stopped early", num_turns=max_turns))
+    sys.exit(0)
+
+if MODE == "script":
+    markers = {
+        "=== CODE REQUEST ===": "code",
+        "=== FIX REQUEST ===": "fix",
+        "=== MERGE CONFLICT RESOLUTION REQUEST ===": "conflict",
+        "=== CODE REJECT RETRY ===": "reject_retry",
+    }
+    kind, prompt = "other", ""
+    for arg in argv:
+        hit = next((k for m, k in markers.items() if arg.startswith(m)), None)
+        if hit:
+            kind, prompt = hit, arg
+            break
+
+    def script_write(path: str, content: str) -> None:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(path, "w") as fh:
+            fh.write(content)
+
+    prompt_log = os.environ.get("FAKE_CLAUDE_PROMPT_LOG", "")
+    code_round = 1
+    if prompt_log:
+        with open(prompt_log, "a") as fh:
+            fh.write(json.dumps({
+                "kind": kind,
+                "prompt": prompt,
+                "max_turns": max_turns if "--max-turns" in argv else None,
+                "model": os.environ.get("ANTHROPIC_MODEL"),
+                "system_prompt": (
+                    argv[argv.index("--system-prompt") + 1]
+                    if "--system-prompt" in argv[:-1]
+                    else None
+                ),
+            }) + "\n")
+        with open(prompt_log) as fh:
+            code_round = sum(1 for line in fh if json.loads(line)["kind"] == "code")
+    auth_fail = os.environ.get("FAKE_CLAUDE_AUTH_FAIL_TIMES", "")
+    if kind == "code" and auth_fail and code_round <= int(auth_fail):
+        sys.stderr.write(
+            'API Error: 401 {"type":"error","error":{"type":"authentication_error",'
+            '"message":"invalid credentials"}}\n'
+        )
+        sys.exit(1)
+    delay = os.environ.get("FAKE_CLAUDE_DELAY", "")
+    if delay:
+        time.sleep(float(delay))
+    write_path = os.environ.get("FAKE_CLAUDE_WRITE_PATH", "")
+    write_content = os.environ.get("FAKE_CLAUDE_WRITE_CONTENT", "")
+    if kind == "code" and write_path:
+        rewrite = os.environ.get("FAKE_CLAUDE_REWRITE_CONTENT")
+        if code_round >= 2 and rewrite is not None:
+            script_write(os.environ.get("FAKE_CLAUDE_REWRITE_PATH") or write_path, rewrite)
+        else:
+            script_write(write_path, write_content)
+    elif kind == "reject_retry" and write_path:
+        retry = os.environ.get("FAKE_CLAUDE_RETRY_CONTENT")
+        if retry is not None:
+            script_write(write_path, retry)
+    elif kind == "fix":
+        fix_path = os.environ.get("FAKE_CLAUDE_FIX_PATH", "")
+        if fix_path:
+            script_write(fix_path, os.environ.get("FAKE_CLAUDE_FIX_CONTENT", ""))
+    park_on = [k for k in os.environ.get("FAKE_CLAUDE_PARK_ON", "").split(",") if k]
+    if kind in park_on:
+        park_marker = os.environ.get("FAKE_CLAUDE_PARK_MARKER", "")
+        if park_marker:
+            script_write(park_marker, str(os.getpid()))
+        while True:
+            time.sleep(1)
+    emit({"type": "assistant", "message": {"content": [
+        {"type": "text", "text": f"Handled the {kind} round."}]}})
+    turn_cap_on = [k for k in os.environ.get("FAKE_CLAUDE_TURN_CAP_ON", "").split(",") if k]
+    # below any --max-turns cap unless this kind is told to hit it
+    emit(result_event(num_turns=max_turns if kind in turn_cap_on else 1))
+    write_transcript()
     sys.exit(0)
 
 CONFLICT_MARK = "=== MERGE CONFLICT RESOLUTION REQUEST ==="

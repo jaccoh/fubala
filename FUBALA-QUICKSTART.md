@@ -11,16 +11,13 @@ Fubala is een kanban-bord waar AI-stories door een pijplijn gaan:
 spec → AI-review → **spec-gate (mens)** → coder (geïsoleerde git-worktree)
 → verify (test-suite in de worktree, met fix-rondes) → AI-code-review →
 **code-gate (mens)** → merge naar main. Jij bent de gates; de rest loopt
-vanzelf. Twee assen per story: **executor** (op het project: intern of
-external-claim) en **kind** (code | info | prep — het kind bepaalt wat de
+vanzelf. Per story een **kind** (code | info | prep — het kind bepaalt wat de
 gate beoordeelt).
 
 ## Jouw project erop zetten
 
-1. **Project aanmaken**: UI → Projects → Browse… naar je repo-map. Zet
-   `executor` op `internal` (fubala's eigen coder werkt in een worktree van
-   jouw repo) — `external` is voor sessies die zelf willen bouwen en via
-   claim/complete werken.
+1. **Project aanmaken**: UI → Projects → Browse… naar je repo-map. Fubala's
+   coder werkt in een worktree van jouw repo.
 2. **Verify-command per project** (optioneel maar aan te raden): het commando
    dat na het coderen in de worktree draait, bijv.
    `cd backend && uv run pytest -q -n auto --maxprocesses=4`. Gefaalde verify
@@ -38,15 +35,28 @@ gate beoordeelt).
    pushen. Let op: in `push`-modus start de server zichzelf niet opnieuw op
    (self-update staat uit), en de token wordt alleen op het moment van
    goedkeuren uit het bestand gelezen — nooit opgeslagen of gelogd.
+5. **Post-merge check** (optioneel, voor projecten zonder CI): twee PR's die elk groen zijn, kunnen samen rood zijn op de default branch.
+   - **Instellingen.** `post_merge_command` is het commando dat na het landen op de head van de default branch draait. Leeg betekent uit, en de check draait nooit bij `merge_train`. `post_merge_on_red` is `alert` (default) of `pause_landing`.
+   - **Waar het draait.** In een losse checkout `.fubala-worktrees/postmerge-<project id>`, of in een worker pod als `run_executor` `verify` of `pod` is. De run gebruikt één `test_slots`-slot en `verify_timeout`. Hij commit, pusht of verplaatst nooit iets.
+   - **Wanneer het draait.** Eén run per project tegelijk, voor alle stories met `post_merge_state` `pending` of `red`. Na een rode run wordt de head elke 60 s bekeken, en een nieuwe head krijgt een nieuwe run.
+   - **Wat je ziet.** Het resultaat staat in `post_merge` van `GET /api/v1/projects/{id}`, en elke story krijgt een note. Een rode run geeft per story een `post_merge_red`-event in `wait_for_events`.
+   - **`pause_landing`.** Dit houdt alleen Fubala's eigen merges tegen:
+     - Bij push+PR blijven stories in `landing` staan.
+     - Bij merge-delivery geeft approve een 409.
+     - Een merge door een mens of een andere job gaat gewoon door.
+     - Er komt geen automatische revert en geen fix-story.
+   - **Pauze opheffen.** Elke groene run heft de pauze op. Je kunt ook `POST /api/v1/projects/{id}/landing/resume` aanroepen met `by` en `reason` (MCP `resume_project_landing`).
+   - **Herstart.** Een run die door een herstart is onderbroken, wordt `interrupted`. De volgende tick start een nieuwe run.
 
 ## Stories aanmaken (de belangrijke regels)
 
 - **Klein en opsombaar**: een story met concrete AC's haalt de gate in één
   keer; "sweep"/"maak het beter"-stories verlammen de coder. Groot werk =
   prep-story die kinderen voorstelt, of zelf opsplitsen.
-- **Modelkeuze**: `zai/glm-5.3` voor volwaardig werk;
-  `zai/glm-5.3-flash` voor kleine begrensde wijzigingen (goedkoop, snel,
-  bewezen capabel — niet voor grote architectuur).
+- **Modelkeuze**: `zai-plan/glm-4.7` voor volwaardig werk;
+  `zai-plan/glm-4.7-flash` voor kleine begrensde wijzigingen (goedkoop, snel,
+  bewezen capabel — niet voor grote architectuur); `claude-max/...` voor
+  het zwaarste werk.
 - **Kind meenemen**: `info` voor documenten/onderzoek (geen worktree,
   verify = n.v.t.), `prep` voor opsplitsvoorstellen, `code` (default) voor
   het gewone werk.
@@ -55,9 +65,9 @@ gate beoordeelt).
 
 MCP-server: `uv --directory backend run python -m app.mcp`. Tools:
 `create_story`, `list_stories`, `get_story`, `story_action`
-(queue/approve/reject/release), `add_story_note`, `wait_for_story`
+(queue/approve/reject), `add_story_note`, `wait_for_story`
 (blokkeert met live progress-notificaties). Of direct REST:
-`POST /api/v1/stories/{id}/queue|approve|reject|release|notes|evidence`.
+`POST /api/v1/stories/{id}/queue|approve|reject|notes|evidence`.
 **Operator-extra's**: `approve {override_verify, justification}` voor
 werktree-artefacten, `retry {stage}`, `re-spec` — DB-chirurgie is nooit
 nodig.
@@ -70,21 +80,19 @@ nodig.
   nudge; blijft dat zonder resultaat, dan faalt de story in plaats van dat
   stille narratie als spec wordt goedgekeurd. **Remedy:** verhoog
   `spec_max_output_tokens` in Settings → Application (leeg = de gateway-default `FUBALA_MAX_OUTPUT_TOKENS`, 16384) en
-  retry de story; verlaag `agent_max_output_tokens_cap` (default 32768)
-  als je het plafond voor cap-hit-escalaties wilt begrenzen.
+  retry de story.
 - Provider-storingen (z.ai MidStream/timeouts én interne netwerkfouten /
   5xx) requeuen zichzelf met backoff, begrensd op
   `max_provider_retries` (default 5) pogingen — daarna `failed` met de
   laatste fout. Rate limits (quota, z.ai 1302) blijven onbegrensd geduldig. Afhankelijke stories wachten tijdens de retries en cascaden
   pas mee bij permanente fout of cancel. Verder: gehangen runs ruimt de
-  watchdog; stille external-claims vervallen na 2 uur (lease). `failed`
+  watchdog. `failed`
   betekent: menselijk oordeel nodig.
 - Elke merge herstart de server automatisch op de nieuwe code
   (self-update, met auto-revert als die niet boot).
 - De menubalk-app (macos/dist/Fubala.app) notificeert OS-breed zodra een
   story bij jouw gate ligt.
-- Reviewen doe je met evidence: lees de verify-uitkomst en de diff (of
-  evidence bij external), niet het verdict. Afkeuren = concrete reden
+- Reviewen doe je met evidence: lees de verify-uitkomst en de diff, niet het verdict. Afkeuren = concrete reden
   geven; de volgende coder-ronde krijgt die als opdracht.
 - Wordt een spec na elkaar door de AI-review afgekeurd, dan parkeert de
   story bij jouw gate in plaats van eeuwig door te loopen: na

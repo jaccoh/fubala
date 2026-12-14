@@ -3,12 +3,11 @@ name = "fubala-backend"
 version = "0.1.0"
 license = "MIT"
 description = "Fubala backend: multi-provider model gateway, chat, and (later) story engine"
-requires-python = ">=3.12"
+requires-python = ">=3.14"
 dependencies = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",
     "sqlmodel>=0.0.22",
-    "litellm>=1.70",
     "pydantic-settings>=2.4",
     "pyyaml>=6.0",
     "httpx>=0.27",
@@ -19,11 +18,20 @@ dependencies = [
     # kubernetes: the only maintained Python client with in-cluster config plus
     # exec with stdin; imported lazily, only inside app/pods.py (worker pods)
     "kubernetes>=37.0.1",
+    # Fernet for repo credentials at rest (app/secretbox.py)
+    "cryptography>=50",
+    # Postgres driver (psycopg 3) for FUBALA_DATABASE_URL
+    "psycopg[binary]>=3.2",
+    # review_methods.complexity (app/complexity_review.py): run as subprocesses
+    # of the backend; they parse source and never run it
+    "radon>=6.0.1",
+    "lizard>=1.26.1",
+    "vulture>=2.16",
 ]
 
 [dependency-groups]
 dev = [
-    # pytest-rerunfailures: CI-only stopgap for the four known timing flakes
+    # pytest-rerunfailures: CI-only stopgap for the three known timing flakes
     # (see "Known flaky tests" in the repo CLAUDE.md). The runtime story
     # verify_command does NOT use it — the coder must still see a flaky test.
     "pytest-rerunfailures>=15",
@@ -45,7 +53,7 @@ code-review-graph = "2.3.9"
 
 [tool.ruff]
 line-length = 100
-target-version = "py312"
+target-version = "py314"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
@@ -54,3 +62,4 @@ select = ["E", "F", "I", "UP", "B"]
 testpaths = ["tests"]
 pythonpath = ["."]
 timeout = 300
+markers = ["sqlite_only: SQLite-specific test, skipped when FUBALA_TEST_DATABASE_URL is set"]

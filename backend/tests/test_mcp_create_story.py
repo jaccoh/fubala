@@ -214,3 +214,21 @@ def test_docstring_documents_project_and_refusal():
     assert "project" in doc
     assert "list_projects" in doc
     assert "refused" in doc
+
+
+def test_output_names_the_epic_used(monkeypatch):
+    _setup(monkeypatch, [_project("alpha-1111-2222", "Alpha")])
+
+    async def post(path, body=None):
+        return _story(epic_id="e-1", epic_title="maintenance", epic_defaulted=True)
+
+    monkeypatch.setattr(mcp, "_post", post)
+    out = asyncio.run(mcp.create_story("t", project="alpha-1111-2222"))
+    assert "epic: maintenance (e-1) (default: maintenance)" in out
+
+    async def post_explicit(path, body=None):
+        return _story(epic_id="e-2", epic_title="Auth", epic_defaulted=False)
+
+    monkeypatch.setattr(mcp, "_post", post_explicit)
+    out = asyncio.run(mcp.create_story("t", project="alpha-1111-2222"))
+    assert "epic: Auth (e-2)" in out and "(default: maintenance)" not in out

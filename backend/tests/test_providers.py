@@ -1,13 +1,11 @@
-"""Provider CRUD, key handling, and skill/cost routing."""
+"""Provider CRUD, key handling, and default-model routing."""
 
 import json
-import logging
 import time
 
-from conftest import MINIMAL_SPEC
+from headless_helpers import TakeInGW, _headless_client, cli_calls, use_script_fake
 
 from app import registry as registry_module
-from app.registry import UnknownModelError
 
 
 def by_id(providers: list[dict]) -> dict[str, dict]:
@@ -42,40 +40,49 @@ def test_seed_provides_defaults_and_models_endpoint(client):
         for m in providers["echo"]["models"]
     ]
     # seeded but keyless
-    assert providers["anthropic"]["configured"] is False
-    assert providers["zai"]["base_url"] == "https://api.z.ai/api/paas/v4"
-    assert providers["ollama"]["configured"] is True  # keyless local endpoint
+    assert providers["claude-max"]["configured"] is False
+    assert providers["zai-plan"]["base_url"] == "https://api.z.ai/api/anthropic"
+    assert set(providers) == {"claude-max", "zai-plan", "echo"}
 
 
 def test_preset_dropdown_endpoint(client):
     presets = {p["id"]: p for p in client.get("/api/v1/providers/presets").json()}
-    assert set(presets) >= {
-        "openai", "anthropic", "zai", "openrouter", "gemini", "ollama", "custom"
-    }
-    assert presets["openai"]["env_key"] == "OPENAI_API_KEY"
-    assert presets["custom"]["kind"] == "openai_compatible"
+    assert set(presets) == {"claude-max", "zai-plan"}
+    assert presets["zai-plan"]["env_key"] == "ZAI_API_KEY"
+    assert presets["claude-max"]["kind"] == "claude_code"
 
 
 def test_create_provider_from_preset_with_overrides(client):
     res = client.post(
         "/api/v1/providers",
-        json={"preset": "openai", "id": "openai-eu", "base_url": "https://eu.example/v1"},
+        json={"preset": "zai-plan", "id": "zai-eu", "base_url": "https://eu.example/anthropic"},
     )
     assert res.status_code == 201
     body = res.json()
-    assert body["id"] == "openai-eu"
-    assert body["display_name"] == "OpenAI"
-    assert body["base_url"] == "https://eu.example/v1"
+    assert body["id"] == "zai-eu"
+    assert body["display_name"] == "Z.ai GLM Coding Plan (subscription)"
+    assert body["base_url"] == "https://eu.example/anthropic"
     assert body["configured"] is False  # no key yet
-    assert any(m["model_id"] == "gpt-5.2" for m in body["models"])
+    assert any(m["model_id"] == "glm-4.7" for m in body["models"])
 
     # duplicate ids rejected, unknown presets rejected
-    assert client.post("/api/v1/providers", json={"preset": "openai"}).status_code == 409
+    assert client.post("/api/v1/providers", json={"preset": "zai-plan"}).status_code == 409
+    # a provider that would not run through the CLI is rejected
+    assert (
+        client.post(
+            "/api/v1/providers", json={"preset": "zai-plan", "id": "no-url", "base_url": ""}
+        ).status_code
+        == 400
+    )
+    assert (
+        client.patch("/api/v1/providers/claude-max", json={"kind": "openai_compatible"}).status_code
+        == 400
+    )
     assert client.post("/api/v1/providers", json={"preset": "nope"}).status_code == 400
 
 
 def test_key_storage_and_masking(client):
-    res = client.post("/api/v1/providers", json={"preset": "anthropic", "id": "anthropic-direct"})
+    res = client.post("/api/v1/providers", json={"preset": "claude-max", "id": "max-2"})
     assert res.json()["has_key"] is False
     pid = res.json()["id"]
 
@@ -96,33 +103,32 @@ def test_limit_reset_tz_zone_defaults_and_patch(client):
     from app.registry import limit_reset_zone
 
     # zone defaults: zai states resets in UTC+8, everyone else UTC
-    assert limit_reset_zone(Provider(id="zai", display_name="z", kind="litellm")) == (
-        "Asia/Shanghai"
-    )
     assert limit_reset_zone(
         Provider(id="zai-plan", display_name="z", kind="litellm")
     ) == "Asia/Shanghai"
-    assert limit_reset_zone(Provider(id="openai", display_name="o", kind="litellm")) == "UTC"
+    assert limit_reset_zone(
+        Provider(id="claude-max", display_name="o", kind="claude_code")
+    ) == "UTC"
     # an explicit row setting always wins
     assert limit_reset_zone(
-        Provider(id="zai", display_name="z", kind="litellm", limit_reset_tz="Europe/Amsterdam")
+        Provider(id="zai-plan", display_name="z", kind="litellm", limit_reset_tz="Europe/Amsterdam")
     ) == "Europe/Amsterdam"
 
-    res = client.patch("/api/v1/providers/zai", json={"limit_reset_tz": "UTC"})
+    res = client.patch("/api/v1/providers/zai-plan", json={"limit_reset_tz": "UTC"})
     assert res.status_code == 200, res.text
     assert res.json()["limit_reset_tz"] == "UTC"
     # an unknown zone is rejected, the row keeps the last good value
     assert (
         client.patch(
-            "/api/v1/providers/zai", json={"limit_reset_tz": "Mars/Olympus"}
+            "/api/v1/providers/zai-plan", json={"limit_reset_tz": "Mars/Olympus"}
         ).status_code
         == 400
     )
     assert client.get("/api/v1/providers").json() is not None
     providers = by_id(client.get("/api/v1/providers").json())
-    assert providers["zai"]["limit_reset_tz"] == "UTC"
+    assert providers["zai-plan"]["limit_reset_tz"] == "UTC"
     # empty string clears back to the zone default
-    res = client.patch("/api/v1/providers/zai", json={"limit_reset_tz": ""})
+    res = client.patch("/api/v1/providers/zai-plan", json={"limit_reset_tz": ""})
     assert res.status_code == 200
     assert res.json()["limit_reset_tz"] is None
 
@@ -147,8 +153,55 @@ def test_provider_limit_hold_endpoints(client):
     assert client.post("/api/v1/providers/zai/limits/clear").status_code == 404
 
 
+def test_model_hold_shows_provider_and_model_and_clears_with_the_provider(client):
+    from datetime import UTC, datetime, timedelta
+
+    from test_mcp_http import call_raw
+
+    runner = client.app.state.story_runner
+    until = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=1)
+    runner.set_provider_hold(
+        "claude-max/claude-fable-5-1", until, "rate limit: You've reached your Fable limit."
+    )
+    expected = [
+        {
+            "provider_id": "claude-max",
+            "model": "claude-fable-5-1",
+            "until": until.isoformat(),
+            "reason": "rate limit: You've reached your Fable limit.",
+        }
+    ]
+    assert client.get("/api/v1/providers/limits").json() == expected
+    assert call_raw(client, "list_provider_limits", {}) == expected
+    assert client.post("/api/v1/providers/claude-max/limits/clear").status_code == 204
+    assert client.get("/api/v1/providers/limits").json() == []
+
+
+def test_clear_also_drops_a_legacy_hold_under_the_empty_id(client):
+    from datetime import UTC, datetime, timedelta
+
+    runner = client.app.state.story_runner
+    runner._provider_holds[""] = (
+        datetime.now(UTC) + timedelta(hours=2),
+        "[claude-max] rate limit: You've hit your 5-hour limit",
+    )
+    assert [h["provider_id"] for h in client.get("/api/v1/providers/limits").json()] == [""]
+    assert client.post("/api/v1/providers/claude-max/limits/clear").status_code == 204
+    assert client.get("/api/v1/providers/limits").json() == []
+    assert client.post("/api/v1/providers/claude-max/limits/clear").status_code == 404
+
+
+def test_set_provider_hold_never_stores_an_empty_provider_id(client):
+    from datetime import UTC, datetime, timedelta
+
+    runner = client.app.state.story_runner
+    until = datetime.now(UTC) + timedelta(hours=1)
+    assert runner.set_provider_hold("", until, "rate limit") == until
+    assert runner.provider_holds() == []
+
+
 def test_model_crud_and_tier_validation(client):
-    res = client.post("/api/v1/providers", json={"preset": "custom", "id": "my-proxy"})
+    res = client.post("/api/v1/providers", json={"preset": "zai-plan", "id": "my-proxy"})
 
     res = client.post(
         "/api/v1/providers/my-proxy/models",
@@ -177,90 +230,65 @@ def test_model_crud_and_tier_validation(client):
 
 def test_delete_protected_provider_rejected(client):
     assert client.delete("/api/v1/providers/echo").status_code == 409
-    assert client.delete("/api/v1/providers/anthropic").status_code == 204
+    assert client.delete("/api/v1/providers/zai-plan").status_code == 204
 
 
-def test_skill_routing_picks_cheapest_qualifying(client, monkeypatch, caplog):
-    registry = client.app.state.registry
-    dead_ollama(monkeypatch)
-
-    # with no keys configured, only echo (low/low) qualifies: keyless ollama
-    # is skipped because nothing answers at its base_url
-    assert registry.resolve_for_skill("low").canonical == "echo/dev"
-
-    # medium: ollama's qwen2.5-coder is unreachable, so zai's keyed glm wins
-    client.post("/api/v1/providers/zai/key", json={"key": "zai-key"})
-    with caplog.at_level(logging.WARNING, logger="app.registry"):
-        resolved = registry.resolve_for_skill("medium")
-    assert resolved.canonical == "zai/glm-4.7"
-    assert resolved.skill == "medium"
-    # the skip is named in the log, model + reason
-    skips = [
-        m for m in caplog.messages if m.startswith("routing: skipping")
-    ]
-    assert any(
-        "ollama/qwen2.5-coder" in s and "unreachable" in s for s in skips
-    ), skips
-
-    # high skill: nothing qualifies yet -> error
-    try:
-        registry.resolve_for_skill("high")
-        raise AssertionError("expected UnknownModelError")
-    except UnknownModelError:
-        pass
-
-    # enable a high-skill provider and high routes to it
-    client.post("/api/v1/providers", json={"preset": "anthropic", "id": "anthropic-direct"})
-    client.post("/api/v1/providers/anthropic-direct/key", json={"key": "sk"})
-    resolved = registry.resolve_for_skill("high")
-    assert resolved.canonical == "anthropic-direct/claude-opus-4-6"
-
-    # a disabled provider is skipped even with a key
-    client.patch("/api/v1/providers/anthropic-direct", json={"enabled": False})
-    try:
-        registry.resolve_for_skill("high")
-        raise AssertionError("expected UnknownModelError after disable")
-    except UnknownModelError:
-        pass
-
-
-def test_story_can_request_skill_instead_of_model(client, monkeypatch):
-    dead_ollama(monkeypatch)
-    client.post("/api/v1/providers/zai/key", json={"key": "zai-key"})
-    res = client.post(
-        "/api/v1/stories", json={"title": "Auto skill story", "skill": "medium"}
+def _clear_default_model(client):
+    assert (
+        client.patch("/api/v1/settings", json={"default_model": ""}).status_code == 200
     )
-    assert res.status_code == 201
-    story = res.json()
-    assert story["model"] is None
-    assert story["skill"] == "medium"
 
-    # queue it; the scheduler stamps the routed model
-    client.post(f"/api/v1/stories/{story['id']}/queue")
-    import time
 
-    deadline = time.time() + 30
-    while time.time() < deadline:
-        current = client.get(f"/api/v1/stories/{story['id']}").json()
-        if current["status"] in ("human_review", "failed"):
-            break
-        time.sleep(0.05)
-    # keyless ollama is unreachable, so the keyed zai model is the one stamped
-    assert current["model"] == "zai/glm-4.7"
-    events = [e["kind"] for e in current["events"]]
-    assert "note" in events  # the routing note
+def test_story_default_model_rule(client):
+    registry = client.app.state.registry
+    # a settings default_model wins outright
+    assert registry.story_default_model({"default_model": "echo/dev"}) == "echo/dev"
+    # no setting and no claude-max key: nothing
+    assert registry.story_default_model({}) is None
+    # a usable claude-max key: its first model by row id
+    client.post(
+        "/api/v1/providers/claude-max/key",
+        json={"key": "sk-ant-oat01-phase-test-token-0123456789"},
+    )
+    first = registry.story_default_model({})
+    assert first is not None and first.startswith("claude-max/")
+    # a disabled provider is skipped
+    client.patch("/api/v1/providers/claude-max", json={"enabled": False})
+    assert registry.story_default_model({}) is None
+
+
+def test_create_story_with_skill_is_rejected(client):
+    res = client.post("/api/v1/stories", json={"title": "x", "skill": "low"})
+    assert res.status_code == 400
+    assert "skill routing was removed" in res.json()["detail"]
+
+
+def test_story_row_with_skill_still_loads(client):
+    from sqlmodel import Session
+
+    from app.models import Story
+
+    sid = client.post("/api/v1/stories", json={"title": "Legacy"}).json()["id"]
+    with Session(client.app.state.engine) as db:
+        s = db.get(Story, sid)
+        s.skill = "high"
+        db.add(s)
+        db.commit()
+    assert client.get(f"/api/v1/stories/{sid}").json()["skill"] == "high"
+    listed = client.get("/api/v1/stories").json()
+    assert [x["skill"] for x in listed if x["id"] == sid] == ["high"]
 
 
 def test_story_with_no_usable_model_stays_queued(client, monkeypatch):
-    """Every candidate unusable -> a routing problem, not a story failure:
-    the story stays queued with the reason on error and no model stamped."""
+    """No default_model setting and no usable claude-max -> a routing problem,
+    not a story failure: the story stays queued with the reason on error."""
     dead_ollama(monkeypatch)
+    _clear_default_model(client)
 
-    res = client.post(
-        "/api/v1/stories", json={"title": "No usable model", "skill": "high"}
-    )
+    res = client.post("/api/v1/stories", json={"title": "No usable model"})
     assert res.status_code == 201
     story = res.json()
+    assert story["model"] is None
     client.post(f"/api/v1/stories/{story['id']}/queue")
 
     deadline = time.time() + 30
@@ -273,27 +301,53 @@ def test_story_with_no_usable_model_stays_queued(client, monkeypatch):
 
     assert current["status"] == "queued"  # never in_progress, never failed
     assert current["model"] is None
-    assert "no usable model for skill high" in current["error"]
+    assert "no default model" in current["error"]
     notes = [
-        e["data"]
+        json.loads(e["data"])
         for e in current["events"]
-        if "no usable model for skill high" in e["data"]
+        if "routing_error" in e["data"]
     ]
-    assert notes, "expected a routing-error note event"
+    assert notes and "skill" not in notes[0]
 
-    # other stories keep flowing: a low-skill story still routes to echo
-    other = client.post("/api/v1/stories", json={"title": "Low skill", "skill": "low"})
+    # an explicitly pinned story keeps flowing
+    other = client.post(
+        "/api/v1/stories", json={"title": "Pinned", "model": "echo/dev"}
+    )
     other_id = other.json()["id"]
     client.post(f"/api/v1/stories/{other_id}/queue")
-    import time as t
+    wait_for_status(client, other_id, "human_review", timeout=30)
 
-    deadline = t.time() + 30
-    while t.time() < deadline:
-        low = client.get(f"/api/v1/stories/{other_id}").json()
-        if low["status"] in ("human_review", "failed"):
+
+def test_story_without_model_routes_to_first_claude_max(client, monkeypatch):
+    dead_ollama(monkeypatch)
+    _clear_default_model(client)
+    client.post(
+        "/api/v1/providers/claude-max/key",
+        json={"key": "sk-ant-oat01-phase-test-token-0123456789"},
+    )
+    expected = client.app.state.registry.story_default_model({})
+    assert expected and expected.startswith("claude-max/")
+    sid = client.post("/api/v1/stories", json={"title": "CM"}).json()["id"]
+    from sqlmodel import Session
+
+    from app.models import Story
+
+    with Session(client.app.state.engine) as db:
+        s = db.get(Story, sid)
+        s.model = None
+        db.add(s)
+        db.commit()
+    client.post(f"/api/v1/stories/{sid}/queue")
+    deadline = time.time() + 30
+    current = {}
+    while time.time() < deadline:
+        current = client.get(f"/api/v1/stories/{sid}").json()
+        if current["model"]:
             break
-        t.sleep(0.05)
-    assert low["model"] == "echo/dev"
+        time.sleep(0.05)
+    assert current["model"] == expected
+    routed = _notes_with(current, '"routed"')
+    assert routed[0]["source"] == "default_model"
 
 
 def test_infra_failure_keeps_model_and_retry_reruns_on_same_model(
@@ -303,110 +357,51 @@ def test_infra_failure_keeps_model_and_retry_reruns_on_same_model(
     retry re-runs the coder on the same model instead of being re-routed to
     whatever is cheapest.
 
-    skill=low against a pinned medium model is the mutation check: under the
-    old contract (_fail_infrastructure clearing story.model) the retry would
-    re-route per skill and land on echo/dev — a silent downgrade."""
-    import subprocess
-
-    from fastapi.testclient import TestClient
-
-    from app.main import create_app
-    from app.providers import Delta, GatewayError, ToolCall
-
-    repo = tmp_path / "proj"
-    repo.mkdir()
-    (repo / "README.md").write_text("# demo\n")
-    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
-    subprocess.run(
-        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"],
-        cwd=repo,
-        check=True,
-    )
-
-    class ExpiredTokenGateway:
-        """Spec/ai-review/review succeed; the coder call dies on auth."""
-
-        def __init__(self):
-            self.calls: list[dict] = []
-
-        async def stream_chat(
-            self, *, model, messages, tools=None, max_output_tokens=None
-        ):
-            self.calls.append({"model": model, "tools": tools})
-            n = len(self.calls)
-            if n == 1:  # spec
-                yield Delta(text=MINIMAL_SPEC)
-            elif n == 2:  # ai review of the spec
-                yield Delta(text="fine\n\nVERDICT: APPROVED")
-            elif n == 3:  # coder attempt: the key is present but expired
-                raise GatewayError("[zai] AuthenticationError: expired token")
-            elif n == 4:  # retry coder run: must be the SAME model
-                assert any(t["function"]["name"] == "write_file" for t in tools or [])
-                yield ToolCall(
-                    id="w1",
-                    name="write_file",
-                    arguments=json.dumps(
-                        {"path": "infra.py", "content": "X = 1\n"}
-                    ),
-                )
-            elif n == 5:
-                yield Delta(text="wrote infra.py")
-            elif n == 6:  # code review
-                yield Delta(text="diff matches spec\n\nVERDICT: APPROVED")
-
-    monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "infra.db"))
-    gateway = ExpiredTokenGateway()
-    app = create_app(gateway=gateway)
-    with TestClient(app) as c:
-        c.patch(
-            "/api/v1/settings",
-            json={
-                "story_poll_interval": 0.05,
-                "project_root": str(repo),
-                "write_tools_enabled": True,
-                "max_tool_calls": 8,
-            },
-        )
-        # the provider stays keyed and therefore usable: an expired token is
-        # a story-visible failure, not a routing problem, so the pinned model
-        # must survive both the failure and the retry
-        c.post("/api/v1/providers/zai/key", json={"key": "zai-key"})
+    Under the old contract (_fail_infrastructure clearing story.model) the
+    retry would re-route and could land on another model — a silent change."""
+    gw = TakeInGW(extra_env={"FAKE_CLAUDE_AUTH_FAIL_TIMES": "1"})
+    c = _headless_client(tmp_path, monkeypatch, None, app_gateway=gw)
+    log = use_script_fake(tmp_path, monkeypatch, gw)
+    try:
         story = c.post(
             "/api/v1/stories",
-            json={"title": "Infra failure", "model": "zai/glm-4.7", "skill": "low"},
+            json={"title": "Infra failure", "execution": "headless", "model": "echo/dev"},
         ).json()
         c.post(f"/api/v1/stories/{story['id']}/queue")
-        approved = wait_for_status(c, story["id"], "human_review", timeout=30)
+        approved = wait_for_status(c, story["id"], "human_review", timeout=60)
         spec_before = approved["spec"]
         c.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
 
-        failed = wait_for_status(c, story["id"], "failed", timeout=30)
+        failed = wait_for_status(c, story["id"], "failed", timeout=60)
         assert failed["error"].startswith("infrastructure: ")
-        assert "expired token" in failed["error"]
+        assert "401" in failed["error"]
         assert failed["spec"] == spec_before  # untouched: no re-spec
         assert failed["base_ref"]  # kept: the worktree survives for retry
-        assert failed["model"] == "zai/glm-4.7"  # KEPT: no silent downgrade
+        assert failed["model"] == "echo/dev"  # KEPT: no silent downgrade
         infra_notes = [
             json.loads(e["data"])
             for e in failed["events"]
             if '"infra": true' in e["data"].lower()
         ]
         assert infra_notes, "expected an infra-marked note event"
-        assert infra_notes[0]["model"] == "zai/glm-4.7"
+        assert infra_notes[0]["model"] == "echo/dev"
 
         # retry at stage=queued re-runs the coder on the SAME model without
-        # re-speccing; recovery from a broken key is fixing/PATCHing it
+        # re-speccing
         c.post(f"/api/v1/stories/{story['id']}/retry", json={"stage": "queued"})
-        retried = wait_for_status(c, story["id"], "human_review", timeout=30)
+        retried = wait_for_status(c, story["id"], "human_review", timeout=60)
         assert retried["spec"] == spec_before
         assert retried["spec_version"] == approved["spec_version"]
-        assert retried["model"] == "zai/glm-4.7"
-        # every gateway call went out with the pinned model, the retry's
-        # coder round included
-        assert gateway.calls and all(
-            call["model"] == "zai/glm-4.7" for call in gateway.calls
-        )
+        assert retried["model"] == "echo/dev"
+        code_calls = cli_calls(log, "code")
+        assert len(code_calls) == 2
+        assert code_calls[0]["model"] == code_calls[1]["model"]
+        # the coder rounds ran on the CLI: no gateway saw a coder prompt
+        assert gw.prompts
+        assert not [
+            p for p in gw.prompts
+            if "=== CODE REQUEST ===" in p or "=== FIX REQUEST ===" in p
+        ]
         # kept, not replaced: no reroute note names a predecessor
         replaced = [
             json.loads(e["data"])
@@ -414,6 +409,8 @@ def test_infra_failure_keeps_model_and_retry_reruns_on_same_model(
             if '"replaced"' in e["data"]
         ]
         assert not replaced
+    finally:
+        c.__exit__(None, None, None)
 
 
 def _coder_repo(tmp_path):
@@ -442,50 +439,49 @@ def _notes_with(story_json: dict, marker: str) -> list[dict]:
     ]
 
 
-def test_unusable_model_reroutes_at_old_models_floor_never_cheaper(
+class _ModelRecordingGW(TakeInGW):
+    """TakeInGW that also records the model of each app-gateway call."""
+
+    def __init__(self):
+        super().__init__(write_path="reroute.py", write_content="Y = 2\n")
+        self.models: list[str] = []
+
+    async def stream_chat(
+        self, *, model, messages, tools=None, max_output_tokens=None, effort=None
+    ):
+        self.models.append(model)
+        async for ev in super().stream_chat(
+            model=model,
+            messages=messages,
+            tools=tools,
+            max_output_tokens=max_output_tokens,
+        ):
+            yield ev
+
+
+def _wait_for_code_round(client, story_id: str, log, timeout: float = 30.0) -> dict:
+    """After approve: wait for the CLI code round to be logged and the story to
+    reach the next human_review."""
+    deadline = time.time() + timeout
+    while time.time() < deadline and not cli_calls(log, "code"):
+        time.sleep(0.05)
+    return wait_for_status(client, story_id, "human_review", timeout=timeout)
+
+
+def test_unusable_model_reroutes_to_default_model(
     tmp_path, monkeypatch
 ):
-    """A story whose pinned model row is DELETED re-routes, but only to a
-    model whose skill tier is >= the old model's tier — never echo/dev.
-
-    The old model is zai/glm-4.7 (skill=medium); the cheaper keyed zai
-    glm-4.7-flash and echo/dev are both low, so a floor at the old model's
-    tier must land on the other medium model we seed."""
+    """A story whose pinned model row is DELETED re-routes to the settings
+    default_model (echo/dev here: the CLI providers
+    cannot answer the fake gateway's spec phase)."""
     from fastapi.testclient import TestClient
 
     from app.main import create_app
-    from app.providers import Delta, ToolCall
-
     repo = _coder_repo(tmp_path)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "reroute.db"))
 
-    class CoderGateway:
-        def __init__(self):
-            self.calls: list[dict] = []
-
-        async def stream_chat(
-            self, *, model, messages, tools=None, max_output_tokens=None
-        ):
-            self.calls.append({"model": model, "tools": tools})
-            n = len(self.calls)
-            if n == 1:  # spec
-                yield Delta(text=MINIMAL_SPEC)
-            elif n == 2:  # ai review
-                yield Delta(text="fine\n\nVERDICT: APPROVED")
-            elif n == 3:  # coder round 1
-                yield ToolCall(
-                    id="w1",
-                    name="write_file",
-                    arguments=json.dumps(
-                        {"path": "reroute.py", "content": "Y = 2\n"}
-                    ),
-                )
-            elif n == 4:
-                yield Delta(text="wrote reroute.py")
-            elif n == 5:  # code review
-                yield Delta(text="diff matches spec\n\nVERDICT: APPROVED")
-
-    gateway = CoderGateway()
+    gateway = _ModelRecordingGW()
+    log = use_script_fake(tmp_path, monkeypatch, gateway)
     app = create_app(gateway=gateway)
     with TestClient(app) as c:
         c.patch(
@@ -494,87 +490,61 @@ def test_unusable_model_reroutes_at_old_models_floor_never_cheaper(
                 "story_poll_interval": 0.05,
                 "project_root": str(repo),
                 "write_tools_enabled": True,
-                "max_tool_calls": 8,
             },
         )
-        # keyed zai with a second MEDIUM model as the replacement target
-        c.post("/api/v1/providers/zai/key", json={"key": "zai-key"})
-        c.post(
-            "/api/v1/providers/zai/models",
-            json={"model_id": "glm-5.3", "skill": "medium", "cost": "medium"},
-        )
+        c.post("/api/v1/providers/zai-plan/key", json={"key": "zai-key"})
+        c.patch("/api/v1/settings", json={"default_model": "echo/dev"})
         # pin the model, then delete its row: the story now names a model the
         # registry no longer knows
         story = c.post(
             "/api/v1/stories",
-            json={"title": "Deleted model", "model": "zai/glm-4.7"},
+            json={
+                "title": "Deleted model",
+                "model": "zai-plan/glm-4.7",
+                "execution": "headless",
+            },
         ).json()
         zai_models = {
             m["model_id"]: m["row_id"]
             for p in c.get("/api/v1/providers").json()
-            if p["id"] == "zai"
+            if p["id"] == "zai-plan"
             for m in p["models"]
         }
-        res = c.delete(f"/api/v1/providers/zai/models/{zai_models['glm-4.7']}")
+        res = c.delete(f"/api/v1/providers/zai-plan/models/{zai_models['glm-4.7']}")
         assert res.status_code == 204
 
         c.post(f"/api/v1/stories/{story['id']}/queue")
         current = wait_for_status(c, story["id"], "human_review", timeout=30)
-        # re-routed to the other medium model, never the cheaper tiers
-        assert current["model"] == "zai/glm-5.3"
-        assert current["model"] != "echo/dev"
-        assert current["model"] != "zai/glm-4.7-flash"
+        assert current["model"] == "echo/dev"
         reroutes = _notes_with(current, '"replaced"')
         assert reroutes, "expected a reroute note naming old and new"
-        assert reroutes[0]["replaced"] == "zai/glm-4.7"
-        assert reroutes[0]["routed"] == "zai/glm-5.3"
+        assert reroutes[0]["replaced"] == "zai-plan/glm-4.7"
+        assert reroutes[0]["routed"] == "echo/dev"
         assert reroutes[0]["reason"] == "unknown model"
-        assert reroutes[0]["skill"] == "medium"  # the old model's tier
-        # and the coder round actually ran on the replacement
-        assert gateway.calls[-1]["model"] == "zai/glm-5.3"
+        assert "skill" not in reroutes[0]
+        # approve: the coder round runs through the CLI on the replacement
+        c.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
+        _wait_for_code_round(c, story["id"], log)
+        code = cli_calls(log, "code")
+        assert code, "expected a CLI code round"
+        assert code[-1]["model"] == "dev"
+        assert gateway.models[-1] == "echo/dev"
 
 
-def test_no_usable_model_at_floor_keeps_story_queued_and_board_flowing(
+def test_no_default_model_for_replacement_keeps_story_queued_and_board_flowing(
     tmp_path, monkeypatch
 ):
-    """Nothing usable at the skill floor: a routing problem, not a story
+    """No usable replacement (no default model): a routing problem, not a story
     failure — the story stays queued with the reason on error and a note,
     while other stories keep flowing."""
     from fastapi.testclient import TestClient
 
     from app.main import create_app
-    from app.providers import Delta, ToolCall
-
     repo = _coder_repo(tmp_path)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "nofloor.db"))
 
-    class CoderGateway:
-        def __init__(self):
-            self.calls: list[dict] = []
-
-        async def stream_chat(
-            self, *, model, messages, tools=None, max_output_tokens=None
-        ):
-            self.calls.append({"model": model, "tools": tools})
-            n = len(self.calls)
-            if n == 1:  # spec
-                yield Delta(text=MINIMAL_SPEC)
-            elif n == 2:  # ai review
-                yield Delta(text="fine\n\nVERDICT: APPROVED")
-            elif n == 3:  # coder round 1 (the OTHER story)
-                yield ToolCall(
-                    id="w1",
-                    name="write_file",
-                    arguments=json.dumps(
-                        {"path": "other.py", "content": "Z = 3\n"}
-                    ),
-                )
-            elif n == 4:
-                yield Delta(text="wrote other.py")
-            elif n == 5:  # code review
-                yield Delta(text="diff matches spec\n\nVERDICT: APPROVED")
-
-    gateway = CoderGateway()
+    gateway = _ModelRecordingGW()
+    use_script_fake(tmp_path, monkeypatch, gateway)
     app = create_app(gateway=gateway)
     with TestClient(app) as c:
         c.patch(
@@ -583,17 +553,21 @@ def test_no_usable_model_at_floor_keeps_story_queued_and_board_flowing(
                 "story_poll_interval": 0.05,
                 "project_root": str(repo),
                 "write_tools_enabled": True,
-                "max_tool_calls": 8,
             },
         )
-        # a keyed high-skill pin whose provider is then disabled: unusable,
-        # and nothing else in the registry has a high skill tier
-        c.post("/api/v1/providers/anthropic/key", json={"key": "sk-ant"})
+        # a keyed pin whose provider is then disabled: unusable, and there is
+        # no default model to replace it
+        c.patch("/api/v1/settings", json={"default_model": ""})
+        c.post("/api/v1/providers/claude-max/key", json={"key": "sk-ant"})
         story = c.post(
             "/api/v1/stories",
-            json={"title": "High floor", "model": "anthropic/claude-opus-4-6"},
+            json={
+                "title": "High floor",
+                "model": "claude-max/claude-opus-5-5",
+                "execution": "headless",
+            },
         ).json()
-        c.patch("/api/v1/providers/anthropic", json={"enabled": False})
+        c.patch("/api/v1/providers/claude-max", json={"enabled": False})
         c.post(f"/api/v1/stories/{story['id']}/queue")
 
         import time
@@ -607,63 +581,38 @@ def test_no_usable_model_at_floor_keeps_story_queued_and_board_flowing(
             time.sleep(0.05)
 
         assert current["status"] == "queued"  # never failed, never in flight
-        assert "no usable model for skill high" in current["error"]
-        assert current["model"] == "anthropic/claude-opus-4-6"  # not replaced
-        notes = _notes_with(current, "no usable model for skill high")
+        assert "no default model" in current["error"]
+        assert current["model"] == "claude-max/claude-opus-5-5"  # not replaced
+        notes = _notes_with(current, "no default model")
         assert notes, "expected a routing-error note event"
         assert notes[0]["reason"] == "provider disabled"
-        assert notes[0]["model"] == "anthropic/claude-opus-4-6"
+        assert notes[0]["model"] == "claude-max/claude-opus-5-5"
 
-        # the scheduler is not blocked: a low-skill story still runs to the
+        # the scheduler is not blocked: a pinned story still runs to the
         # human gate on echo
-        other = c.post("/api/v1/stories", json={"title": "Flowing", "skill": "low"})
+        other = c.post(
+            "/api/v1/stories",
+            json={"title": "Flowing", "model": "echo/dev", "execution": "headless"},
+        )
         other_id = other.json()["id"]
         c.post(f"/api/v1/stories/{other_id}/queue")
         done = wait_for_status(c, other_id, "human_review", timeout=30)
         assert done["model"] == "echo/dev"
 
 
-def test_deleted_provider_row_falls_back_to_story_skill_floor(
+def test_deleted_provider_row_reroutes_to_default_model(
     tmp_path, monkeypatch
 ):
-    """The pinned model's PROVIDER row is gone: its tier dies with it, so the
-    floor falls back to the story's own skill (medium here) and the reroute
-    note records that fallback tier."""
+    """The pinned model's PROVIDER row is gone: the story reroutes to the
+    settings default_model."""
     from fastapi.testclient import TestClient
 
     from app.main import create_app
-    from app.providers import Delta, ToolCall
-
     repo = _coder_repo(tmp_path)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "fallback.db"))
 
-    class CoderGateway:
-        def __init__(self):
-            self.calls: list[dict] = []
-
-        async def stream_chat(
-            self, *, model, messages, tools=None, max_output_tokens=None
-        ):
-            self.calls.append({"model": model, "tools": tools})
-            n = len(self.calls)
-            if n == 1:  # spec
-                yield Delta(text=MINIMAL_SPEC)
-            elif n == 2:  # ai review
-                yield Delta(text="fine\n\nVERDICT: APPROVED")
-            elif n == 3:  # coder round 1
-                yield ToolCall(
-                    id="w1",
-                    name="write_file",
-                    arguments=json.dumps(
-                        {"path": "fallback.py", "content": "W = 4\n"}
-                    ),
-                )
-            elif n == 4:
-                yield Delta(text="wrote fallback.py")
-            elif n == 5:  # code review
-                yield Delta(text="diff matches spec\n\nVERDICT: APPROVED")
-
-    gateway = CoderGateway()
+    gateway = _ModelRecordingGW()
+    log = use_script_fake(tmp_path, monkeypatch, gateway)
     app = create_app(gateway=gateway)
     with TestClient(app) as c:
         c.patch(
@@ -672,34 +621,40 @@ def test_deleted_provider_row_falls_back_to_story_skill_floor(
                 "story_poll_interval": 0.05,
                 "project_root": str(repo),
                 "write_tools_enabled": True,
-                "max_tool_calls": 8,
+                "default_model": "echo/dev",
             },
         )
-        # a keyed medium pin on ollama (its qwen2.5-coder is medium/low); the
-        # story's own skill is also medium, so the fallback floor is medium
-        # and the keyed zai medium model is the target
-        c.post("/api/v1/providers/ollama/key", json={"key": "ollama-key"})
-        c.post("/api/v1/providers/zai/key", json={"key": "zai-key"})
+        # a keyed pin on claude-max; the default model echo/dev is the target
+        c.post(
+            "/api/v1/providers/claude-max/key",
+            json={"key": "sk-ant-oat01-phase-test-token-0123456789"},
+        )
+        c.post("/api/v1/providers/zai-plan/key", json={"key": "zai-key"})
         story = c.post(
             "/api/v1/stories",
             json={
                 "title": "Deleted provider",
-                "model": "ollama/qwen2.5-coder",
-                "skill": "medium",
+                "model": "claude-max/claude-sonnet-5-5",
+                "execution": "headless",
             },
         ).json()
-        assert c.delete("/api/v1/providers/ollama").status_code == 204
+        assert c.delete("/api/v1/providers/claude-max").status_code == 204
 
         c.post(f"/api/v1/stories/{story['id']}/queue")
         current = wait_for_status(c, story["id"], "human_review", timeout=30)
-        assert current["model"] == "zai/glm-4.7"  # medium, not echo/dev
+        assert current["model"] == "echo/dev"
         reroutes = _notes_with(current, '"replaced"')
         assert reroutes, "expected a reroute note naming old and new"
-        assert reroutes[0]["replaced"] == "ollama/qwen2.5-coder"
-        assert reroutes[0]["routed"] == "zai/glm-4.7"
+        assert reroutes[0]["replaced"] == "claude-max/claude-sonnet-5-5"
+        assert reroutes[0]["routed"] == "echo/dev"
         assert reroutes[0]["reason"] == "unknown model"
-        assert reroutes[0]["skill"] == "medium"  # the story-skill fallback
-        assert gateway.calls[-1]["model"] == "zai/glm-4.7"
+        assert "skill" not in reroutes[0]
+        c.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
+        _wait_for_code_round(c, story["id"], log)
+        code = cli_calls(log, "code")
+        assert code, "expected a CLI code round"
+        assert code[-1]["model"] == "dev"
+        assert gateway.models[-1] == "echo/dev"
 
 def wait_for_status(client, story_id: str, want: str, timeout: float = 30.0) -> dict:
     import time
@@ -723,8 +678,262 @@ def test_default_model_prefers_keyed_provider_over_echo(client):
     assert registry.default_model() == "echo/dev"
 
     # adding a key makes that provider's medium model the default
-    client.post("/api/v1/providers/zai/key", json={"key": "zai-key"})
-    assert registry.default_model() == "zai/glm-4.7"
+    client.post("/api/v1/providers/zai-plan/key", json={"key": "zai-key"})
+    assert registry.default_model() == "zai-plan/glm-4.7"
 
-    # and /models reflects it for the chat picker
-    assert client.get("/api/v1/models").json()["default_model"] == "zai/glm-4.7"
+    # and /models reflects it for the chat picker (once the fixture's
+    # settings default_model, which outranks it, is cleared)
+    _clear_default_model(client)
+    assert client.get("/api/v1/models").json()["default_model"] == "zai-plan/glm-4.7"
+
+
+def test_no_model_no_skill_story_runs_on_settings_default_model(client, monkeypatch):
+    dead_ollama(monkeypatch)
+    client.post(
+        "/api/v1/providers/claude-max/key",
+        json={"key": "sk-ant-oat01-phase-test-token-0123456789"},
+    )
+    model = "claude-max/claude-sonnet-5-5"
+    assert (
+        client.patch("/api/v1/settings", json={"default_model": model}).status_code
+        == 200
+    )
+    runner = client.app.state.story_runner
+    registry = client.app.state.registry
+    assert registry.story_default_model({"default_model": model}) == model
+    res = client.post("/api/v1/stories", json={"title": "No model"})
+    sid = res.json()["id"]
+    # simulate a story created without a model (e.g. legacy rows)
+    from sqlmodel import Session
+
+    from app.models import Story
+
+    with Session(client.app.state.engine) as db:
+        s = db.get(Story, sid)
+        s.model = None
+        db.add(s)
+        db.commit()
+    client.post(f"/api/v1/stories/{sid}/queue")
+    deadline = time.time() + 30
+    current = {}
+    while time.time() < deadline:
+        current = client.get(f"/api/v1/stories/{sid}").json()
+        if current["model"]:
+            break
+        time.sleep(0.05)
+    assert current["model"] == model
+    assert runner is not None
+
+
+def test_billing_errors_classify_as_infra_before_rate_limit():
+    from app.providers import GatewayError
+    from app.runner import classify_provider_error
+
+    assert (
+        classify_provider_error(
+            GatewayError("insufficient_quota", http_status=429, error_type="RateLimitError")
+        )
+        == "infra"
+    )
+    assert (
+        classify_provider_error(GatewayError("pay up", http_status=402)) == "infra"
+    )
+    assert (
+        classify_provider_error(
+            GatewayError("usage limit reached", http_status=429, provider_code="1308")
+        )
+        == "rate_limit"
+    )
+
+
+def test_credit_balance_error_fails_story_as_infrastructure(client):
+    from sqlmodel import Session
+
+    from app.models import Story
+    from app.providers import GatewayError
+
+    sid = client.post("/api/v1/stories", json={"title": "Credit"}).json()["id"]
+    with Session(client.app.state.engine) as db:
+        s = db.get(Story, sid)
+        s.status = "in_progress"
+        s.model = "anthropic/claude-fable-5"
+        db.add(s)
+        db.commit()
+    client.app.state.story_runner._handle_gateway_error(
+        sid,
+        GatewayError(
+            "credit balance is too low",
+            http_status=400,
+            error_type="BadRequestError",
+            model="anthropic/claude-fable-5",
+        ),
+    )
+    current = client.get(f"/api/v1/stories/{sid}").json()
+    assert current["status"] == "failed"
+    assert current["error"].startswith("infrastructure:")
+    assert "anthropic" in current["error"]
+    assert current["model"] == "anthropic/claude-fable-5"
+    notes = [json.loads(e["data"]) if isinstance(e["data"], str) else e["data"]
+             for e in current["events"] if e["kind"] == "note"]
+    assert any(n.get("provider_id") == "anthropic" and n.get("billing") for n in notes)
+
+
+def test_gateway_claude_limit_sets_hold_and_requeues(client, monkeypatch):
+    from datetime import UTC, datetime
+
+    from sqlmodel import Session
+
+    from app import runner as runner_mod
+    from app.models import Story
+    from app.providers import GatewayError
+
+    monkeypatch.setattr(
+        runner_mod, "utcnow", lambda: datetime(2026, 11, 12, 17, 47, 39, tzinfo=UTC)
+    )
+    sid = client.post("/api/v1/stories", json={"title": "Limit"}).json()["id"]
+    with Session(client.app.state.engine) as db:
+        s = db.get(Story, sid)
+        s.status = "in_progress"
+        db.add(s)
+        db.commit()
+    runner = client.app.state.story_runner
+    runner._handle_gateway_error(
+        sid,
+        GatewayError(
+            "[claude-max] rate limit: You've hit your 5-hour limit · resets 7pm (UTC)",
+            model="claude-max/opus",
+        ),
+    )
+    assert client.get(f"/api/v1/stories/{sid}").json()["status"] == "queued"
+    holds = runner.provider_holds()
+    assert holds[0]["provider_id"] == "claude-max"
+    assert datetime.fromisoformat(holds[0]["until"]) == datetime(2026, 11, 12, 19, 0, tzinfo=UTC)
+
+
+LIMIT_NOW_TEXT = "rate limit: You've hit your 5-hour limit · resets 11pm (UTC)"
+
+
+def _modelless_limit_error(client, monkeypatch, text: str, story_model: str | None):
+    """A story in `in_progress` hit by a usage-limit GatewayError that carries
+    no model (the claude_code spec path, simulated): (story id, holds)."""
+    from datetime import UTC, datetime
+
+    from sqlmodel import Session
+
+    from app import runner as runner_mod
+    from app.models import Story
+    from app.providers import GatewayError
+
+    monkeypatch.setattr(
+        runner_mod, "utcnow", lambda: datetime(2026, 11, 12, 17, 47, 39, tzinfo=UTC)
+    )
+    sid = client.post("/api/v1/stories", json={"title": "Limit"}).json()["id"]
+    with Session(client.app.state.engine) as db:
+        s = db.get(Story, sid)
+        s.status = "in_progress"
+        s.model = story_model
+        db.add(s)
+        db.commit()
+    runner = client.app.state.story_runner
+    runner._handle_gateway_error(sid, GatewayError(text))
+    assert client.get(f"/api/v1/stories/{sid}").json()["status"] == "queued"
+    assert "" not in runner._provider_holds
+    return sid, runner.provider_holds()
+
+
+def test_modelless_claude_limit_holds_the_spec_model_provider(client, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    from app import headless as headless_exec
+    from app import runner as runner_mod
+
+    res = client.patch("/api/v1/settings", json={"spec_model": "claude-max/claude-opus-5-5"})
+    assert res.status_code == 200, res.text
+    text = f"[claude-max] {LIMIT_NOW_TEXT}"
+    _, holds = _modelless_limit_error(client, monkeypatch, text, "echo/dev")
+    now = datetime(2026, 11, 12, 17, 47, 39, tzinfo=UTC)
+    reset = headless_exec.parse_claude_reset(text, now)
+    assert reset == datetime(2026, 11, 12, 23, 0, tzinfo=UTC)
+    # the reset is past the quota window, so the hold is capped
+    capped = min(reset, now + timedelta(seconds=runner_mod.PROVIDER_HOLD_MAX_SECONDS))
+    assert [(h["provider_id"], datetime.fromisoformat(h["until"])) for h in holds] == [
+        ("claude-max", capped)
+    ]
+
+
+def test_modelless_claude_limit_without_any_model_holds_the_tagged_provider(
+    client, monkeypatch
+):
+    _, holds = _modelless_limit_error(
+        client, monkeypatch, f"[claude-max] {LIMIT_NOW_TEXT}", None
+    )
+    assert [h["provider_id"] for h in holds] == ["claude-max"]
+
+
+def test_modelless_claude_limit_with_an_unknown_tag_or_none_holds_every_claude_code(
+    client, monkeypatch
+):
+    claude_code = sorted(
+        p["id"] for p in client.get("/api/v1/providers").json() if p["kind"] == "claude_code"
+    )
+    assert "claude-max" in claude_code
+    for text in (LIMIT_NOW_TEXT, f"[no-such-provider] {LIMIT_NOW_TEXT}"):
+        client.app.state.story_runner._provider_holds.clear()
+        _, holds = _modelless_limit_error(client, monkeypatch, text, None)
+        assert sorted(h["provider_id"] for h in holds) == claude_code
+
+
+def test_headless_claude_limit_fixture_requeues_story_and_holds_provider(tmp_path, monkeypatch):
+    import asyncio
+    from datetime import UTC, datetime
+    from pathlib import Path
+
+    from sqlmodel import Session
+    from test_slots import (
+        SlotGateway,
+        coder_settings,
+        drain,
+        launch_coders,
+        make_runner,
+        status_of,
+    )
+
+    from app import headless as headless_exec
+    from app import runner as runner_mod
+    from app.models import Story, StoryStatus
+
+    now = datetime(2026, 11, 12, 17, 47, 39, tzinfo=UTC)
+    monkeypatch.setattr(runner_mod, "utcnow", lambda: now)
+    fixture = Path(__file__).parent / "fixtures" / "claude_max_5h_limit_20261112.jsonl"
+    stream = headless_exec.StreamReader((), lambda _p: None)
+    stream.feed(fixture.read_text().strip())
+    outcome = headless_exec.map_outcome(
+        exit_code=1, stderr="", stream=stream,
+        config=headless_exec.HeadlessConfig(base_url="", api_key="", model="m"),
+        duration_ms=1, transcript_path=None,
+    )
+    assert outcome.transient_kind == "rate_limit"
+
+    runner = make_runner(tmp_path, SlotGateway(), **coder_settings(tmp_path))
+    from conftest import MINIMAL_SPEC
+
+    with Session(runner.engine) as db:
+        story = Story(
+            title="limit", status=StoryStatus.EXECUTING, model="claude-max/opus",
+            spec=MINIMAL_SPEC, execution="headless",
+        )
+        db.add(story)
+        db.commit()
+        sid = story.id
+
+    monkeypatch.setattr(headless_exec, "run_code_stage", lambda **kw: outcome)
+
+    async def scenario() -> None:
+        launch_coders(runner, [sid])
+        await drain(runner)
+
+    asyncio.run(scenario())
+    assert status_of(runner, sid) == StoryStatus.QUEUED
+    holds = runner.provider_holds()
+    assert [h["provider_id"] for h in holds] == ["claude-max"]
+    assert datetime.fromisoformat(holds[0]["until"]) == datetime(2026, 11, 12, 19, 0, tzinfo=UTC)

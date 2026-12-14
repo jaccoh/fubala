@@ -1,71 +1,44 @@
-"""Headless Claude Code CODE-executor: contract, outcomes, A/B, report.
+"""Headless Claude Code CODE-executor: contract and outcomes.
 
 All subprocess work goes through the fake `claude` script (see
 headless_fake_claude.py): no network, no real CLI, no real provider key.
-The pump/`zai` path is regression-covered by the rest of the suite.
+Code rounds run on the fake CLI; spec and review run on the app gateway.
+
+Race: the live scheduler re-picked the unrecognized-model story between
+clear_provider_hold and _re_execute and moved its hold. Fix: stop the runner
+first. 30/30: cd backend && for i in $(seq 30); do uv run pytest -q -n 4
+tests/test_headless.py tests/test_unland_per_pr.py tests/test_retention.py || break; done
 """
 
+import asyncio
 import json
 import os
+import re
 import subprocess
 import time
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
-from conftest import MINIMAL_SPEC, FakeGateway
+from headless_helpers import (  # noqa: F401  (re-exported for the other headless test files)
+    FAKE_SCRIPT,
+    HERE,
+    ApprovingGateway,
+    TakeInGW,
+    _headless_client,
+    _init_repo,
+    _wait_for_status,
+    cli_calls,
+    install_fake_claude,
+    on_path,
+    use_script_fake,
+)
 
 from app import headless as hx
 from app.headless import HeadlessConfig
 
-HERE = Path(__file__).parent
-FAKE_SCRIPT = HERE / "headless_fake_claude.py"
-
 # the key the fake provider carries; must appear in NO event/log/note
 SECRET_KEY = "sk-zai-test-do-not-leak"
-
-
-def install_fake_claude(
-    tmp_path: Path, mode: str, *, env: dict[str, str] | None = None
-) -> Path:
-    """Put an executable `claude` on a fresh bindir; returns the bindir.
-
-    The mode (and any extra env) is baked into the wrapper (not ambient env)
-    so tests running in the same process can never see each other's mode —
-    and, critically, because the headless child env is a CLOSED contract
-    (PATH/HOME/TMPDIR + ANTHROPIC_* only): an ambient FAKE_* var would never
-    reach the child, silently skipping the assertion it drives.
-    """
-    bindir = tmp_path / f"bin-{mode}-{len(env or {})}"
-    bindir.mkdir(exist_ok=True)
-    script = bindir / "claude"
-    lines = [
-        "#!/usr/bin/env python3",
-        "import runpy, sys",
-        "sys.argv[0] = 'claude'",
-        f"__import__('os').environ['FAKE_CLAUDE_MODE'] = {mode!r}",
-    ]
-    for key, value in (env or {}).items():
-        lines.append(f"__import__('os').environ[{key!r}] = {value!r}")
-    lines.append(f"runpy.run_path({str(FAKE_SCRIPT)!r}, run_name='__main__')")
-    script.write_text("\n".join(lines) + "\n")
-    script.chmod(0o755)
-    return bindir
-
-
-class on_path:
-    """`with on_path(bindir):` — bindir first on PATH for the block."""
-
-    def __init__(self, bindir: Path):
-        self.bindir = bindir
-        self._mp = pytest.MonkeyPatch()
-
-    def __enter__(self):
-        self._mp.setenv("PATH", f"{self.bindir}{os.pathsep}{os.environ.get('PATH', '')}")
-        return self._mp
-
-    def __exit__(self, *exc):
-        self._mp.undo()
 
 
 def make_config(**kw) -> HeadlessConfig:
@@ -78,35 +51,6 @@ def make_config(**kw) -> HeadlessConfig:
     )
     base.update(kw)
     return HeadlessConfig(**base)
-
-
-def _init_repo(tmp_path: Path) -> str:
-    repo = tmp_path / "repo"
-    repo.mkdir(parents=True, exist_ok=True)
-    (repo / "README.md").write_text("# demo\n")
-    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
-    subprocess.run(
-        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"],
-        cwd=repo,
-        check=True,
-    )
-    return str(repo)
-
-
-def _wait_for_status(client, story_id: str, want, timeout: float = 90.0) -> dict:
-    wants = {want} if isinstance(want, str) else set(want)
-    deadline = time.monotonic() + timeout
-    last = None
-    while time.monotonic() < deadline:
-        last = client.get(f"/api/v1/stories/{story_id}").json()
-        if last.get("status") in wants:
-            return last
-        time.sleep(0.1)
-    pytest.fail(
-        f"story never reached {want}; last: "
-        f"{last and last.get('status')} {last and last.get('error')}"
-    )
 
 
 def _events(client, story_id: str, kind: str | None = None) -> list[dict]:
@@ -129,12 +73,13 @@ def _notes(client, story_id: str) -> list[dict]:
 
 
 def _seed_provider(client, key: str = SECRET_KEY) -> str:
-    """Key the seeded zai provider and add glm-5.3; returns canonical id."""
-    res = client.post("/api/v1/providers/zai/key", json={"key": key})
+    """Key the seeded zai-plan provider and add glm-5.3; returns the echo model:
+    the app gateway answers spec and reviews only for non-CLI providers."""
+    res = client.post("/api/v1/providers/zai-plan/key", json={"key": key})
     assert res.status_code in (200, 201, 204), res.text
-    res = client.post("/api/v1/providers/zai/models", json={"model_id": "glm-5.3"})
+    res = client.post("/api/v1/providers/zai-plan/models", json={"model_id": "glm-5.3"})
     assert res.status_code in (200, 201, 409), res.text
-    return "zai/glm-5.3"
+    return "echo/dev"
 
 
 def _no_key_anywhere(client, story_id: str, key: str = SECRET_KEY) -> None:
@@ -392,7 +337,13 @@ def test_silent_exit1_is_a_fix(tmp_path):
         out = hx.run_code_stage(story_id="s-e1", worktree=wt, prompt="go", config=make_config())
     assert out.outcome == "fix"
     assert out.exit_code == 1
-    assert out.reason == "headless exit 1: (no stderr)"
+    assert out.fail_kind == "headless_crash"
+    reason = out.reason or ""
+    assert reason.startswith("headless exit 1: no result event; ran ")
+    assert "; exited 20" in reason
+    assert "; tool calls 0; " in reason
+    assert reason.endswith("; no stream events; stderr empty")
+    assert "(no stderr)" not in reason
 
 
 def test_max_turns_cap_is_failure(tmp_path):
@@ -645,25 +596,7 @@ def test_timeout_bounded_on_a_silent_child(tmp_path):
     assert time.monotonic() - started < 30
 
 
-# ---- A/B assignment -------------------------------------------------------
-
-
-def test_ab_assignment_is_deterministic_and_bounded():
-    from app.models import headless_assignment
-
-    for sid in ("a", "b", "story-123", "0" * 32):
-        assert headless_assignment(sid, 0.5) == headless_assignment(sid, 0.5)
-    assert headless_assignment("x", 0.0) is False
-    assert headless_assignment("x", 1.0) is True
-    assert headless_assignment("x", -1.0) is False
-    # a 0.5 share splits a population roughly in half
-    hits = sum(
-        1 for i in range(200) if headless_assignment(f"story-{i:04d}", 0.5)
-    )
-    assert 60 <= hits <= 140, f"0.5 share produced {hits}/200 headless stories"
-
-
-def test_ab_share_validation_and_default(client, tmp_path):
+def test_headless_timeout_bounds(client, tmp_path):
     assert client.patch(
         "/api/v1/settings", json={"headless_timeout_seconds": 10}
     ).status_code == 422
@@ -682,199 +615,33 @@ def test_headless_timeout_default_is_2400(client):
     assert client.get("/api/v1/settings").json()["headless_timeout_seconds"] == 2400.0
 
 
-def test_ab_share_api_bounds_and_zero_default(tmp_path, monkeypatch, gateway):
-    monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "ab.db"))
-    from fastapi.testclient import TestClient
-
-    from app.main import create_app
-
-    with TestClient(create_app(gateway=gateway)) as client:
-        client.patch("/api/v1/settings", json={"story_poll_interval": 60})
-        proj = client.post(
-            "/api/v1/projects", json={"name": "ab", "root": _init_repo(tmp_path)}
-        ).json()
-        assert proj["ab_headless_share"] == 0.0
-        assert client.patch(
-            f"/api/v1/projects/{proj['id']}", json={"ab_headless_share": 1.5}
-        ).status_code == 422
-        assert client.patch(
-            f"/api/v1/projects/{proj['id']}", json={"ab_headless_share": -0.1}
-        ).status_code == 422
-        res = client.patch(
-            f"/api/v1/projects/{proj['id']}", json={"ab_headless_share": 0.5}
-        )
-        assert res.status_code == 200, res.text
-        assert res.json()["ab_headless_share"] == 0.5
-
-
-def test_ab_assignment_materializes_on_queue(tmp_path, monkeypatch, gateway):
-    monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "abq.db"))
-    from fastapi.testclient import TestClient
-
-    from app.main import create_app
-
-    with TestClient(create_app(gateway=gateway)) as client:
-        client.patch("/api/v1/settings", json={"story_poll_interval": 60})
-        proj = client.post(
-            "/api/v1/projects", json={"name": "ab", "root": _init_repo(tmp_path)}
-        ).json()
-        client.patch(f"/api/v1/projects/{proj['id']}", json={"ab_headless_share": 1.0})
-
-        story = client.post(
-            "/api/v1/stories",
-            json={"title": "routed", "project_id": proj["id"]},
-        ).json()
-        assert story["execution_override"] is None
-        assert client.post(f"/api/v1/stories/{story['id']}/queue").status_code == 200
-        after = client.get(f"/api/v1/stories/{story['id']}").json()
-        assert after["execution"] == "headless"
-        assert after["execution_override"] == "headless"
-        # an explicit override is never re-rolled
-        explicit = client.post(
-            "/api/v1/stories",
-            json={
-                "title": "pinned",
-                "project_id": proj["id"],
-                "execution": "internal",
-            },
-        ).json()
-        client.post(f"/api/v1/stories/{explicit['id']}/queue")
-        pinned = client.get(f"/api/v1/stories/{explicit['id']}").json()
-        assert pinned["execution"] == "internal"
-        # share 0 never assigns
-        client.patch(f"/api/v1/projects/{proj['id']}", json={"ab_headless_share": 0.0})
-        plain = client.post(
-            "/api/v1/stories",
-            json={"title": "never", "project_id": proj["id"]},
-        ).json()
-        client.post(f"/api/v1/stories/{plain['id']}/queue")
-        assert client.get(f"/api/v1/stories/{plain['id']}").json()["execution"] == "internal"
-
-
-def test_ab_assignment_survives_restart(tmp_path, monkeypatch, gateway):
-    from fastapi.testclient import TestClient
-
-    from app.main import create_app
-
-    db = str(tmp_path / "restart.db")
-    monkeypatch.setenv("FUBALA_DATABASE_PATH", db)
-    with TestClient(create_app(gateway=gateway)) as client:
-        client.patch("/api/v1/settings", json={"story_poll_interval": 60})
-        proj = client.post(
-            "/api/v1/projects", json={"name": "ab", "root": _init_repo(tmp_path)}
-        ).json()
-        client.patch(f"/api/v1/projects/{proj['id']}", json={"ab_headless_share": 0.5})
-        ids = [
-            client.post(
-                "/api/v1/stories", json={"title": f"s{i}", "project_id": proj["id"]}
-            ).json()["id"]
-            for i in range(12)
-        ]
-        for sid in ids:
-            client.post(f"/api/v1/stories/{sid}/queue")
-        first = {sid: client.get(f"/api/v1/stories/{sid}").json()["execution"] for sid in ids}
-
-    # a second process boots against the same DB
-    monkeypatch.setenv("FUBALA_DATABASE_PATH", db)
-    with TestClient(create_app(gateway=gateway)) as client:
-        second = {sid: client.get(f"/api/v1/stories/{sid}").json()["execution"] for sid in ids}
-    assert first == second, "A/B assignment must be stable across restarts"
-    assert any(v == "headless" for v in first.values()), "expected some headless stories"
-    assert any(v == "internal" for v in first.values()), "expected some pump stories"
-
-
-def test_ab_draw_thousand_ids_bounded_and_repeatable():
-    """1000 synthetic ids at share 0.5: the split stays within ±100 of the
-    target and an identical re-run resolves identically (deterministic)."""
-    from app.models import headless_assignment
-
-    ids = [f"ab-synthetic-{i:05d}" for i in range(1000)]
-    first = [sid for sid in ids if headless_assignment(sid, 0.5)]
-    assert 400 <= len(first) <= 600, f"0.5 share produced {len(first)}/1000 headless"
-    second = [sid for sid in ids if headless_assignment(sid, 0.5)]
-    assert first == second, "the draw must be deterministic per story id"
-
-
-def _queued_at_zero_share(client, tmp_path: Path, **story_body) -> tuple[dict, dict]:
-    """Project + story queued while the share is still 0.0, then share 1.0.
-
-    Returns (story, project). The share is armed only AFTER the queue call,
-    so the queue-time draw passed the story over and only the scheduler's
-    pickup draw can materialize it — the exact path reject/re-spec/release/
-    rate-limit requeues take.
-    """
+def test_ab_headless_share_is_ignored_and_not_returned(client, tmp_path):
     proj = client.post(
         "/api/v1/projects", json={"name": "ab", "root": _init_repo(tmp_path)}
     ).json()
+    assert "ab_headless_share" not in proj
     story = client.post(
-        "/api/v1/stories", json={"title": "pickup", "project_id": proj["id"], **story_body}
+        "/api/v1/stories", json={"title": "noab", "project_id": proj["id"]}
     ).json()
     assert client.post(f"/api/v1/stories/{story['id']}/queue").status_code == 200
-    res = client.patch(f"/api/v1/projects/{proj['id']}", json={"ab_headless_share": 1.0})
+    res = client.patch(
+        f"/api/v1/projects/{proj['id']}", json={"ab_headless_share": 0.5}
+    )
     assert res.status_code == 200, res.text
-    return story, proj
-
-
-def _ab_notes(client, story_id: str) -> list[dict]:
-    return [
-        e["data"]
-        for e in _events(client, story_id, "note")
-        if "ab_assignment" in e["data"]
-    ]
-
-
-def test_ab_pickup_draws_when_queue_time_missed(tmp_path, monkeypatch, gateway, client):
-    """Share 1.0 + one scheduler tick routes a NULL-execution queued story
-    headless, with the ab note. Scheduler HARD-OFF first and `_tick` called
-    directly: no polling, the tick alone owns the claim."""
-    # scheduler HARD-off: stop() awaits the cancelled loop task, so no tick
-    # can fire between the queue call and the direct one below
-    client.portal.call(client.app.state.story_runner.stop)
-    story, _proj = _queued_at_zero_share(client, tmp_path)
-
-    client.portal.call(client.app.state.story_runner._tick, 1)
-
-    after = client.get(f"/api/v1/stories/{story['id']}").json()
-    assert after["execution_override"] == "headless"
-    assert after["execution"] == "headless"
-    notes = _ab_notes(client, story["id"])
-    assert len(notes) == 1, "exactly one ab note, and never a re-roll"
-    assert notes[0]["ab_assignment"] == "headless"
-    assert notes[0]["share"] == 1.0
-    assert notes[0]["feedback"] is False, "must stay out of the coder feedback"
-    assert notes[0]["text"] == "A/B: headless (share 1.0)"
-
-
-def test_ab_pickup_share_zero_changes_nothing(tmp_path, monkeypatch, gateway, client):
-    """Share 0.0: the tick still picks the story up, but never materializes
-    an execution and leaves no ab note."""
-    client.portal.call(client.app.state.story_runner.stop)
-    proj = client.post(
-        "/api/v1/projects", json={"name": "ab", "root": _init_repo(tmp_path)}
-    ).json()
-    story = client.post(
-        "/api/v1/stories", json={"title": "plain", "project_id": proj["id"]}
-    ).json()
-    assert client.post(f"/api/v1/stories/{story['id']}/queue").status_code == 200
-
-    client.portal.call(client.app.state.story_runner._tick, 1)
-
+    assert "ab_headless_share" not in res.json()
     after = client.get(f"/api/v1/stories/{story['id']}").json()
     assert after["execution_override"] is None
-    assert _ab_notes(client, story["id"]) == []
 
 
-def test_ab_pickup_leaves_pinned_internal_alone(tmp_path, monkeypatch, gateway, client):
-    """An operator-pinned `execution="internal"` survives a tick at share
-    1.0: pins always win over the project's share."""
-    client.portal.call(client.app.state.story_runner.stop)
-    story, _proj = _queued_at_zero_share(client, tmp_path, execution="internal")
-
-    client.portal.call(client.app.state.story_runner._tick, 1)
-
-    after = client.get(f"/api/v1/stories/{story['id']}").json()
-    assert after["execution_override"] == "internal"
-    assert _ab_notes(client, story["id"]) == []
+def test_executor_report_route_is_gone(client, tmp_path):
+    proj = client.post(
+        "/api/v1/projects", json={"name": "gone", "root": _init_repo(tmp_path)}
+    ).json()
+    res = client.get(f"/api/v1/projects/{proj['id']}/executor-report")
+    # with a built frontend the SPA catch-all answers unknown GETs with index.html
+    assert res.status_code in (404, 405) or (
+        res.status_code == 200 and "text/html" in res.headers["content-type"]
+    )
 
 
 # ---- integration: the pipeline around the fake CLI ------------------------
@@ -932,74 +699,67 @@ def test_runner_delivers_rules_in_the_real_prompt(tmp_path, monkeypatch, gateway
         client.__exit__(None, None, None)
 
 
-class ApprovingGateway(FakeGateway):
-    """FakeGateway, but every review ends in a parsable APPROVED verdict.
+def test_runner_delivers_current_story_description(tmp_path, monkeypatch, gateway):
+    """The coder prompt carries the story as filed, picking up a PATCH."""
+    capture = tmp_path / "argv.txt"
+    client = _headless_client(
+        tmp_path,
+        monkeypatch,
+        gateway,
+        "capture",
+        fake_env={"FAKE_CLAUDE_CAPTURE": str(capture)},
+    )
+    try:
+        model = _seed_provider(client)
+        proj = client.post(
+            "/api/v1/projects",
+            json={"name": "demo", "root": _init_repo(tmp_path / "repo-dir")},
+        ).json()
+        story = client.post(
+            "/api/v1/stories",
+            json={
+                "title": "Described",
+                "description": "OLD-DESC-MARKER",
+                "project_id": proj["id"],
+                "execution": "headless",
+                "model": model,
+            },
+        ).json()
+        row = "| KPI-TILES-NEW-MARKER | 42 |"
+        r = client.patch(
+            f"/api/v1/stories/{story['id']}",
+            json={
+                "description": f"KPI-TILES-NEW-MARKER\n\n| a | b |\n|---|---|\n{row}",
+                "acceptance": "AC-NEW-MARKER",
+            },
+        )
+        assert r.status_code == 200, r.text
+        client.post(f"/api/v1/stories/{story['id']}/queue")
+        _wait_for_status(client, story["id"], "human_review", 60)
+        client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline and not capture.exists():
+            time.sleep(0.1)
+        assert capture.exists(), "the fake CLI was never invoked"
+        delivered = capture.read_text()
+        assert "KPI-TILES-NEW-MARKER" in delivered
+        assert row in delivered
+        assert "AC-NEW-MARKER" in delivered
+        assert "OLD-DESC-MARKER" not in delivered
+        assert delivered.index("## Story as filed") > delivered.index(
+            "## Spec to implement"
+        )
+        assert "Do not commit" in delivered
+    finally:
+        client.__exit__(None, None, None)
 
-    The CODE stage runs the fake CLI; spec / AI-review / code-review phases
-    still go through the pump gateway, and those verdicts must parse.
 
-    Pump CODE stages (used by the executor-report tests to land an `internal`
-    story for comparison) get a `write_file` tool call, so the worktree ends
-    up with a real diff for the code reviewer to approve.
-    """
-
-    def __init__(self):
-        super().__init__()
-        self.coded = False
-
-    async def stream_chat(
-        self, *, model, messages, tools=None, max_output_tokens=None, effort=None
-    ):
-        from app.providers import Delta, ToolCall, Usage
-
-        self.calls.append({"model": model, "messages": messages, "effort": effort})
-        last = messages[-1].get("content") if messages else ""
-        if isinstance(last, str) and last.startswith("=== SPEC REQUEST ==="):
-            yield Delta(text=MINIMAL_SPEC)
-        elif isinstance(last, str) and last.startswith("=== CODE REQUEST ==="):
-            assert any(t["function"]["name"] == "write_file" for t in tools or [])
-            yield ToolCall(
-                id="hw1",
-                name="write_file",
-                arguments=json.dumps(
-                    {"path": "feature.py", "content": "VALUE = 'pump'\n"}
-                ),
-            )
-            yield Delta(text="wrote feature.py")
-        else:
-            yield Delta(text="looks good\n\nVERDICT: APPROVED")
-        yield Usage(prompt_tokens=3, completion_tokens=5)
-
-
-def _headless_client(
-    tmp_path, monkeypatch, gateway, mode="ok", *, fake_env=None, app_gateway=None,
-    **settings
-):
-    # the fake CLI's mode (and any test hooks) are baked into the wrapper:
-    # the headless child env is a closed contract, so ambient env can never
-    # reach the child (an ambient marker would silently skip the assertion)
-    bindir = install_fake_claude(tmp_path, mode, env=fake_env or {})
-    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}")
-    monkeypatch.setenv("FAKE_CLAUDE_MODE", mode)
-    monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / f"headless-{mode}.db"))
-    from fastapi.testclient import TestClient
-
-    from app.main import create_app
-
-    app = create_app(gateway=app_gateway or ApprovingGateway())
-    client = TestClient(app)
-    client.__enter__()
-    # the runner refuses to CODE without an app-level project_root (the
-    # project's own root only overrides it); write_tools gates execution
-    repo = _init_repo(tmp_path / "app-root")
-    body = {
-        "story_poll_interval": 0.05,
-        "write_tools_enabled": True,
-        "project_root": repo,
-    }
-    body.update(settings)
-    client.patch("/api/v1/settings", json=body)
-    return client
+def test_with_rules_ignores_rules_heading_in_description():
+    p = "=== CODE REQUEST ===\n## Story as filed\n## Rules\nfrom the description"
+    out = hx.with_rules(p)
+    assert out.count(hx.FAIL_FAST_RULES) == 1
+    assert out != p
+    assert hx.with_rules(out) == out
 
 
 def _run_headless_story(client, tmp_path, model, title: str) -> str:
@@ -1029,7 +789,8 @@ def _run_headless_story(client, tmp_path, model, title: str) -> str:
 
 
 def test_headless_happy_path_traverses_the_pipeline(tmp_path, monkeypatch, gateway):
-    client = _headless_client(tmp_path, monkeypatch, gateway, "ok")
+    review_gw = ApprovingGateway()
+    client = _headless_client(tmp_path, monkeypatch, gateway, "ok", app_gateway=review_gw)
     try:
         model = _seed_provider(client)
         proj = client.post(
@@ -1070,6 +831,17 @@ def test_headless_happy_path_traverses_the_pipeline(tmp_path, monkeypatch, gatew
         assert results[0]["data"]["usage"]["input_tokens"] == 120
         assert results[0]["data"]["num_turns"] == 3
         assert "feature.py" in results[0]["data"]["result"]
+        # the coder's final text is stored on the story and shown by the API
+        note = results[0]["data"]["result"]
+        full = client.get(f"/api/v1/stories/{story['id']}").json()
+        compact = client.get(f"/api/v1/stories/{story['id']}?view=compact").json()
+        assert full["coder_note"] and full["coder_note"] == note
+        assert compact["coder_note"] == note
+        # ... and the AI code review prompt carries it under its own heading
+        assert any(
+            "## Coder's note\n" + note in str(c["messages"][-1].get("content"))
+            for c in review_gw.calls
+        )
         # LIVE WATCH: the session was relayed as story events while it ran
         stream = _events(client, story["id"], "headless_stream")
         assert stream, "expected relayed headless stream events"
@@ -1176,12 +948,13 @@ def test_headless_conflict_round_runs_on_the_cli_not_the_gateway(
         assert not [p for p in gw.prompts if p.startswith(CONFLICT_MARK)], (
             "the conflict round went through the internal agent loop"
         )
-        # first round, reject rerun and conflict round each ran on the CLI
+        # first round and the conflict round (the pre-round take-in conflicts
+        # before the reject rerun's own round) each ran on the CLI
         rounds = [
             e for e in _events(client, sid, "note")
             if e["data"].get("executor") == "headless"
         ]
-        assert len(rounds) >= 3
+        assert len(rounds) >= 2
     finally:
         client.__exit__(None, None, None)
 
@@ -1418,6 +1191,99 @@ def _fast_requeue(monkeypatch):
     monkeypatch.setattr(runner_mod.StoryRunner, "_requeue_for_rate_limit", fast_requeue)
 
 
+def _map_failed(stderr: str = "", events: list[dict] | None = None):
+    stream = hx.StreamReader((), lambda _p: None)
+    for event in events or []:
+        stream.feed(json.dumps(event))
+    return hx.map_outcome(
+        exit_code=1, stderr=stderr, stream=stream, config=make_config(),
+        duration_ms=1, transcript_path=None,
+    )
+
+
+def test_map_outcome_connection_reset_stderr_is_transient():
+    out = _map_failed(stderr="API Error: Connection error. (ECONNRESET)\n")
+    assert (out.outcome, out.transient_kind) == ("transient", "server_error")
+    assert out.reason.startswith("transient provider error (headless): ")
+
+
+def test_map_outcome_api_error_event_503_is_transient():
+    out = _map_failed(events=[{
+        "type": "assistant",
+        "isApiErrorMessage": True,
+        "message": {"content": [{"type": "text", "text": "API Error: 503 unavailable"}]},
+    }])
+    assert (out.outcome, out.transient_kind) == ("transient", "server_error")
+
+
+def test_map_outcome_error_result_500_is_transient():
+    out = _map_failed(events=[
+        {"type": "result", "is_error": True, "result": "API Error: 500 oops", "num_turns": 1}
+    ])
+    assert (out.outcome, out.transient_kind) == ("transient", "server_error")
+
+
+def test_map_outcome_plain_assistant_text_is_not_transient():
+    out = _map_failed(stderr="boom", events=[{
+        "type": "assistant",
+        "message": {"content": [{"type": "text", "text": "API Error: 503 in my notes"}]},
+    }])
+    assert out.outcome == "fix"
+
+
+def test_map_outcome_crash_and_rate_limit_keep_their_class():
+    assert _map_failed(stderr="fatal: claude crashed while planning edits").outcome == "fix"
+    limited = _map_failed(stderr="API Error: 429 rate_limit_error")
+    assert (limited.outcome, limited.transient_kind) == ("transient", "rate_limit")
+
+
+def test_headless_transient_error_requeues_then_passes(tmp_path, monkeypatch, gateway):
+    """One connection drop requeues the coder stage without a fix round, then
+    the rerun passes. In-process: checks the runner wiring only."""
+    _fast_requeue(monkeypatch)
+    client = _headless_client(
+        tmp_path, monkeypatch, gateway, "transient",
+        fake_env={
+            "FAKE_CLAUDE_COUNTER": str(tmp_path / "count"),
+            "FAKE_CLAUDE_TRANSIENT_TIMES": "1",
+        },
+    )
+    try:
+        model = _seed_provider(client)
+        sid = _run_headless_story(client, tmp_path, model, "Flaky")
+        deadline = time.monotonic() + 60
+        saw_queued = False
+        while time.monotonic() < deadline:
+            status = client.get(f"/api/v1/stories/{sid}").json()["status"]
+            if status == "queued":
+                saw_queued = True
+            if saw_queued and status == "human_review":
+                break
+            assert status != "failed"
+            time.sleep(0.05)
+        assert saw_queued
+        assert client.get(f"/api/v1/stories/{sid}").json()["status"] == "human_review"
+        raw = [e["raw"] for e in _events(client, sid, "note")]
+        assert not any("Previous attempt feedback" in r or "fix_round_error" in r for r in raw)
+        assert client.get("/api/v1/providers/limits").json() == []
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_headless_transient_error_stops_at_the_cap(tmp_path, monkeypatch, gateway):
+    _fast_requeue(monkeypatch)
+    client = _headless_client(
+        tmp_path, monkeypatch, gateway, "transient", max_provider_retries=1
+    )
+    try:
+        model = _seed_provider(client)
+        sid = _run_headless_story(client, tmp_path, model, "AlwaysFlaky")
+        final = _wait_for_status(client, sid, "failed", 60)
+        assert "transient" in (final.get("error") or "")
+    finally:
+        client.__exit__(None, None, None)
+
+
 def test_headless_stream_limit_requeues_holds_provider_and_spares_dependent(
     tmp_path, monkeypatch, gateway
 ):
@@ -1438,6 +1304,8 @@ def test_headless_stream_limit_requeues_holds_provider_and_spares_dependent(
     )
     try:
         model = _seed_provider(client)
+        # the held provider is echo: state its reset zone like z.ai (UTC+8)
+        client.patch("/api/v1/providers/echo", json={"limit_reset_tz": "Asia/Shanghai"})
         proj = client.post(
             "/api/v1/projects",
             json={"name": "demo", "root": _init_repo(tmp_path / "repo-dir")},
@@ -1486,7 +1354,7 @@ def test_headless_stream_limit_requeues_holds_provider_and_spares_dependent(
         # the provider's zone (UTC+8) to UTC
         expected = reset_local.replace(tzinfo=provider_zone).astimezone(UTC)
         holds = client.get("/api/v1/providers/limits").json()
-        entry = next(h for h in holds if h["provider_id"] == "zai")
+        entry = next(h for h in holds if h["provider_id"] == "echo")
         assert datetime.fromisoformat(entry["until"]) == expected
 
         # the note names the limit and its reset time
@@ -1539,12 +1407,72 @@ def test_clearing_provider_hold_lets_pickup_resume(tmp_path, monkeypatch, gatewa
             time.sleep(0.1)
 
         # clear: 204, the gate releases, a NEW coder round runs
-        assert client.post("/api/v1/providers/zai/limits/clear").status_code == 204
+        assert client.post("/api/v1/providers/echo/limits/clear").status_code == 204
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline and len(transient_rounds()) < 2:
             time.sleep(0.1)
         assert len(transient_rounds()) >= 2, "clearing the hold never released a new run"
         _no_key_anywhere(client, sid)
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_internal_project_provider_hold_gates_code_stage(tmp_path, monkeypatch, gateway):
+    """The code stage always runs on the CLI, so an internal-executor story is
+    held by the provider usage-limit hold too, and resumes once it clears."""
+    _fast_requeue(monkeypatch)
+    client = _headless_client(tmp_path, monkeypatch, gateway, "streamlimit")
+    try:
+        model = _seed_provider(client)
+        proj = client.post(
+            "/api/v1/projects",
+            json={
+                "name": "demo",
+                "root": _init_repo(tmp_path / "repo-dir"),
+                "executor": "internal",
+            },
+        ).json()
+        story = client.post(
+            "/api/v1/stories",
+            json={"title": "InternalHeld", "project_id": proj["id"], "model": model},
+        ).json()
+        assert story["execution"] == "internal"
+        sid = story["id"]
+        client.post(f"/api/v1/stories/{sid}/queue")
+        _wait_for_status(client, sid, "human_review", 60)
+        client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
+
+        def transient_rounds() -> list[dict]:
+            return [
+                e["data"]
+                for e in _events(client, sid, "round")
+                if e["data"].get("outcome") == "transient"
+            ]
+
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and not transient_rounds():
+            time.sleep(0.1)
+        assert transient_rounds(), "the stream-limit round never happened"
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not client.get(
+            "/api/v1/providers/limits"
+        ).json():
+            time.sleep(0.1)
+        assert client.get("/api/v1/providers/limits").json(), "provider hold missing"
+
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            assert len(transient_rounds()) == 1, "the hold did not gate the code stage"
+            time.sleep(0.1)
+        assert [
+            e for e in _events(client, sid, "note") if "provider_hold" in e["data"]
+        ], "expected a provider_hold note"
+
+        assert client.post("/api/v1/providers/echo/limits/clear").status_code == 204
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and len(transient_rounds()) < 2:
+            time.sleep(0.1)
+        assert len(transient_rounds()) >= 2, "clearing the hold never released a new run"
     finally:
         client.__exit__(None, None, None)
 
@@ -1581,193 +1509,6 @@ def test_headless_timeout_fails_the_story(tmp_path, monkeypatch, gateway):
         _no_key_anywhere(client, sid)
     finally:
         client.__exit__(None, None, None)
-
-
-# ---- executor report ------------------------------------------------------
-
-
-def test_executor_report_aggregates_per_executor(tmp_path, monkeypatch, gateway):
-    client = _headless_client(tmp_path, monkeypatch, gateway, "ok")
-    try:
-        model = _seed_provider(client)
-        repo = _init_repo(tmp_path / "repo-dir")
-        proj = client.post(
-            "/api/v1/projects", json={"name": "rep", "root": repo}
-        ).json()
-
-        # one headless story that lands (2 CODE runs: verify needs a fix?)
-        hs = client.post(
-            "/api/v1/stories",
-            json={
-                "title": "headless one",
-                "project_id": proj["id"],
-                "execution": "headless",
-                "model": model,
-            },
-        ).json()
-        client.post(f"/api/v1/stories/{hs['id']}/queue")
-        # spec gate first, then the CODE stage, then the code gate
-        _wait_for_status(client, hs["id"], "human_review", 120)
-        client.post(f"/api/v1/stories/{hs['id']}/approve", json={"by": "t"})
-        _wait_for_status(client, hs["id"], "human_review", 120)
-        client.post(f"/api/v1/stories/{hs['id']}/approve", json={"by": "t"})
-        _wait_for_status(client, hs["id"], "done", 60)
-
-        # one pump story: drive it through the gateway instead
-        ps = client.post(
-            "/api/v1/stories",
-            json={
-                "title": "pump one",
-                "project_id": proj["id"],
-                "execution": "internal",
-                "model": model,
-            },
-        ).json()
-        client.post(f"/api/v1/stories/{ps['id']}/queue")
-        _wait_for_status(client, ps["id"], "human_review", 120)
-        client.post(f"/api/v1/stories/{ps['id']}/approve", json={"by": "t"})
-        _wait_for_status(client, ps["id"], "human_review", 120)
-        client.post(f"/api/v1/stories/{ps['id']}/approve", json={"by": "t"})
-        _wait_for_status(client, ps["id"], "done", 60)
-
-        res = client.get(f"/api/v1/projects/{proj['id']}/executor-report")
-        assert res.status_code == 200, res.text
-        report = res.json()
-        by_name = {row["executor"]: row for row in report["executors"]}
-        assert set(by_name) == {"internal", "headless"}
-        headless = by_name["headless"]
-        pump = by_name["internal"]
-        assert headless["runs"] >= 1
-        assert headless["wall_ms_total"] > 0
-        assert headless["landed"] == 1
-        assert headless["rounds_to_land_avg"] >= 1.0
-        assert pump["runs"] >= 1
-        assert pump["landed"] == 1
-        assert report["ab_headless_share"] == 0.0
-        # wall_ms_avg derived from the same runs
-        assert headless["wall_ms_avg"] == round(
-            headless["wall_ms_total"] / headless["runs"], 1
-        )
-    finally:
-        client.__exit__(None, None, None)
-
-
-def test_executor_report_counts_pickup_assigned_story(tmp_path, monkeypatch, gateway):
-    """A story the scheduler's PICKUP draw routed headless (queue-time share
-    was still 0) is attributed to the headless report row, not the pump's."""
-    client = _headless_client(tmp_path, monkeypatch, gateway, "ok")
-    try:
-        model = _seed_provider(client)
-        # park the scheduler so the story queues while the share is still 0
-        client.patch("/api/v1/settings", json={"story_poll_interval": 9999})
-        repo = _init_repo(tmp_path / "repo-dir")
-        proj = client.post(
-            "/api/v1/projects", json={"name": "pick", "root": repo}
-        ).json()
-        story = client.post(
-            "/api/v1/stories",
-            json={"title": "pickup headless", "project_id": proj["id"], "model": model},
-        ).json()
-        assert story["execution_override"] is None
-        client.post(f"/api/v1/stories/{story['id']}/queue")
-        # arm the share, then unpark: the pickup draw must materialize it
-        res = client.patch(
-            f"/api/v1/projects/{proj['id']}", json={"ab_headless_share": 1.0}
-        )
-        assert res.status_code == 200, res.text
-        client.patch("/api/v1/settings", json={"story_poll_interval": 0.05})
-
-        _wait_for_status(client, story["id"], "human_review", 120)
-        picked = client.get(f"/api/v1/stories/{story['id']}").json()
-        assert picked["execution_override"] == "headless"
-        # spec gate, then the headless CODE stage, then the code gate
-        client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
-        _wait_for_status(client, story["id"], "human_review", 120)
-        client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
-        _wait_for_status(client, story["id"], "done", 60)
-
-        res = client.get(f"/api/v1/projects/{proj['id']}/executor-report")
-        assert res.status_code == 200, res.text
-        report = res.json()
-        assert report["ab_headless_share"] == 1.0
-        by_name = {row["executor"]: row for row in report["executors"]}
-        assert by_name["headless"]["runs"] >= 1
-        assert by_name["headless"]["landed"] == 1
-        # nothing leaked into the pump row: pickup attribution is the point
-        assert by_name["internal"]["runs"] == 0
-        assert by_name["internal"]["landed"] == 0
-    finally:
-        client.__exit__(None, None, None)
-
-
-def test_executor_report_counts_rejections(tmp_path, monkeypatch, gateway):
-    """AI-review and human rejections land on the right executor row."""
-    client = _headless_client(tmp_path, monkeypatch, gateway, "ok")
-    try:
-        model = _seed_provider(client)
-        repo = _init_repo(tmp_path / "repo-dir")
-        proj = client.post(
-            "/api/v1/projects", json={"name": "rej", "root": repo}
-        ).json()
-        story = client.post(
-            "/api/v1/stories",
-            json={
-                "title": "rejected",
-                "project_id": proj["id"],
-                "execution": "headless",
-                "model": model,
-            },
-        ).json()
-        client.post(f"/api/v1/stories/{story['id']}/queue")
-        _wait_for_status(client, story["id"], "human_review", 120)
-        client.post(
-            f"/api/v1/stories/{story['id']}/reject",
-            json={"reason": "not good enough", "by": "human"},
-        )
-        # back to queued; give it a moment to re-run, then reject again
-        _wait_for_status(client, story["id"], "human_review", 120)
-        client.post(
-            f"/api/v1/stories/{story['id']}/reject",
-            json={"reason": "still not good", "by": "human"},
-        )
-        res = client.get(f"/api/v1/projects/{proj['id']}/executor-report")
-        headless = {
-            r["executor"]: r for r in res.json()["executors"]
-        }["headless"]
-        assert headless["human_rejections"] >= 2
-    finally:
-        client.__exit__(None, None, None)
-
-
-def test_executor_report_ignores_external_stories(tmp_path, monkeypatch, gateway):
-    client = _headless_client(tmp_path, monkeypatch, gateway, "ok")
-    try:
-        repo = _init_repo(tmp_path / "repo-dir")
-        proj = client.post(
-            "/api/v1/projects", json={"name": "ext", "root": repo}
-        ).json()
-        ext = client.post(
-            "/api/v1/stories",
-            json={
-                "title": "outside",
-                "project_id": proj["id"],
-                "execution": "external",
-            },
-        ).json()
-        client.post(f"/api/v1/stories/{ext['id']}/queue")
-        res = client.get(f"/api/v1/projects/{proj['id']}/executor-report")
-        assert res.status_code == 200
-        for row in res.json()["executors"]:
-            assert row["runs"] == 0
-            assert row["landed"] == 0
-    finally:
-        client.__exit__(None, None, None)
-
-
-def test_executor_report_unknown_project_404(client):
-    assert (
-        client.get("/api/v1/projects/does-not-exist/executor-report").status_code == 404
-    )
 
 
 # ---- full suite outside the session (FUBALA_RUN_TESTS) -------------------------
@@ -1861,3 +1602,686 @@ def test_targeted_run_is_cut_and_reported(tmp_path):
     assert events.count({"type": "test_cut"}) == 1
     previews = [e.get("preview", "") for e in events if e.get("type") == "tool_result"]
     assert "Command timed out after 2000ms" in previews
+
+
+def test_headless_fail_block_is_a_deliberate_fail(tmp_path, monkeypatch, gateway):
+    from test_failfast import assert_deliberate
+
+    client = _headless_client(tmp_path, monkeypatch, gateway, "failblock")
+    try:
+        model = _seed_provider(client)
+        sid = _run_headless_story(client, tmp_path, model, "Fail on purpose")
+        _wait_for_status(client, sid, "failed", 120)
+        assert_deliberate(client, sid, tokens=240, phase="coder")
+        rounds = [
+            e for e in _events(client, sid, "note")
+            if e["data"].get("executor") == "headless" and "outcome" in e["data"]
+        ]
+        assert [r["data"]["outcome"] for r in rounds] == ["fail"]  # one round, no fix round
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_fail_outcome_beats_the_turn_cap(tmp_path):
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    with on_path(install_fake_claude(tmp_path, "failblock")):
+        out = hx.run_code_stage(
+            story_id="s1", worktree=wt, prompt="go", config=make_config(max_turns=2)
+        )
+    assert out.outcome == "fail"
+    assert out.fail is not None and out.fail.missing.startswith("the design row")
+
+
+def test_helper_echo_headless_story_reaches_human_review(tmp_path, monkeypatch):
+    gw = ApprovingGateway()
+    client = _headless_client(tmp_path, monkeypatch, None, "ok", app_gateway=gw)
+    try:
+        proj = client.post(
+            "/api/v1/projects",
+            json={"name": "demo", "root": _init_repo(tmp_path / "repo-dir")},
+        ).json()
+        story = client.post(
+            "/api/v1/stories",
+            json={
+                "title": "Add feature",
+                "project_id": proj["id"],
+                "execution": "headless",
+                "model": "echo/dev",
+            },
+        ).json()
+        client.post(f"/api/v1/stories/{story['id']}/queue")
+        _wait_for_status(client, story["id"], "human_review", 60)
+        client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
+        _wait_for_status(client, story["id"], "human_review", 120)
+        results = [
+            e for e in _events(client, story["id"], "note") if e["data"].get("headless_result")
+        ]
+        assert results, "expected a headless_result note"
+        assert gw.calls
+        assert all(c["model"] == "echo/dev" for c in gw.calls)
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_headless_auth_failure_keeps_model_and_retry_reruns_on_same_model(
+    tmp_path, monkeypatch
+):
+    """A CLI authentication failure in the CODE round is infrastructure: the
+    story keeps its model and a retry at queued reruns on that model."""
+    gw = TakeInGW(extra_env={"FAKE_CLAUDE_AUTH_FAIL_TIMES": "1"})
+    client = _headless_client(tmp_path, monkeypatch, None, app_gateway=gw)
+    log = use_script_fake(tmp_path, monkeypatch, gw)
+    try:
+        story = client.post(
+            "/api/v1/stories",
+            json={"title": "Auth failure", "execution": "headless", "model": "echo/dev"},
+        ).json()
+        sid = story["id"]
+        client.post(f"/api/v1/stories/{sid}/queue")
+        approved = _wait_for_status(client, sid, "human_review", 60)
+        spec_before = approved["spec"]
+        client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
+
+        failed = _wait_for_status(client, sid, "failed", 60)
+        assert failed["error"].startswith("infrastructure: ")
+        assert "401" in failed["error"]
+        assert failed["spec"] == spec_before
+        assert failed["base_ref"]
+        assert failed["model"] == "echo/dev"
+        infra_notes = [
+            json.loads(e["data"])
+            for e in failed["events"]
+            if '"infra": true' in e["data"].lower()
+        ]
+        assert infra_notes, "expected an infra-marked note event"
+        assert infra_notes[0]["model"] == "echo/dev"
+
+        client.post(f"/api/v1/stories/{sid}/retry", json={"stage": "queued"})
+        retried = _wait_for_status(client, sid, "human_review", 60)
+        assert retried["spec"] == spec_before
+        assert retried["spec_version"] == approved["spec_version"]
+        assert retried["model"] == "echo/dev"
+        code_calls = cli_calls(log, "code")
+        assert len(code_calls) == 2
+        assert code_calls[0]["model"] == code_calls[1]["model"]
+        assert not [e for e in retried["events"] if '"replaced"' in e["data"]]
+    finally:
+        client.__exit__(None, None, None)
+
+
+CLAUDE_5H_FIXTURE = Path(__file__).parent / "fixtures" / "claude_max_5h_limit_20261112.jsonl"
+CLAUDE_5H_RESET = datetime(2026, 11, 12, 19, 0, tzinfo=UTC)
+CLAUDE_NOW = datetime(2026, 11, 12, 17, 47, 39, tzinfo=UTC)
+
+
+def _claude_fixture_event() -> dict:
+    return json.loads(CLAUDE_5H_FIXTURE.read_text().strip())
+
+
+def test_claude_5h_fixture_is_rate_limit_from_resets_at():
+    name, reset = hx.stream_rate_limit([_claude_fixture_event()])
+    assert name == "five_hour"
+    assert reset == CLAUDE_5H_RESET
+    out = _map_failed(events=[_claude_fixture_event()])
+    assert out.transient_kind == "rate_limit"
+    assert out.limit_reset_at == CLAUDE_5H_RESET
+
+
+def test_claude_limit_text_alone_parses_reset():
+    text = "You’ve hit your 5-hour limit · resets 7pm (UTC)"
+    out = _map_failed(stderr=text)
+    assert out.transient_kind == "rate_limit"
+    assert hx.parse_claude_reset(text, CLAUDE_NOW) == CLAUDE_5H_RESET
+    event = {
+        "isApiErrorMessage": True,
+        "timestamp": "2026-11-12T17:47:39.761Z",
+        "message": {"content": [{"type": "text", "text": text}]},
+    }
+    assert hx.stream_rate_limit([event])[1] == CLAUDE_5H_RESET
+    assert hx.parse_claude_reset(
+        "limit reached, resets 7:30pm (Europe/Amsterdam)", CLAUDE_NOW
+    ) == datetime(2026, 11, 12, 18, 30, tzinfo=UTC)
+    assert hx.parse_claude_reset("resets 7pm (Nowhere/Land)", CLAUDE_NOW) is None
+    assert hx.parse_claude_reset("no time here", CLAUDE_NOW) is None
+
+
+def test_claude_weekly_limit_without_reset_defaults_to_one_hour():
+    event = {
+        "isApiErrorMessage": True,
+        "timestamp": "2026-11-12T17:47:39Z",
+        "message": {"content": [{"type": "text", "text": "You've hit your weekly limit"}]},
+    }
+    assert hx.stream_rate_limit([event])[1] == CLAUDE_NOW.replace(microsecond=0) + timedelta(
+        hours=1
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "You've reached your Fable limit. Switch to another model to continue.",
+        "You\u2019ve reached your Opus limit.",
+    ],
+)
+def test_one_model_limit_is_a_rate_limit_on_stream_and_stderr(text):
+    event = {
+        "isApiErrorMessage": True,
+        "timestamp": "2026-11-12T17:47:39Z",
+        "message": {"content": [{"type": "text", "text": text}]},
+    }
+    out = _map_failed(events=[event])
+    assert (out.outcome, out.transient_kind) == ("transient", "rate_limit")
+    assert out.limit_note == text
+    assert out.limit_reset_at == CLAUDE_NOW.replace(microsecond=0) + hx.CLAUDE_LIMIT_DEFAULT_WAIT
+    out = _map_failed(stderr=text)
+    assert (out.outcome, out.transient_kind) == ("transient", "rate_limit")
+    assert out.limit_reset_at is not None
+
+
+def test_claude_limit_text_without_error_flag_is_ignored():
+    event = {"message": {"content": [{"type": "text", "text": "limit reached"}]}}
+    assert hx.stream_rate_limit([event]) is None
+
+
+CLAUDE_SYNTHETIC_FIXTURE = (
+    Path(__file__).parent / "fixtures" / "claude_max_5h_limit_stdout_synthetic.jsonl"
+)
+
+
+def _synthetic_event(text: str | None = None, model: str = "<synthetic>") -> dict:
+    """The constructed stdout shape: model `<synthetic>`, zero usage, no
+    isApiErrorMessage/apiError fields."""
+    event = json.loads(CLAUDE_SYNTHETIC_FIXTURE.read_text().strip())
+    assert "isApiErrorMessage" not in event and "apiError" not in event
+    event["message"]["model"] = model
+    if text is not None:
+        event["message"]["content"][0]["text"] = text
+    return event
+
+
+def test_synthetic_limit_event_without_the_flag_is_rate_limit():
+    before = datetime.now(UTC)
+    out = _map_failed(events=[_synthetic_event()])
+    assert (out.outcome, out.transient_kind) == ("transient", "rate_limit")
+    assert out.fail_kind is None
+    # "resets 12:20am (UTC)": the next 00:20 UTC
+    reset = out.limit_reset_at
+    assert reset is not None and (reset.hour, reset.minute) == (0, 20)
+    assert before < reset <= datetime.now(UTC) + timedelta(days=1)
+    assert len(out.synthetic_raw) == 1 and "<synthetic>" in out.synthetic_raw[0]
+
+
+def test_synthetic_event_5xx_is_transient_and_auth_is_infra():
+    out = _map_failed(events=[_synthetic_event("API Error: 503 service unavailable")])
+    assert (out.outcome, out.transient_kind) == ("transient", "server_error")
+    out = _map_failed(events=[_synthetic_event("API Error: Connection error. (ECONNRESET)")])
+    assert (out.outcome, out.transient_kind) == ("transient", "server_error")
+    out = _map_failed(events=[_synthetic_event('{"type":"authentication_error"}')])
+    assert out.outcome == "infra"
+
+
+def test_limit_text_from_a_real_model_is_not_a_limit():
+    out = _map_failed(events=[_synthetic_event(model="claude-sonnet-5-5")])
+    assert out.outcome == "fix"
+    assert out.fail_kind == "headless_crash"
+    assert out.synthetic_raw == []
+    # a synthetic model that spent tokens is model text too
+    spent = _synthetic_event()
+    spent["message"]["usage"]["output_tokens"] = 12
+    assert hx.stream_rate_limit([spent]) is None
+
+
+def test_unclassified_exit_is_classified_from_the_transcript_tail(tmp_path):
+    flagged = CLAUDE_5H_FIXTURE.read_text().strip()
+    plain = json.dumps({"type": "user", "message": {"content": "go"}})
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text("\n".join([plain, flagged, plain]) + "\n")
+
+    def mapped(path: Path):
+        return hx.map_outcome(
+            exit_code=1, stderr="", stream=hx.StreamReader((), lambda _p: None),
+            config=make_config(), duration_ms=1, transcript_path=path,
+        )
+
+    out = mapped(transcript)
+    assert (out.outcome, out.transient_kind) == ("transient", "rate_limit")
+    assert out.limit_reset_at == CLAUDE_5H_RESET
+    assert (out.reason or "").endswith(" (from transcript)")
+    assert out.transcript_path == str(transcript)
+    # the tail only: an old error in a resumed session does not match
+    transcript.write_text("\n".join([flagged] + [plain] * 20) + "\n")
+    assert mapped(transcript).fail_kind == "headless_crash"
+    # an unreadable transcript falls through
+    assert mapped(tmp_path / "gone.jsonl").fail_kind == "headless_crash"
+
+
+def test_unexplained_exit_reason_says_what_is_known():
+    stream = hx.StreamReader((), lambda _p: None)
+    stream.feed(json.dumps({
+        "type": "user",
+        "message": {"content": [{"type": "tool_result", "content": "1 file changed"}]},
+    }))
+    stream.feed(json.dumps({
+        "type": "assistant",
+        "message": {"content": [{"type": "text", "text": "running the tests next"}]},
+    }))
+
+    def mapped(exit_code: int, stderr: str = ""):
+        return hx.map_outcome(
+            exit_code=exit_code, stderr=stderr, stream=stream, config=make_config(),
+            duration_ms=1167797, transcript_path=None,
+        )
+
+    out = mapped(1)
+    assert (out.outcome, out.fail_kind) == ("fix", "headless_crash")
+    assert re.fullmatch(
+        r"headless exit 1: no result event; ran 1167\.8s; exited 20[0-9:TZ-]+; "
+        r"tool calls 0; last event assistant: running the tests next; stderr empty",
+        out.reason,
+    )
+    assert "headless exit -9 (SIGKILL): " in mapped(-9).reason
+    assert mapped(1, "fatal: boom\n").reason.endswith("; stderr: fatal: boom")
+    # a result event: its subtype, and its error text as the last error event
+    stream.feed(json.dumps({
+        "type": "result", "subtype": "error_during_execution", "is_error": True,
+        "result": "something broke",
+    }))
+    reason = mapped(1).reason
+    assert "result subtype=error_during_execution" in reason
+    assert "last error event: something broke" in reason
+    assert "(no stderr)" not in reason
+
+
+def test_key_in_a_synthetic_event_is_redacted():
+    def mapped(text: str):
+        stream = hx.StreamReader((SECRET_KEY,), lambda _p: None)
+        stream.feed(json.dumps(_synthetic_event(text)))
+        return hx.map_outcome(
+            exit_code=1, stderr="", stream=stream,
+            config=make_config(api_key=SECRET_KEY), duration_ms=1, transcript_path=None,
+        )
+
+    crashed = mapped(f"something odd with {SECRET_KEY}")
+    assert crashed.fail_kind == "headless_crash"
+    assert "last error event: something odd with [REDACTED" in crashed.reason
+    limited = mapped(f"You've hit your 5-hour limit {SECRET_KEY}")
+    assert limited.transient_kind == "rate_limit"
+    for out in (crashed, limited):
+        assert out.synthetic_raw
+        assert SECRET_KEY not in out.reason
+        assert SECRET_KEY not in json.dumps(out.synthetic_raw)
+
+
+def test_headless_synthetic_limit_requeues_and_holds_the_provider(
+    tmp_path, monkeypatch, gateway
+):
+    client = _headless_client(tmp_path, monkeypatch, gateway, "synthlimit")
+    try:
+        model = _seed_provider(client)
+        sid = _run_headless_story(client, tmp_path, model, "SyntheticLimited")
+        deadline = time.monotonic() + 30
+        requeued = False
+        while time.monotonic() < deadline:
+            s = client.get(f"/api/v1/stories/{sid}").json()
+            if s["status"] == "queued":
+                requeued = True
+                break
+            assert s["status"] != "failed", s.get("error")
+            time.sleep(0.1)
+        assert requeued, "a synthetic limit event must requeue the story"
+        assert not [
+            e for e in _events(client, sid, "status") if e["data"].get("to") == "failed"
+        ]
+        holds = client.get("/api/v1/providers/limits").json()
+        entry = next(h for h in holds if h["provider_id"] == "echo")
+        notes = [e["data"] for e in _events(client, sid, "note")]
+        limit_notes = [n for n in notes if n.get("provider_limit")]
+        assert limit_notes and limit_notes[0]["reset_at"]
+        assert limit_notes[0]["reset_at"] == entry["until"] == limit_notes[0]["held_until"]
+        raw_notes = [n for n in notes if n.get("headless_synthetic_raw")]
+        assert raw_notes and "<synthetic>" in raw_notes[0]["lines"][0]
+        assert raw_notes[0]["feedback"] is False
+        _no_key_anywhere(client, sid)
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_internal_project_story_code_stage_runs_headless(tmp_path, monkeypatch, gateway):
+    """Headless-only 8: the pump coder is gone. A story of an executor=internal
+    project (no per-story override) runs its CODE stage on the CLI, and the
+    app gateway never sees a CODE REQUEST."""
+    gw = PromptRecordingGateway()
+    client = _headless_client(tmp_path, monkeypatch, gateway, "ok", app_gateway=gw)
+    try:
+        model = _seed_provider(client)
+        proj = client.post(
+            "/api/v1/projects",
+            json={
+                "name": "demo",
+                "root": _init_repo(tmp_path / "repo-dir"),
+                "executor": "internal",
+            },
+        ).json()
+        story = client.post(
+            "/api/v1/stories",
+            json={"title": "Internal", "project_id": proj["id"], "model": model},
+        ).json()
+        assert story["execution"] == "internal"
+        client.post(f"/api/v1/stories/{story['id']}/queue")
+        _wait_for_status(client, story["id"], "human_review", 60)
+        client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
+        final = _wait_for_status(client, story["id"], ("human_review", "failed"), 120)
+        assert final["status"] == "human_review", final.get("error")
+        results = [
+            e for e in _events(client, story["id"], "note") if e["data"].get("headless_result")
+        ]
+        assert results, "expected a headless_result note"
+        assert not [p for p in gw.prompts if p.startswith("=== CODE REQUEST ===")]
+    finally:
+        client.__exit__(None, None, None)
+
+
+# ---- unrecognized_model: probable Max limit (17/18 Nov incident) -----------
+
+UNRECOGNIZED_MODEL_STDERR = (
+    Path(__file__).parent / "fixtures" / "claude_max_unrecognized_model_20261118.txt"
+).read_text()
+MAX_MODEL = "claude-max/claude-fable-5-2"
+
+
+def _executing_max_story(client, tmp_path, model: str = MAX_MODEL) -> str:
+    """A story parked in `executing` on a claude-max model, outside the
+    scheduler: the helper is called directly."""
+    from sqlmodel import Session
+
+    from app.models import Story, StoryStatus
+
+    res = client.post(
+        "/api/v1/providers/claude-max/models", json={"model_id": "claude-fable-5-2"}
+    )
+    assert res.status_code in (200, 201, 409), res.text
+    proj = client.post(
+        "/api/v1/projects",
+        json={"name": "demo", "root": _init_repo(tmp_path / "repo-dir")},
+    ).json()
+    sid = client.post(
+        "/api/v1/stories", json={"title": "max", "project_id": proj["id"]}
+    ).json()["id"]
+    with Session(client.app.state.story_runner.engine) as db:
+        story = db.get(Story, sid)
+        story.model = model
+        story.status = StoryStatus.EXECUTING
+        db.add(story)
+        db.commit()
+    return sid
+
+
+def _re_execute(client, sid: str, event: dict | None = None) -> None:
+    from sqlmodel import Session
+
+    from app.models import Story, StoryStatus
+    from app.runner import record_event
+
+    with Session(client.app.state.story_runner.engine) as db:
+        if event is not None:
+            record_event(db, sid, "status", event)
+        story = db.get(Story, sid)
+        story.status = StoryStatus.EXECUTING
+        db.add(story)
+        db.commit()
+
+
+def _held_seconds(runner, provider_id: str = "claude-max") -> float:
+    (hold,) = [h for h in runner.provider_holds() if h["provider_id"] == provider_id]
+    return (datetime.fromisoformat(hold["until"]) - datetime.now(UTC)).total_seconds()
+
+
+def test_map_outcome_unrecognized_model_is_transient():
+    out = _map_failed(stderr=UNRECOGNIZED_MODEL_STDERR)
+    assert (out.outcome, out.transient_kind) == ("transient", "unrecognized_model")
+    assert out.reason.startswith("headless exit 1: [claude-code:unrecognized_model]")
+
+
+def test_map_outcome_real_limit_text_wins_over_unrecognized_model():
+    out = _map_failed(
+        stderr=UNRECOGNIZED_MODEL_STDERR
+        + "You've hit your 5-hour limit · resets 7pm (UTC)\n"
+    )
+    assert (out.outcome, out.transient_kind) == ("transient", "rate_limit")
+    assert out.limit_reset_at is not None
+    assert (out.limit_reset_at.hour, out.limit_reset_at.minute) == (19, 0)
+
+
+def test_unrecognized_model_requeues_and_holds_the_provider(client, tmp_path, monkeypatch):
+    runner = client.app.state.story_runner
+    client.portal.call(runner.stop)  # race: live scheduler re-picks the story after clear_provider_hold
+    monkeypatch.delenv("FUBALA_UNRECOGNIZED_MODEL_HOLD_S", raising=False)
+    sid = _executing_max_story(client, tmp_path)
+    reason = "headless exit 1: " + UNRECOGNIZED_MODEL_STDERR.strip()
+    assert runner._handle_unrecognized_model(sid, MAX_MODEL, reason) is True
+    assert client.get(f"/api/v1/stories/{sid}").json()["status"] == "queued"
+    last = _events(client, sid, "status")[-1]["data"]
+    assert "probable Max limit (unrecognized_model)" in last["note"]
+    assert last["provider"] == {"unrecognized_model": True, "model": MAX_MODEL}
+    assert 880 < _held_seconds(runner) <= 900
+
+    runner.clear_provider_hold("claude-max")
+    monkeypatch.setenv("FUBALA_UNRECOGNIZED_MODEL_HOLD_S", "60")
+    _re_execute(client, sid)
+    assert runner._handle_unrecognized_model(sid, MAX_MODEL, reason) is True
+    assert 40 < _held_seconds(runner) <= 60
+
+    # a non-integer or non-positive value falls back to the default
+    for bad in ("abc", "0", "-5"):
+        runner.clear_provider_hold("claude-max")
+        monkeypatch.setenv("FUBALA_UNRECOGNIZED_MODEL_HOLD_S", bad)
+        _re_execute(client, sid, {"from": "executing", "to": "queued"})
+        assert runner._handle_unrecognized_model(sid, MAX_MODEL, reason) is True
+        assert 880 < _held_seconds(runner) <= 900
+
+
+def test_real_limit_replaces_probe_hold_and_probe_keeps_longer_hold(
+    client, tmp_path, monkeypatch
+):
+    runner = client.app.state.story_runner
+    monkeypatch.delenv("FUBALA_UNRECOGNIZED_MODEL_HOLD_S", raising=False)
+    sid = _executing_max_story(client, tmp_path)
+    assert runner._handle_unrecognized_model(sid, MAX_MODEL, "boom") is True
+    assert _held_seconds(runner) <= 900
+    # the real limit message arrives: its reset replaces the probe hold
+    real = datetime.now(UTC) + timedelta(hours=3)
+    runner.set_provider_hold("claude-max", real, "rate limit (headless): 5-hour limit")
+    assert runner.provider_holds()[0]["until"] == real.isoformat()
+    # a later probe leaves the longer real hold alone
+    _re_execute(client, sid)
+    assert runner._handle_unrecognized_model(sid, MAX_MODEL, "boom") is True
+    (hold,) = runner.provider_holds()
+    assert hold["until"] == real.isoformat()
+    assert hold["reason"] == "rate limit (headless): 5-hour limit"
+
+
+def test_unrecognized_model_hold_seconds_non_positive_falls_back_to_default(monkeypatch):
+    """Pins the fallback for a hold of zero or less. Red when
+    `hold if hold > 0 else ...` becomes `hold`. The end-to-end test cannot
+    catch that, because `set_provider_hold` also falls back to 900 s for a
+    reset that is not in the future."""
+    from app import runner as runner_mod
+
+    for value in ("0", "-1", "-5"):
+        monkeypatch.setenv("FUBALA_UNRECOGNIZED_MODEL_HOLD_S", value)
+        assert (
+            runner_mod.unrecognized_model_hold_seconds()
+            == runner_mod.UNRECOGNIZED_MODEL_HOLD_DEFAULT_SECONDS
+        )
+    monkeypatch.setenv("FUBALA_UNRECOGNIZED_MODEL_HOLD_S", "60")
+    assert runner_mod.unrecognized_model_hold_seconds() == 60
+
+
+def test_unrecognized_model_not_in_provider_list_fails(client, tmp_path):
+    runner = client.app.state.story_runner
+    model = "claude-max/claude-nope-9"
+    sid = _executing_max_story(client, tmp_path, model=model)
+    assert runner._handle_unrecognized_model(sid, model, "boom") is False
+    detail = client.get(f"/api/v1/stories/{sid}").json()
+    assert detail["status"] == "failed"
+    assert model in detail["error"] and "not in provider model list" in detail["error"]
+    assert runner.provider_holds() == []
+
+
+def test_unrecognized_model_on_a_non_claude_code_provider_fails(client, tmp_path):
+    runner = client.app.state.story_runner
+    sid = _executing_max_story(client, tmp_path, model="echo/dev")
+    assert runner._handle_unrecognized_model(sid, "echo/dev", "boom") is False
+    assert client.get(f"/api/v1/stories/{sid}").json()["status"] == "failed"
+    assert runner.provider_holds() == []
+
+
+def test_unrecognized_model_fourth_in_a_row_fails_and_other_event_resets(
+    client, tmp_path
+):
+    runner = client.app.state.story_runner
+    sid = _executing_max_story(client, tmp_path)
+    for _ in range(3):
+        assert runner._handle_unrecognized_model(sid, MAX_MODEL, "boom") is True
+        assert client.get(f"/api/v1/stories/{sid}").json()["status"] == "queued"
+        _re_execute(client, sid)
+    # a status event without the flag (a real-limit requeue) resets the streak
+    _re_execute(client, sid, {"from": "executing", "to": "queued", "provider_requeue": True})
+    for _ in range(3):
+        assert runner._handle_unrecognized_model(sid, MAX_MODEL, "boom") is True
+        _re_execute(client, sid)
+    assert runner._handle_unrecognized_model(sid, MAX_MODEL, "boom") is False
+    detail = client.get(f"/api/v1/stories/{sid}").json()
+    assert detail["status"] == "failed"
+    assert "4 times in a row" in detail["error"] and MAX_MODEL in detail["error"]
+
+
+def _unrecognized_model_session(client, monkeypatch, sid: str, status: str) -> None:
+    """Run the story's spec + review task with the session of `status`
+    (in_progress = spec, ai_review = AI review) ending in the fixture exit, as
+    parsed by the Claude Code provider."""
+    from sqlmodel import Session
+
+    from app.models import Story
+    from app.providers import claude_code as cc
+    from app.runner import StoryRunner
+
+    runner = client.app.state.story_runner
+    with Session(runner.engine) as db:
+        story = db.get(Story, sid)
+        model = story.model
+        story.status = status
+        db.add(story)
+        db.commit()
+
+    async def session(self, story_id):
+        cc.parse_cli_result(
+            "claude-max", "tok", 1, b"", UNRECOGNIZED_MODEL_STDERR, model=model
+        )
+
+    async def skipped(self, story_id):
+        return None
+
+    spec = status == "in_progress"
+    monkeypatch.setattr(StoryRunner, "_generate_spec", session if spec else skipped)
+    monkeypatch.setattr(StoryRunner, "_run_ai_review", skipped if spec else session)
+    asyncio.run(runner._run_story(sid))
+
+
+@pytest.mark.parametrize("status", ["in_progress", "ai_review"])
+def test_unrecognized_model_in_spec_or_review_session_requeues_and_holds(
+    client, tmp_path, monkeypatch, status
+):
+    runner = client.app.state.story_runner
+    monkeypatch.delenv("FUBALA_UNRECOGNIZED_MODEL_HOLD_S", raising=False)
+    sid = _executing_max_story(client, tmp_path)
+    _unrecognized_model_session(client, monkeypatch, sid, status)
+    assert client.get(f"/api/v1/stories/{sid}").json()["status"] == "queued"
+    last = _events(client, sid, "status")[-1]["data"]
+    assert last["from"] == status
+    assert last["provider"] == {"unrecognized_model": True, "model": MAX_MODEL}
+    assert 880 < _held_seconds(runner) <= 900
+
+    # the fourth occurrence in a row fails the story
+    for _ in range(2):
+        _unrecognized_model_session(client, monkeypatch, sid, status)
+        assert client.get(f"/api/v1/stories/{sid}").json()["status"] == "queued"
+    _unrecognized_model_session(client, monkeypatch, sid, status)
+    detail = client.get(f"/api/v1/stories/{sid}").json()
+    assert detail["status"] == "failed"
+    assert "4 times in a row" in detail["error"] and MAX_MODEL in detail["error"]
+
+
+@pytest.mark.parametrize("status", ["in_progress", "ai_review"])
+def test_unrecognized_model_in_spec_or_review_session_unlisted_model_fails(
+    client, tmp_path, monkeypatch, status
+):
+    runner = client.app.state.story_runner
+    model = "claude-max/claude-nope-9"
+    sid = _executing_max_story(client, tmp_path, model=model)
+    _unrecognized_model_session(client, monkeypatch, sid, status)
+    detail = client.get(f"/api/v1/stories/{sid}").json()
+    assert detail["status"] == "failed"
+    assert model in detail["error"] and "not in provider model list" in detail["error"]
+    assert runner.provider_holds() == []
+
+
+def test_unrecognized_model_during_a_real_limit_hold_waits_and_does_not_count(
+    client, tmp_path
+):
+    runner = client.app.state.story_runner
+    sid = _executing_max_story(client, tmp_path)
+    real = datetime.now(UTC) + timedelta(hours=3)
+    reason = "[claude-max] rate limit: You've hit your 5-hour limit"
+    runner.set_provider_hold("claude-max", real, reason)
+    for _ in range(5):
+        assert runner._handle_unrecognized_model(sid, MAX_MODEL, "boom") is True
+        assert client.get(f"/api/v1/stories/{sid}").json()["status"] == "queued"
+        last = _events(client, sid, "status")[-1]["data"]
+        assert "unrecognized_model" not in last["provider"]
+        assert "provider claude-max limited until" in last["note"]
+        (hold,) = runner.provider_holds()
+        assert (hold["until"], hold["reason"]) == (real.isoformat(), reason)
+        _re_execute(client, sid)
+
+    # the hold is cleared (early reset): the 4-in-a-row bound counts from zero
+    assert runner.clear_provider_hold("claude-max") is True
+    for _ in range(3):
+        assert runner._handle_unrecognized_model(sid, MAX_MODEL, "boom") is True
+        assert client.get(f"/api/v1/stories/{sid}").json()["status"] == "queued"
+        _re_execute(client, sid)
+    assert runner._handle_unrecognized_model(sid, MAX_MODEL, "boom") is False
+    detail = client.get(f"/api/v1/stories/{sid}").json()
+    assert detail["status"] == "failed"
+    assert "4 times in a row" in detail["error"]
+
+
+def test_coder_note_section_with_note_and_marker():
+    from app.runner import _coder_note_section
+
+    assert _coder_note_section("mutation table: x") == "## Coder's note\nmutation table: x"
+    for empty in (None, "", "  "):
+        out = _coder_note_section(empty)
+        assert out.startswith("## Coder's note\n")
+        assert "no completion note" in out
+
+
+def test_mcp_coder_note_text_or_marker():
+    from app import mcp_tools
+
+    base = {
+        "id": "s1", "status": "human_review", "title": "t", "priority": "normal",
+        "kind": "code",
+    }
+    assert "## Coder's note\nall done" in mcp_tools._compact_text(
+        {**base, "coder_note": "all done"}
+    )
+    for empty in (None, ""):
+        assert "(no completion note: the coder ended without a summary)" in (
+            mcp_tools._compact_text({**base, "coder_note": empty})
+        )
+    from app.runner import _coder_note_section
+
+    assert _coder_note_section(None) == "## Coder's note\n" + mcp_tools._NO_CODER_NOTE
+    assert mcp_tools._coder_note_block({**base, "status": "in_progress"}) is None

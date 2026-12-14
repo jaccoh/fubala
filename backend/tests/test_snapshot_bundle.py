@@ -94,3 +94,22 @@ def test_incremental_bundle_and_nothing_new(tmp_path):
     receive(dest, same, sha3, ref)  # re-checkout of the same sha is fine
     assert (dest / "new.txt").read_text() == "v2\n"
     assert "fubala-snapshot" not in git(repo, "for-each-ref")
+
+
+def test_bundle_after_take_in_contains_main_commit_without_remote(tmp_path):
+    repo = make_repo(tmp_path)
+    wt, _base, _new = workspaces.create(str(repo), "s1")
+    (wt / "story.txt").write_text("story\n")
+    workspaces.commit(str(repo), "s1", "story s1: coder output")
+    (repo / "main.txt").write_text("main\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "main moves")
+    main_sha = git(repo, "rev-parse", "HEAD").strip()
+    assert workspaces.behind_main(str(repo), "s1")
+    assert workspaces.take_in_main(str(repo), "s1") == (False, [])
+    assert not workspaces.behind_main(str(repo), "s1")
+
+    bundle, sha = workspaces.snapshot_bundle(wt, "s1")
+    dest = tmp_path / "pod"
+    receive(dest, bundle, sha, f"{workspaces.SNAPSHOT_REF_PREFIX}s1")
+    git(dest, "cat-file", "-e", main_sha)

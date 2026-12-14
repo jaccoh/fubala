@@ -19,7 +19,12 @@ def main() -> int:
     settings = get_settings()
     # import string, not the module object: uvicorn spawns/loads it lazily,
     # exactly like `python -m uvicorn app.main:app` does
-    uvicorn.run("app.main:app", host=settings.host, port=settings.port)
+    uvicorn.run(
+        "app.main:app",
+        host=settings.host,
+        port=settings.port,
+        timeout_graceful_shutdown=15,
+    )
     return 0
 
 

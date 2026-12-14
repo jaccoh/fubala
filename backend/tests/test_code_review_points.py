@@ -14,9 +14,13 @@ human gate -> reject -> rerun -> code review).
 import json
 
 from fastapi.testclient import TestClient
-from test_execution import (
+from headless_helpers import (
     ReasonedRetryGW,
     _takein_story_to_review_gate,
+    cli_prompts,
+    use_script_fake,
+)
+from test_execution import (
     _takein_wait_terminal,
     init_repo,
 )
@@ -122,10 +126,12 @@ def test_hedged_answer_on_one_point_forces_rejection(tmp_path, monkeypatch, lega
         "Reason 2: ADDRESSED — a.py:5\n\n"
         "VERDICT: APPROVED"
     )
+    log = use_script_fake(tmp_path, monkeypatch, gw)
     with TestClient(create_app(gateway=gw)) as client:
         sid = _takein_story_to_review_gate(
             client, repo, "points hedge", verify_command=""
         )
+        assert cli_prompts(log, "code"), "no code round reached the fake CLI"
         detail, after = _run_to_gate_and_reject(client, sid, TWO_POINT_REASON)
 
         ai_verdicts = [
@@ -171,10 +177,12 @@ def test_silent_point_forces_rejection(tmp_path, monkeypatch, legacy_review):
     gw = _PointsGW(
         "Reason 2: ADDRESSED — a.py:5\n\n" "VERDICT: APPROVED"
     )
+    log = use_script_fake(tmp_path, monkeypatch, gw)
     with TestClient(create_app(gateway=gw)) as client:
         sid = _takein_story_to_review_gate(
             client, repo, "points silent", verify_command=""
         )
+        assert cli_prompts(log, "code"), "no code round reached the fake CLI"
         detail, after = _run_to_gate_and_reject(client, sid, TWO_POINT_REASON)
 
         ai_verdicts = [
@@ -200,10 +208,12 @@ def test_operator_note_reaches_the_review_prompt(tmp_path, monkeypatch):
     note_body = "also export CANCELLED from the package __init__"
 
     gw = _PointsGW("Reason 1: ADDRESSED — cancel.py:4\n\nVERDICT: APPROVED")
+    log = use_script_fake(tmp_path, monkeypatch, gw)
     with TestClient(create_app(gateway=gw)) as client:
         sid = _takein_story_to_review_gate(
             client, repo, "operator note", verify_command=""
         )
+        assert cli_prompts(log, "code"), "no code round reached the fake CLI"
         posted = client.post(
             f"/api/v1/stories/{sid}/notes", json={"body": note_body, "author": "op"}
         )
@@ -230,10 +240,12 @@ def test_every_point_answered_reaches_human_review(tmp_path, monkeypatch, legacy
         "Reason 2: ADDRESSED — feature.py:1\n\n"
         "VERDICT: APPROVED"
     )
+    log = use_script_fake(tmp_path, monkeypatch, gw)
     with TestClient(create_app(gateway=gw)) as client:
         sid = _takein_story_to_review_gate(
             client, repo, "points clean", verify_command=""
         )
+        assert cli_prompts(log, "code"), "no code round reached the fake CLI"
         detail, after = _run_to_gate_and_reject(client, sid, TWO_POINT_REASON)
 
         ai_verdicts = [
@@ -300,10 +312,12 @@ def test_two_consecutive_rejections_park_instead_of_requeueing(
                 yield event
 
     gw = AlwaysRejectsGW()
+    log = use_script_fake(tmp_path, monkeypatch, gw)
     with TestClient(create_app(gateway=gw)) as client:
         sid = _takein_story_to_review_gate(
             client, repo, "park loop", verify_command=""
         )
+        assert cli_prompts(log, "code"), "no code round reached the fake CLI"
         detail, after = _run_to_gate_and_reject(client, sid, TWO_POINT_REASON)
 
         # parked, not requeued: the third rejection never requeues the coder
@@ -450,10 +464,12 @@ def test_pipeline_note_authors_are_excluded_from_operator_notes(
 
     repo = init_repo(tmp_path)
     gw = ReasonedRetryGW()
+    log = use_script_fake(tmp_path, monkeypatch, gw)
     with TestClient(create_app(gateway=gw)) as client:
         sid = _takein_story_to_review_gate(
             client, repo, "pipeline notes", verify_command=""
         )
+        assert cli_prompts(log, "code"), "no code round reached the fake CLI"
         from app.db import make_engine, session_scope
         from app.models import StoryNote
 

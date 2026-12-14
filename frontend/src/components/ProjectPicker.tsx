@@ -38,6 +38,7 @@ export function ProjectPicker({
         {projects.map((p) => (
           <option key={p.id} value={p.id}>
             ▣ {p.name}
+            {p.enabled === false ? " (disabled)" : ""}
           </option>
         ))}
         <option value="__new__">＋ New project…</option>

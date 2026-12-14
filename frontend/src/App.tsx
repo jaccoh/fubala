@@ -1,10 +1,8 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 
 import { Sidebar } from "@/components/Sidebar";
 import { BoardView } from "@/components/BoardView";
-import { PermissionPrompts } from "@/components/PermissionPrompts";
 import { ProjectsView } from "@/components/ProjectsView";
-import { ChatView } from "@/components/ChatView";
 import { SettingsView } from "@/components/SettingsView";
 import { SignInView } from "@/components/SignInView";
 import { useStore } from "@/store";
@@ -16,6 +14,7 @@ export default function App() {
   const view = useStore((s) => s.view);
   const urlRestored = useStore((s) => s.urlRestored);
   const authRequired = useStore((s) => s.authRequired);
+  const [signingIn, setSigningIn] = useState(false);
 
   useEffect(() => {
     init().catch((e) => {
@@ -106,21 +105,20 @@ export default function App() {
   // Signed-out remote browser: no shell, no SSE streams — just the gate.
   if (authRequired) return <SignInView />;
 
+  if (signingIn) return <SignInView onCancel={() => setSigningIn(false)} />;
+
   return (
     <div className="flex h-full">
-      <Sidebar />
+      <Sidebar onSignIn={() => setSigningIn(true)} />
       <main className="flex min-w-0 flex-1 flex-col">
-        {view === "board" ? (
-          <BoardView />
-        ) : view === "projects" ? (
+        {view === "projects" ? (
           <ProjectsView />
         ) : view === "settings" ? (
           <SettingsView />
         ) : (
-          <ChatView />
+          <BoardView />
         )}
       </main>
-      <PermissionPrompts />
     </div>
   );
 }

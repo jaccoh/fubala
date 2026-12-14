@@ -67,7 +67,9 @@ export function StoryDetail() {
       "",
     );
     if (answer === null) return; // cancelled
-    supersedeAction(openStoryId, "human", answer.trim()).catch((e: Error) =>
+    const reason = window.prompt("Why is this story closed? (required)", "");
+    if (reason === null || !reason.trim()) return; // cancelled or blank
+    supersedeAction(openStoryId, "human", answer.trim(), reason.trim()).catch((e: Error) =>
       alert(e.message),
     );
   };

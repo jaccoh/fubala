@@ -10,8 +10,9 @@ lifecycle), then `FUBALA-QUICKSTART.md`.
   questions.
 - **Claude is the senior engineer.** Claude steers the board: it writes specs as requirements with
   acceptance criteria, coordinates, reviews every diff and verify output, and approves or rejects.
-- **The coder is a cheap model.** Today that is GLM via the z.ai Coding Plan, provider `zai` at
-  `https://api.z.ai/api/anthropic`. Claude does not code inside Fubala.
+- **The coder is a cheap model.** It runs as a Claude Code headless session on the
+  project's default model. The providers are `claude-max` (Claude Code OAuth) and `zai-plan` (GLM
+  Coding Plan through the Claude Code CLI at `https://api.z.ai/api/anthropic`). Claude does not code inside Fubala.
 
 ## Layout and commands
 
@@ -22,7 +23,7 @@ lifecycle), then `FUBALA-QUICKSTART.md`.
 - MCP is served by the backend itself over streamable HTTP at `/mcp`, behind the same Bearer auth
   as `/api/v1`: `claude mcp add --transport http fubala https://fubala.example.com/mcp --header
   "Authorization: Bearer <token>"`. Every `/api/v1` route has a tool (`app/mcp_tools.py`; a test
-  enforces it, only health, ping, `POST /auth/session` and the token rotate/clear routes are excluded: a token
+  enforces it, only health, ping, `POST /auth/session`, the token rotate/clear routes and the provider key route are excluded: a token
   value never enters an LLM context). The stdio process
   `python -m app.mcp` is now a thin proxy to `/mcp` (`FUBALA_MCP_URL`, `FUBALA_API_TOKEN`) and is
   deprecated for one release.
@@ -54,15 +55,15 @@ lifecycle), then `FUBALA-QUICKSTART.md`.
   coordinator merge triggers it via the normal push event. The image tag is
   `YYYYMMDD-<run_id>`.
 - **CI pods must mirror the Dockerfile's uv provisioning** (`UV_PYTHON_PREFERENCE=only-managed`,
-  `UV_PYTHON_INSTALL_DIR`, `uv python install 3.12`): the suite downloads 3.13 on demand for
-  `tests/test_run_tests_tool.py`, and `only-system` makes uv refuse (run 2979).
+  `UV_PYTHON_INSTALL_DIR`, `uv python install 3.14`): `only-system` makes uv refuse to provision
+  the interpreter the suite needs (run 2979).
 - **Known flaky tests** (found 24 Oct 01:00–05:30 on the shared house node; found by the
   coordinator). Timing-sensitive tests that pass locally and in isolation but fail a loaded CI
   run. Until each is fixed for real, the CI gates rerun a red test up to 2x
   (`--reruns 2 --reruns-delay 2` from `pytest-rerunfailures`, in ci.yml test job, ci.yml land
   job and the Dockerfile test stage; NOT in the runtime story `verify_command` — the coder must
   still see the flake). The plugin prints `RERUN` lines; the CI jobs grep them into the job log
-  and the step summary so the flakes stay known. The four:
+  and the step summary so the flakes stay known. The three:
   - `test_execution::test_missing_verdict_retry_recovers_approval` — sleep-plus-deadline poll
     races the async pipeline; wait on an event the pipeline sets instead.
   - `test_execution::test_cancel_aborts_inflight_coder_run` — cancel must not race the coder
@@ -70,16 +71,23 @@ lifecycle), then `FUBALA-QUICKSTART.md`.
     pipeline's parked state, not a sleep window.
   - `test_stories::test_reject_feeds_back_into_next_spec_run` — same scheduler race; hard-off
     scheduler or event-based wait instead of sleep-plus-deadline.
-  - `test_external_execution::test_toggling_project_to_external_affects_queued_stories`
-    (formerly `test_toggling_project_to_external`, cited fixed in #73 — it raced again on
-    24 Oct) — a scheduler hard-off (the scheduler picking up the story mid-toggle), not a sleep.
-  Fix direction for all four: a scheduler hard-off or an event-based wait instead of
+  Fix direction for all three: a scheduler hard-off or an event-based wait instead of
   sleep-plus-deadline. When a test is fixed, remove it from this list AND drop the rerun flag
   from both ci.yml pytest commands and the Dockerfile test stage.
 - **Deployment env** (set per deployment, read at call time): `FUBALA_WORKER_IMAGE_REPO` (worker
   image repo, no tag; empty = no pods, runs stay in-process), `FUBALA_STORY_LABEL` (default
-  `fubala.dev/story`), `FUBALA_DEV_NODE_LABEL` (empty = no toleration or affinity), and for the
-  entrypoint `GIT_PUBLIC_HOST`, `GIT_INTERNAL_URL`, `GIT_AUTHOR_EMAIL`, `FUBALA_DATA_DIR`.
+  `fubala.dev/story`), `FUBALA_DEV_NODE_LABEL` (empty = no toleration or affinity),
+  `FUBALA_QUOTA_NAME` (name of the namespace ResourceQuota; default the namespace name), and for
+  the entrypoint `GIT_PUBLIC_HOST`, `GIT_INTERNAL_URL`, `GIT_AUTHOR_EMAIL`, `FUBALA_DATA_DIR`.
+- **Restart contract.**
+  - SIGTERM drains: no new pickups; the current model round may finish for up to
+    `FUBALA_DRAIN_SECONDS` (default 120); uvicorn waits at most 15 s for open HTTP requests;
+    stories still in flight get an `interrupted` note.
+  - On boot, every in-flight story is resumed with a `resumed_after_restart` note.
+  - The homelab2 Deployment must set `terminationGracePeriodSeconds: 180` (>= 15 +
+    `FUBALA_DRAIN_SECONDS` + 30; raise it when the drain is raised) and `strategy: Recreate`,
+    because two backends on one SQLite database would run the same stories twice.
+  - The coordinator applies the homelab2 change; Fubala does not deploy.
 - **Manifests.** In the deployment repo (`homelab2`): `infrastructure/apps/fubala/` plus the ArgoCD app. The
   ingress host is internal only.
 - **The pod's entrypoint** (`docker/entrypoint.sh`):
@@ -90,7 +98,9 @@ lifecycle), then `FUBALA-QUICKSTART.md`.
   in the pod; an image bump through a homelab2 PR replaces it.
 - **The pod runs AI-written code.** Keep its blast radius small:
   - The backend has a namespaced ServiceAccount token whose Role covers only `pods`, `pods/exec`
-    and `pods/log`, so it can run per-run worker pods (`run_executor=verify|pod`, `app/pods.py`).
+    and `pods/log`, plus `get` on `resourcequotas` (read-only: the worker-pod quota preflight and
+    `/status/capacity`), so it can run per-run worker pods (`run_executor=verify|pod`,
+    `app/pods.py`).
     Backend egress to the kube-apiserver is allowed by a CiliumNetworkPolicy.
   - Worker pods get no token and no credentials (`automountServiceAccountToken: false`, no
     `envFrom`, no secret volume). Their egress is DNS, Gitea and the internet on 443 only.

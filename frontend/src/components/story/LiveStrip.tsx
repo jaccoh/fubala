@@ -32,6 +32,7 @@ const LIVE_STAGES: Partial<
   in_progress: { label: "generating spec", dot: "bg-sky-400", text: "text-sky-300" },
   ai_review: { label: "AI review", dot: "bg-fuchsia-400", text: "text-fuchsia-300" },
   executing: { label: "coder executing", dot: "bg-orange-400", text: "text-orange-300" },
+  waiting: { label: "waiting", dot: "bg-cyan-400", text: "text-cyan-300" },
 };
 
 /** Matches tool lines streamed as `story_log` (backend `tool_log_line`). */

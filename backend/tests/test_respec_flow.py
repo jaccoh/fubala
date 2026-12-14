@@ -38,9 +38,9 @@ class ScriptedGateway:
     async def stream_chat(
         self, *, model: str, messages: list[dict], tools=None, max_output_tokens=None
     ):
-        from app.providers import Delta, Usage
-
         from conftest import MINIMAL_SPEC
+
+        from app.providers import Delta, Usage
 
         self.calls.append({"model": model, "messages": messages, "tools": tools})
         user = messages[1]["content"]
@@ -191,7 +191,7 @@ def test_parked_story_is_approvable_and_rejectable(tmp_path, monkeypatch):
 
     gateway = ScriptedGateway(review)
     with make_client(tmp_path, monkeypatch, gateway) as client:
-        story = create_story(client)
+        story = create_story(client, kind="info")
         client.post(f"/api/v1/stories/{story['id']}/queue")
         wait_for_status(client, story["id"], "human_review")
 
@@ -388,6 +388,44 @@ def test_spec_history_cleared_on_respec(tmp_path, monkeypatch):
         assert out["spec_rejects"] == 0
 
 
+def test_respec_from_failed_clears_spec_and_queues(tmp_path, monkeypatch):
+    gateway = ScriptedGateway(lambda user: "VERDICT: REJECTED - x")
+    with make_client(tmp_path, monkeypatch, gateway) as client:
+        story = create_story(client)
+        client.post(f"/api/v1/stories/{story['id']}/queue")
+        wait_for_status(client, story["id"], "human_review")
+
+        from sqlmodel import Session
+
+        from app.models import Story
+
+        engine = client.app.state.engine
+        with Session(engine) as db:
+            s = db.get(Story, story["id"])
+            # "failed", not "queued": the scheduler cannot claim a failed story
+            s.status = "failed"
+            s.spec = s.spec or "## Goal\nold spec"
+            s.spec_version = max(s.spec_version or 0, 1)
+            s.base_ref = "abc123"
+            db.add(s)
+            db.commit()
+
+        res = client.post(f"/api/v1/stories/{story['id']}/re-spec", json={})
+        assert res.status_code == 200
+        out = res.json()
+        assert out["status"] == "queued"
+        assert out["spec"] is None
+        assert out["spec_version"] == 0
+        assert out["base_ref"] is None
+
+        with Session(engine) as db:
+            s = db.get(Story, story["id"])
+            s.status = "done"
+            db.add(s)
+            db.commit()
+        assert client.post(f"/api/v1/stories/{story['id']}/re-spec", json={}).status_code == 409
+
+
 # ---- guardrail: happy-path prompts byte-identical ------------------------
 
 
@@ -403,21 +441,65 @@ def test_happy_path_prompt_is_byte_identical_without_rejections(tmp_path):
     # the new optional args must not change the rendered prompt
     assert _build_user_prompt(story, [], last_spec=None) == base_user
     assert _build_user_prompt(story, [], last_spec="") == base_user
+    # a spec without reject feedback (retry after an infra failure) starts fresh
+    assert _build_user_prompt(story, [], last_spec="## Goal\nold") == base_user
 
     base_review = _build_review_prompt(story)
     assert _build_review_prompt(story, []) == base_review
     assert "Operator reasons" not in base_review
 
 
+def test_retry_of_unrejected_spec_starts_fresh_then_reject_revises(tmp_path, monkeypatch):
+    gateway = ScriptedGateway(lambda user: "VERDICT: APPROVED")
+    reason = "add a rollback plan for the migration step"
+    with make_client(tmp_path, monkeypatch, gateway) as client:
+        from sqlmodel import Session
+
+        from app.models import Story
+
+        story = create_story(client)
+        with Session(client.app.state.engine) as db:
+            s = db.get(Story, story["id"])
+            s.spec = "## Goal\nv1 spec text"
+            s.spec_version = 1
+            s.spec_rejects = 0
+            s.status = "failed"
+            s.error = "worker pod crashed"
+            db.add(s)
+            db.commit()
+
+        res = client.post(f"/api/v1/stories/{story['id']}/retry", json={"stage": "queued"})
+        assert res.status_code == 200
+        wait_for(lambda: len(spec_prompts(gateway)) >= 1, what="first spec prompt")
+        first = spec_prompts(gateway)[0]
+        for text in (
+            "Rejected spec to revise",
+            "Feedback from previous rejected attempt",
+            "operator retry from stage",
+        ):
+            assert text not in first
+
+        wait_for_status(client, story["id"], "human_review")
+        seen = len(spec_prompts(gateway))
+        client.post(f"/api/v1/stories/{story['id']}/reject", json={"reason": reason})
+        wait_for(lambda: len(spec_prompts(gateway)) > seen, what="re-spec prompt")
+        nxt = spec_prompts(gateway)[seen]
+        assert reason in nxt
+        assert "## Rejected spec to revise" in nxt
+        assert nxt.index(reason) < nxt.index("## Rejected spec to revise")
+
+
 # ---- feedback hygiene: bookkeeping notes and the approval cut-off --------
 
 
-def _runner() -> "object":
+def _runner() -> object:
     """A StoryRunner shell: _reject_feedback only touches the passed session,
     so gateway/registry are irrelevant here."""
     from app.runner import StoryRunner
 
-    return object.__new__(StoryRunner)
+    runner = object.__new__(StoryRunner)
+    runner._devnode_wait_since = {}
+    return runner
 
 
 def _feedback_session(tmp_path):

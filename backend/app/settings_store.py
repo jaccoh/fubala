@@ -12,15 +12,16 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy.engine import Engine
-from sqlmodel import Session
+from sqlmodel import Session, select
 
-from .models import AppSetting
+from .models import AppSetting, HumanToken
 
 SETTINGS_KEY = "app"
 # the API token deliberately lives in its OWN row: load_settings() drops keys
 # that are not in DEFAULTS, and GET /settings echoes that merged dict — the
 # raw token must never ride along in either
 API_TOKEN_KEY = "api_token"
+BUILDS_TOKEN_KEY = "builds_token"
 PROMPTS_DIR = Path(__file__).resolve().parent.parent / "prompts"
 
 PROMPT_FILES = {
@@ -29,7 +30,12 @@ PROMPT_FILES = {
 }
 
 DEFAULTS: dict[str, Any] = {
+    "owner_name": "owner",  # my_work uses it to recognise the owner
     "default_model": None,  # None = auto (cheapest keyed medium)
+    "repo_ref_max_mb": 200,  # cap per repo:<name> ref (blob bytes after path_filter)
+    # cap per <project>:<path> ref; a cut file ends in a truncation marker, and a
+    # repo:<name> ref gives the whole file
+    "ref_file_cap_bytes": 16_000,
     # concurrency is slots, not stories: at most model_slots LLM calls
     # generating and test_slots verify runs at once; any number of stories
     # may be in flight. max_parallel_stories is a deprecated alias of
@@ -38,7 +44,6 @@ DEFAULTS: dict[str, Any] = {
     "test_slots": 2,
     "story_poll_interval": 0.5,
     "auto_approve_after_ai_review": False,
-    "chat_system_prompt": None,
     "project_root": None,  # enables read-only filesystem tools when set
     "chat_tools_enabled": True,
     "spec_tools_enabled": True,
@@ -51,7 +56,6 @@ DEFAULTS: dict[str, Any] = {
     # strict: deny out-of-project outright, no prompt
     "permission_mode": "ask",
     "allowed_commands": "",  # command allowlist override; empty = safe defaults
-    "allowed_paths": "",  # globally granted extra roots (comma separated)
     # self-improvement: verify runs in the story worktree after the coder
     # commits; failures bounce back to the coder for bounded fix rounds.
     # Empty command = verification skipped (and the merge gate with it).
@@ -65,6 +69,9 @@ DEFAULTS: dict[str, Any] = {
     # AI-review rejections the story parks at human_review instead of
     # re-queueing, so a disagreeing reviewer and writer cannot loop forever
     "spec_reject_limit": 2,
+    # a Claude Code spec session past this many tokens is killed and the story
+    # fails deliberately; 0 = off
+    "spec_token_ceiling": 600000,
     # transient provider errors (litellm 5xx / connection drops, z.ai code
     # 1234) requeue with backoff; after this many attempts the story fails
     # with the last error and its dependents cascade
@@ -86,11 +93,6 @@ DEFAULTS: dict[str, Any] = {
     # None = the gateway's own round budget (Settings.max_output_tokens,
     # FUBALA_MAX_OUTPUT_TOKENS); set a number only to override it per phase.
     "spec_max_output_tokens": None,
-    "coder_max_output_tokens": None,
-    "agent_max_output_tokens_cap": 32768,
-    # external execution: how many claimed external stories may be
-    # in_progress at once per scope (project, or global when unprojected)
-    "max_external_wip_per_project": 1,
     # require a Bearer token (or loopback/session trust) for /api/v1/* when
     # the board is reachable from beyond this machine. Default off: the local
     # UI keeps working with zero configuration either way.
@@ -111,6 +113,9 @@ DEFAULTS: dict[str, Any] = {
     # most coder runs that may load the backend's own node at once (worker
     # pods placed there plus in-process runs); extra runs requeue and wait
     "worker_fallback_parallel": 2,
+    # seconds a worker pod may stay Pending while it must run on the dev node
+    # (fallback cap 0) before it is deleted and the story requeues
+    "worker_pending_limit_s": 1800,
     # worker pod resources (Kubernetes quantities, passed to the pod unchanged).
     # Measured use is 1.0-1.9 cores per worker pod, so 1500m requested lets four
     # workers plus an ems land pod (4 cpu) fit the 15-core dev node; the limit
@@ -119,6 +124,11 @@ DEFAULTS: dict[str, Any] = {
     "worker_cpu_limit": "4",
     "worker_memory_request": "2Gi",
     "worker_memory_limit": "6Gi",
+    # RSS cap per test/mutation process (anon memory) in a worker pod: an
+    # in-pod watcher kills a process over it alone, so one runaway mutant
+    # cannot OOM-kill the whole pod. Must not exceed worker_memory_limit.
+    # Applies to the next exec.
+    "worker_test_memory_cap": "2Gi",
     # Claude Max: a model and an --effort level per phase. A model setting of
     # "" runs the phase on the story's own model; an effort of "" sends no
     # --effort flag. Effort is only ever sent to claude_code providers.
@@ -133,6 +143,13 @@ DEFAULTS: dict[str, Any] = {
     "review_max_tool_calls": 40,
     "review_session_timeout_seconds": 900,
     "review_test_budget_seconds": 600,
+    # daily retention sweep of the data volume (app/retention.py); the switch
+    # turns the scheduled sweep off, the preview and disk usage keep working
+    "retention_enabled": True,
+    "retention_worktree_days": 7,
+    "retention_headless_days": 14,
+    "retention_cache_limit_gib": 3.0,
+    "retention_db_backup_days": 14,
 }
 
 
@@ -141,6 +158,40 @@ def get_api_token(engine: Engine) -> str | None:
     with Session(engine) as db:
         row = db.get(AppSetting, API_TOKEN_KEY)
     return row.value if row and row.value else None
+
+
+def get_builds_token_hash(engine: Engine) -> str | None:
+    """The stored sha256 of the builds-only token, or None."""
+    with Session(engine) as db:
+        row = db.get(AppSetting, BUILDS_TOKEN_KEY)
+    return row.value if row and row.value else None
+
+
+def set_builds_token_hash(engine: Engine, hash_hex: str) -> None:
+    """Store the hash of the builds-only token (the token itself is never kept)."""
+    with Session(engine) as db:
+        row = db.get(AppSetting, BUILDS_TOKEN_KEY)
+        if row is None:
+            row = AppSetting(key=BUILDS_TOKEN_KEY, value="")
+        row.value = hash_hex
+        db.add(row)
+        db.commit()
+
+
+def unrevoked_human_labels(engine: Engine) -> dict[str, str]:
+    """sha256 hash -> label of every human token that is not revoked."""
+    with Session(engine) as db:
+        rows = db.exec(
+            select(HumanToken.token_hash, HumanToken.label).where(
+                HumanToken.revoked_at.is_(None)
+            )
+        ).all()
+    return {h: label for h, label in rows}
+
+
+def unrevoked_human_hashes(engine: Engine) -> frozenset[str]:
+    """sha256 hashes of every human token that is not revoked."""
+    return frozenset(unrevoked_human_labels(engine))
 
 
 def set_api_token(engine: Engine, token: str | None) -> None:

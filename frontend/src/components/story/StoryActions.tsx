@@ -1,5 +1,6 @@
 import { useState } from "react";
 
+import { useStore } from "@/store";
 import type { Story } from "@/types";
 
 /** Story action endpoint names the action row / reject box can invoke. */
@@ -8,10 +9,7 @@ export type StoryActionName =
   | "unqueue"
   | "approve"
   | "reject"
-  | "discard"
-  | "claim"
-  | "complete"
-  | "release";
+  | "discard";
 
 /** JSON body for a story action; `max_tool_calls` is spec-gate (approve) only. */
 export type StoryActionBody = Record<string, string | number>;
@@ -48,10 +46,18 @@ export function StoryActions({
   onSupersede: () => void;
   onRetryLanding?: () => void;
 }) {
+  const retryFresh = useStore((s) => s.retryFresh);
   /** Draft of the spec-gate tool-budget bump; null = input idle. */
   const [budgetDraft, setBudgetDraft] = useState<string | null>(null);
   /** True once the operator typed a budget to send with this approve. */
   const budgetActive = budgetDraft !== null && budgetDraft.trim() !== "";
+  /** Spec-gate budget: the stored value wins, else the spec writer's proposal. */
+  const budgetSet = live.max_tool_calls ?? null;
+  const budgetProposed = live.base_ref ? null : (live.proposed_max_tool_calls ?? null);
+  const proposalText =
+    budgetProposed !== null
+      ? `${budgetProposed}${live.proposed_max_tool_calls_reason ? ` (${live.proposed_max_tool_calls_reason})` : ""}`
+      : null;
   const approve = () => {
     if (budgetActive) {
       const n = Number(budgetDraft.trim());
@@ -103,19 +109,6 @@ export function StoryActions({
               ? `${live.claimed_by} is working this story externally`
               : "claimed externally"}
           </span>
-          {live.claimed_by && (
-            <button
-              onClick={() =>
-                confirm(
-                  `Release the claim held by "${live.claimed_by}"?\n\nThe story goes back to queued and can be claimed again — use this when the claiming agent is gone (stale claim).`,
-                ) && run("release")
-              }
-              className="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs text-zinc-400 transition hover:text-zinc-200"
-              title="Stale-claim escape: drop the claim and requeue the story"
-            >
-              Release claim
-            </button>
-          )}
         </>
       )}
       {live.status === "in_progress" && live.execution !== "external" && (
@@ -135,6 +128,13 @@ export function StoryActions({
       )}
       {live.status === "human_review" && !rejecting && (
         <>
+          {proposalText !== null && (
+            <span className="text-xs text-zinc-400">
+              {budgetSet !== null
+                ? `Budget: ${budgetSet} (set) - proposed: ${proposalText}`
+                : `Proposed budget: ${proposalText}`}
+            </span>
+          )}
           <input
             type="number"
             min={BUDGET_MIN}
@@ -147,13 +147,13 @@ export function StoryActions({
                 approve();
               }
             }}
-            placeholder={live.max_tool_calls ? String(live.max_tool_calls) : "budget"}
+            placeholder={String(budgetSet ?? budgetProposed ?? "budget")}
             className={`w-20 rounded-lg border bg-zinc-900 px-2 py-1.5 font-mono text-xs outline-none ${
               budgetActive
                 ? "border-sky-500 text-zinc-100"
                 : "border-zinc-700/70 text-zinc-400"
             }`}
-            title="Per-run tool-call budget for the coder phase, applied when you approve. Only at this gate (spec): the code gate has executed work, its budget is locked. Empty = keep the stored budget (app default when none)."
+            title="Per-run tool-call budget for the coder phase, applied when you approve. Only at this gate (spec): the code gate has executed work, its budget is locked. Empty = the placeholder value: the stored budget, else the spec writer's proposal, else the app default."
           />
           <button
             onClick={approve}
@@ -202,6 +202,17 @@ export function StoryActions({
             className="rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-amber-500"
           >
             Retry
+          </button>
+          <button
+            onClick={() =>
+              confirm(
+                "Delete this story's branch and PR and restart it from the current tip of its target branch?",
+              ) && retryFresh(live.id, "human").catch((e: Error) => alert(e.message))
+            }
+            className="rounded-lg border border-amber-700 px-3 py-1.5 text-xs text-amber-300 transition hover:bg-amber-950"
+            title="Discard the earlier attempt: branch and PR are deleted, base_ref moves to the target tip. History and gate record are kept."
+          >
+            Retry from main...
           </button>
           {live.pr_url && onRetryLanding && (
             <button

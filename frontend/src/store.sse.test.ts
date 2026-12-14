@@ -26,7 +26,6 @@ vi.mock("@/api", () => ({
     // story list; an unmocked method would throw inside the SSE handler
     fetchProviderLimits: vi.fn().mockResolvedValue([]),
   },
-  streamMessage: vi.fn(),
 }));
 
 // keep Web Audio out of the node test env
@@ -111,6 +110,12 @@ function makeStory(overrides: Partial<Story> = {}): Story {
     ai_verdict: null,
     approved_by: null,
     error: null,
+    fail_kind: null,
+    deliberate_fail_count: 0,
+    wait_reason: null,
+    wait_until: null,
+    wait_then: null,
+    last_fail_tokens: null,
     created_at: "2025-01-01T00:00:00Z",
     updated_at: "2025-01-01T00:00:00Z",
     ...overrides,
@@ -286,7 +291,7 @@ describe("tab title helper", () => {
 //
 // The report: cards rendered outside the column implied by `status` after
 // SSE glitches. These tests pin the store-side guarantees the fix rests on:
-// a stale snapshot never wins, a full external cycle lands in Done, and a
+// a stale snapshot never wins, a stored external story lands in Done, and a
 // reconnect pulls authoritative state instead of freezing on stale state.
 
 const T1 = "2026-09-27T10:00:00Z";
@@ -335,18 +340,12 @@ describe("board SSE stale-event guard", () => {
 });
 
 describe("board SSE → external cycle", () => {
-  it("queued → claim → complete → approve ends `done`, exclusively in the Done column", () => {
+  it("queued → human_review → approve ends `done`, exclusively in the Done column", () => {
     const es = board();
 
     // exactly the payloads the server publishes for the external cycle
     const chain: Story[] = [
       makeStory({ status: "queued", execution: "external", updated_at: "2026-09-27T10:00:00Z" }),
-      makeStory({
-        status: "in_progress",
-        execution: "external",
-        claimed_by: "agent-x",
-        updated_at: "2026-09-27T10:00:01Z",
-      }),
       makeStory({ status: "human_review", execution: "external", updated_at: "2026-09-27T10:00:02Z" }),
       makeStory({ status: "done", execution: "external", updated_at: "2026-09-27T10:00:03Z" }),
     ];
@@ -430,5 +429,29 @@ describe("board SSE → running tools", () => {
     expect(useStore.getState().storyRunningTools[STORY_ID]).toHaveLength(2);
     es.emit("story_progress", { story_id: STORY_ID, kind: "tool_finished", data: { call_id: "a" } });
     expect(useStore.getState().storyRunningTools[STORY_ID]?.map((t) => t.call_id)).toEqual(["b"]);
+  });
+});
+
+describe("board SSE → proposal notification", () => {
+  it("dings once when a story moves into proposed, not on a repeat event", async () => {
+    const ding = vi.mocked((await import("@/utils/softDing")).playReviewDing);
+    ding.mockClear();
+    const es = board();
+
+    // an existing story changes status to proposed
+    es.emit("story", { story: makeStory({ status: "proposed" }) });
+    expect(ding).toHaveBeenCalledTimes(1);
+    expect(useStore.getState().pendingToastId).toBe(STORY_ID);
+
+    ding.mockClear();
+    es.emit("story", { story: makeStory({ status: "proposed" }) });
+    expect(ding).toHaveBeenCalledTimes(0);
+
+    // a story the board has not seen before arrives as proposed
+    es.emit("story", { story: makeStory({ id: "story-2", status: "proposed" }) });
+    expect(ding).toHaveBeenCalledTimes(1);
+    expect(useStore.getState().pendingToastId).toBe("story-2");
+    es.emit("story", { story: makeStory({ id: "story-2", status: "proposed" }) });
+    expect(ding).toHaveBeenCalledTimes(1);
   });
 });

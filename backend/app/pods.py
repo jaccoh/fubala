@@ -26,11 +26,13 @@ fake with the same five methods.
 from __future__ import annotations
 
 import base64
+import dataclasses
 import logging
 import math
 import os
 import re
 import secrets
+import shlex
 import tempfile
 import threading
 import time
@@ -38,7 +40,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
 
-from . import code_graph, headless, procs, workspaces
+from . import code_graph, headless, procs, refs, workspaces
 from .settings_store import DEFAULTS
 
 log = logging.getLogger(__name__)
@@ -149,6 +151,75 @@ def reap_script(
     )
 
 
+_MEMCAP_TEMPLATE = r"""
+pf=$1; cap=$2; out=$3
+p=$$; ex=" 1 $$ "
+while [ "$p" -gt 1 ]; do
+  pp=""
+  { while read -r k v _; do
+      [ "$k" = PPid: ] && { pp=$v; break; }
+    done < @PROC@/$p/status; } 2>/dev/null
+  [ -n "$pp" ] || break
+  ex="$ex$pp "; p=$pp
+done
+sp=""
+trap 'kill $sp 2>/dev/null; exit 0' TERM
+while [ ! -s "$pf" ]; do sleep 0.05; done
+sid=""; read -r sid < "$pf"
+while :; do
+  sleep @INTERVAL@ & sp=$!; wait $sp
+  for d in @PROC@/[0-9]*; do
+    p=${d##*/}
+    case "$ex" in *" $p "*) continue;; esac
+    line=""; { read -r line < "$d/stat"; } 2>/dev/null || continue
+    comm=${line#*(}; comm=${comm%)*}
+    set -- ${line##*) }
+    [ "$#" -ge 4 ] || continue
+    case "$1" in Z|X) continue;; esac
+    [ "$4" = "$sid" ] || continue
+    kib=""
+    { while read -r k v _; do
+        [ "$k" = RssAnon: ] && { kib=$v; break; }
+      done < "$d/status"; } 2>/dev/null
+    [ -n "$kib" ] && [ "$kib" -gt "$cap" ] || continue
+    kill -KILL "$p" 2>/dev/null
+    echo "$p $comm $kib" >> "$out"
+  done
+done
+"""
+
+
+def memcap_script(proc: str = "/proc", interval: float = 0.25) -> str:
+    """POSIX sh watcher for one exec. argv: $1 = the exec's pgid file (its
+    content is the exec session id), $2 = cap in KiB, $3 = marker file.
+
+    Every `interval` seconds it scans the processes of that session (builtins
+    only; `stat` parsed after the LAST `)`, session = field 6) and runs
+    `kill -KILL` on each whose `RssAnon` exceeds the cap, appending
+    `pid comm kib` to the marker. RLIMIT_AS and a cgroup sub-limit are not an
+    option here (virtual memory breaks node/V8; the pod user cannot write the
+    cgroupfs). The watcher's own pid and every ancestor up to pid 1 (the
+    wrapper shell included) are never killed, whatever their RSS."""
+    return _MEMCAP_TEMPLATE.replace("@PROC@", proc).replace("@INTERVAL@", str(interval))
+
+
+MEMCAP_SCRIPT = memcap_script()
+MEMCAP_SENTINEL = "FUBALA-MEMCAP"
+# started in the background (its pgid-file wait covers the not yet started
+# command), stopped after the command; the marker lines go to stderr as
+# sentinels. An empty $MEMCAP_SH starts no watcher.
+_MEMCAP_START = (
+    'mc=/work/.exec/{n}.memcap; rm -f "$mc"; wp=""; '
+    'if [ -n "$MEMCAP_SH" ]; then sh -c "$MEMCAP_SH" _ /work/.exec/{n}.pgid "$MEMCAP_KIB" "$mc" & '
+    "wp=$!; fi; "
+)
+_MEMCAP_STOP = (
+    'rc=$?; if [ -n "$wp" ]; then kill $wp 2>/dev/null; wait $wp 2>/dev/null; fi; '
+    'if [ -s "$mc" ]; then while read -r p c k; do '
+    'echo "' + MEMCAP_SENTINEL + ' $p $c $k" >&2; done < "$mc"; fi; exit $rc'
+)
+
+
 class PodUnavailable(Exception):
     """The pod path cannot serve this call; the caller runs in-process."""
 
@@ -162,6 +233,15 @@ class FallbackCapFull(Exception):
     runs already load it. The pod is deleted; the runner requeues the story."""
 
 
+class QuotaFull(FallbackCapFull):
+    """The namespace ResourceQuota has no room for the worker pod; no pod was
+    created. `.note` names the quota numbers."""
+
+    def __init__(self, note: str) -> None:
+        super().__init__(note)
+        self.note = note
+
+
 class PodRunLost(Exception):
     """A headless run was lost after its exec started (transport, commit or
     pull-back failure). The local worktree is untouched; the runner fails the
@@ -173,8 +253,13 @@ class KubeApi(Protocol):
 
     def create_pod(self, body: dict[str, Any]) -> None: ...
 
+    def read_resource_quota(self, name: str) -> dict[str, Any] | None:
+        """{"hard": {k: str}, "used": {k: str}}, or None when unreadable."""
+        ...
+
     def read_pod(self, name: str) -> dict[str, Any] | None:
-        """{"phase": str, "node": str | None}, or None when the pod is gone."""
+        """{"phase": str, "node": str | None, "terminated_reason": str | None},
+        or None when the pod is gone."""
         ...
 
     def delete_pod(self, name: str) -> None: ...
@@ -193,6 +278,24 @@ class KubeApi(Protocol):
     ) -> tuple[int, str, str]:
         """Run argv in the pod; (returncode, stdout, stderr)."""
         ...
+
+
+def is_stopped_container_error(exc: Exception) -> bool:
+    """A failed exec on a stopped container: the kubernetes client parses the
+    error message as an exit code and raises a ValueError."""
+    text = str(exc)
+    return "cannot exec in a stopped container" in text or (
+        isinstance(exc, ValueError) and "invalid literal for int()" in text
+    )
+
+
+def stopped_container_message(kube: KubeApi, name: str) -> str:
+    try:
+        pod = kube.read_pod(name)
+        reason = "unknown (pod gone)" if pod is None else pod.get("terminated_reason") or "unknown"
+    except Exception:  # noqa: BLE001 - never masks the original failure
+        reason = "unknown"
+    return f"worker container stopped ({name}, last state: {reason})"
 
 
 # ---- environment / preflight ----------------------------------------------------
@@ -253,6 +356,13 @@ class RealKubeApi:
     def create_pod(self, body: dict[str, Any]) -> None:
         self._core.create_namespaced_pod(self.namespace, body)
 
+    def read_resource_quota(self, name: str) -> dict[str, Any] | None:
+        quota = self._core.read_namespaced_resource_quota(name, self.namespace)
+        status = quota.status
+        if status is None:
+            return None
+        return {"hard": dict(status.hard or {}), "used": dict(status.used or {})}
+
     def read_pod(self, name: str) -> dict[str, Any] | None:
         from kubernetes.client.exceptions import ApiException
 
@@ -262,7 +372,15 @@ class RealKubeApi:
             if e.status == 404:
                 return None
             raise
-        return {"phase": pod.status.phase, "node": pod.spec.node_name}
+        reason = None
+        statuses = pod.status.container_statuses
+        if statuses:
+            for state in (statuses[0].state, statuses[0].last_state):
+                terminated = state.terminated if state else None
+                if terminated and terminated.reason:
+                    reason = terminated.reason
+                    break
+        return {"phase": pod.status.phase, "node": pod.spec.node_name, "terminated_reason": reason}
 
     def delete_pod(self, name: str) -> None:
         from kubernetes.client.exceptions import ApiException
@@ -378,6 +496,63 @@ def parse_memory_bytes(value: str) -> int:
     return int(m.group(1)) * (1 << 20 if m.group(2) == "Mi" else 1 << 30)
 
 
+def quota_name(namespace: str) -> str:
+    """Name of the namespace ResourceQuota (env FUBALA_QUOTA_NAME, else the namespace)."""
+    return os.environ.get("FUBALA_QUOTA_NAME", "").strip() or namespace
+
+
+def _quantity_bytes(value: str) -> int:
+    """A quota quantity ("48Gi", "512Mi", plain bytes) in bytes."""
+    m = re.match(r"^(\d+)(Ki|Mi|Gi|Ti)?$", str(value))
+    if not m:
+        raise ValueError(f"bad quantity: {value!r}")
+    return int(m.group(1)) << {None: 0, "Ki": 10, "Mi": 20, "Gi": 30, "Ti": 40}[m.group(2)]
+
+
+def quota_preflight(kube: KubeApi, memory_limit: str, memory_request: str) -> str | None:
+    """A wait note when the namespace quota would refuse the worker pod, else None.
+    Unreadable quota (any error) counts as room: the Pending wait handles it."""
+    try:
+        quota = kube.read_resource_quota(quota_name(kube.namespace))
+        if quota is None:
+            warn_once(
+                "quota-unreadable",
+                "quota unreadable (no quota): falling back to the pending wait",
+            )
+            return None
+        hard, used = quota["hard"], quota["used"]
+        new = {
+            "limits.memory": parse_memory_bytes(memory_limit),
+            "requests.memory": parse_memory_bytes(memory_request),
+            "pods": 1,
+        }
+        shown: dict[str, str] = {}
+        refused: set[str] = set()
+        for key, add in new.items():
+            if key not in hard:
+                continue
+            h, u = str(hard[key]), str(used.get(key, "0"))
+            if key == "pods":
+                over = int(u) + add > int(h)
+            else:
+                over = _quantity_bytes(u) + add > _quantity_bytes(h)
+            shown[key] = f"{key} {u}/{h}"
+            if over:
+                refused.add(key)
+    except Exception as e:  # noqa: BLE001 - 403, 404, parse errors: all degrade
+        why = str(getattr(e, "status", None) or type(e).__name__)
+        warn_once(
+            "quota-unreadable",
+            f"quota unreadable ({why}): falling back to the pending wait",
+        )
+        return None
+    if not refused:
+        return None
+    # limits.memory and pods always show when present; requests.memory only when it refuses
+    parts = [v for k, v in shown.items() if k != "requests.memory" or k in refused]
+    return f"waiting: namespace quota full ({', '.join(parts)})"
+
+
 def build_pod_spec(
     *,
     name: str,
@@ -393,15 +568,30 @@ def build_pod_spec(
     memory_limit: str = DEFAULTS["worker_memory_limit"],
     story_label: str = DEFAULT_STORY_LABEL,
     dev_node_label: str = "",
+    require_dev_node: bool = False,
 ) -> dict[str, Any]:
     """The worker pod manifest. Pure: no client, no os.environ.
 
     With a dev_node_label the pod tolerates that node's taint and prefers it
     (the backend node stays allowed); without one there is no scheduling hint.
+    With require_dev_node as well, only the dev node is allowed (no hostname term).
     """
     scheduling: dict[str, Any] = {}
     if dev_node_label:
         dev = {"key": dev_node_label, "operator": "In", "values": ["true"]}
+        terms: list[dict[str, Any]] = [{"matchExpressions": [dev]}]
+        if not require_dev_node:
+            terms.append(
+                {
+                    "matchExpressions": [
+                        {
+                            "key": "kubernetes.io/hostname",
+                            "operator": "In",
+                            "values": [node_name],
+                        }
+                    ]
+                }
+            )
         scheduling = {
             "tolerations": [
                 {
@@ -413,20 +603,7 @@ def build_pod_spec(
             ],
             "affinity": {
                 "nodeAffinity": {
-                    "requiredDuringSchedulingIgnoredDuringExecution": {
-                        "nodeSelectorTerms": [
-                            {"matchExpressions": [dev]},
-                            {
-                                "matchExpressions": [
-                                    {
-                                        "key": "kubernetes.io/hostname",
-                                        "operator": "In",
-                                        "values": [node_name],
-                                    }
-                                ]
-                            },
-                        ]
-                    },
+                    "requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": terms},
                     "preferredDuringSchedulingIgnoredDuringExecution": [
                         {"weight": 100, "preference": {"matchExpressions": [dev]}}
                     ],
@@ -498,37 +675,82 @@ def build_pod_spec(
 _EXEC_OUTER = (
     'cd "$1" || exit 125; cmd=$2; '
     'mkdir -p "$HOME" /work/.exec; touch ' + HEARTBEAT + "; "
-    "exec setsid --wait sh -c "
+    "MEMCAP_SH=@MEMCAP_SH@; MEMCAP_KIB=@MEMCAP_KIB@; "
+    + _MEMCAP_START
+    + "setsid --wait sh -c "
     '\'echo $$ > "$0"; exec timeout --kill-after=10 {t} sh -c "$1" </dev/null\' '
-    '/work/.exec/{n}.pgid "$cmd"'
+    '/work/.exec/{n}.pgid "$cmd"; '
+    + _MEMCAP_STOP
 )
 
 # One mutation run. argv: $1 = cwd, $2 = repo-relative file, $3 = command,
-# $4 = timeout seconds, $5 = exec number; stdin = the mutated file. The file is
-# written from stdin, the command runs under `timeout` like _EXEC_OUTER, and the
-# trap restores the file from the snapshot checkout whatever happens.
+# $4 = timeout seconds, $5 = exec number, $6/$7 (optional) = the memcap watcher
+# script and its cap in KiB (see memcap_script); stdin = "<N>\n" then the N bytes of
+# the mutated file. The exec stdin never gets EOF (see RealKubeApi.exec), so
+# the file is read with `head -c` (never `cat`, which would block until the
+# backend's bound closes the stream) and a short write exits 125. Nothing else
+# reads stdin: the command runs under `timeout` like _EXEC_OUTER with
+# </dev/null, and the trap restores the file from the snapshot checkout
+# whatever happens.
 _MUTATE_SCRIPT = (
     'cd "$1" || exit 125; f=$2; cmd=$3; t=$4; n=$5; '
     'mkdir -p "$HOME" /work/.exec; touch ' + HEARTBEAT + "; "
-    "trap 'git checkout -q -- \"$f\" 2>/dev/null' EXIT; trap 'exit 143' INT TERM HUP; "
-    'cat > "$f" || exit 125; '
-    "setsid --wait sh -c "
+    "wp=\"\"; trap 'git checkout -q -- \"$f\" 2>/dev/null; "
+    "[ -z \"$wp\" ] || kill $wp 2>/dev/null' EXIT; trap 'exit 143' INT TERM HUP; "
+    'read -r len || exit 125; head -c "$len" > "$f" || exit 125; '
+    's=$(wc -c < "$f") || exit 125; [ "$s" -eq "$len" ] || exit 125; '
+    "MEMCAP_SH=$6; MEMCAP_KIB=$7; "
+    + _MEMCAP_START.replace("{n}", "$n")
+    + "setsid --wait sh -c "
     '\'echo $$ > "$0"; exec timeout --kill-after=10 "$1" sh -c "$2" </dev/null\' '
-    '"/work/.exec/$n.pgid" "$t" "$cmd"'
+    '"/work/.exec/$n.pgid" "$t" "$cmd"; '
+    + _MEMCAP_STOP
+)
+
+# One prompt spill. argv: $1 = target path; stdin = "<N>\n" then the N bytes.
+# `head -c` and not `cat`: the exec stdin never gets EOF (see RealKubeApi.exec),
+# so `cat` would block until the backend's bound. A short write exits 125, so
+# the CLI never runs on a truncated file.
+# story refs (app/refs.py): a length-prefixed tar on stdin, unpacked into
+# /work/refs (outside REPO_DIR, so never in a diff or commit)
+REFS_DIR = "/work/refs"
+_REFS_SCRIPT = (
+    "rm -rf " + REFS_DIR + " && mkdir -p " + REFS_DIR + " || exit 125; "
+    "read -r len || exit 125; "
+    'head -c "$len" | tar -x -C ' + REFS_DIR + " || exit 125"
+)
+
+_SPILL_SCRIPT = (
+    "mkdir -p /work/.exec || exit 125; "
+    "read -r len || exit 125; "
+    'head -c "$len" > "$1" || exit 125; '
+    's=$(wc -c < "$1") || exit 125; [ "$s" -eq "$len" ] || exit 125'
 )
 
 # stdin: "<N>\n" then N bytes of git bundle; $1 = snapshot ref, $2 = sha,
 # $3 (optional, headless) = the snapshot's parent: `reset -q` to it so the
-# pod's HEAD equals the local HEAD and uncommitted work stays uncommitted
+# pod's HEAD equals the local HEAD and uncommitted work stays uncommitted;
+# $4 (optional) = the target ref (refs/remotes/origin/<t>) a full bundle carries
 SYNC_SCRIPT = (
     "set -e; mkdir -p /work/.exec; touch " + HEARTBEAT + "; "
     'read -r n; head -c "$n" > /work/.bundle; '
     "[ -d " + REPO_DIR + "/.git ] || git init -q " + REPO_DIR + "; "
     "cd " + REPO_DIR + "; "
     'if [ "$n" -gt 0 ]; then '
-    'git fetch -q --no-tags /work/.bundle "+$1:refs/fubala/snap"; fi; '
+    'git fetch -q --no-tags /work/.bundle "+$1:refs/fubala/snap"; '
+    'if [ -n "${4:-}" ]; then git fetch -q --no-tags /work/.bundle "+$4:$4" || true; fi; fi; '
     'git checkout -q --force --detach "$2"; git clean -fdq; rm -f /work/.bundle; '
     'if [ -n "${3:-}" ]; then git reset -q "$3"; fi'
+)
+
+# Recreate a take-in conflict. $1 = the round's start sha, $2 = MERGE_HEAD.
+# stdout: the unmerged paths. A merge conflict (git exit 1) is expected.
+MERGE_SCRIPT = (
+    "cd " + REPO_DIR + " || exit 125; "
+    'git reset -q --hard "$1" && git clean -fdq || exit 125; '
+    'git -c user.name=fubala -c user.email=fubala@local merge --no-ff --no-commit "$2" >&2; '
+    'r=$?; [ "$r" -le 1 ] || exit 125; '
+    "git diff --name-only --diff-filter=U"
 )
 
 # The headless CLI run. argv: $1 = cwd, $2 = exec number; NEITHER the token
@@ -607,9 +829,32 @@ def parse_reap_output(out: str, literals: tuple[str, ...] = ()) -> list[dict[str
     return entries
 
 
-def exec_argv(command: str, cwd: str, timeout: float, n: int) -> list[str]:
+def exec_argv(
+    command: str, cwd: str, timeout: float, n: int, cap_kib: int | None = None
+) -> list[str]:
     script = _EXEC_OUTER.format(t=max(1, int(math.ceil(timeout))), n=n)
+    # the watcher text travels inside the script, so the argv shape stays put
+    script = script.replace(
+        "@MEMCAP_SH@", shlex.quote(MEMCAP_SCRIPT) if cap_kib else "''"
+    ).replace("@MEMCAP_KIB@", str(cap_kib or 0))
     return ["sh", "-c", script, "_", cwd, command]
+
+
+def split_memcap(err: str, cap_kib: int) -> tuple[str, list[str]]:
+    """Strip the FUBALA-MEMCAP sentinel lines from `err`; return the rest and
+    one `memory cap exceeded: ...` line per killed process."""
+    kept, notes = [], []
+    for line in err.splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and parts[0] == MEMCAP_SENTINEL and parts[-1].isdigit():
+            comm = " ".join(parts[2:-1])
+            notes.append(
+                f"memory cap exceeded: {comm} (pid {parts[1]}) reached "
+                f"{int(parts[-1]) // 1024} MiB, cap {cap_kib // 1024} MiB"
+            )
+        else:
+            kept.append(line)
+    return "\n".join(kept), notes
 
 
 def headless_frame(timeout: float, env: dict[str, str], argv: list[str]) -> bytes:
@@ -662,11 +907,13 @@ class _LineBuffer:
             self._sink(rest)
 
 
+_XDIST_FLAG_RE = re.compile(r"(?<!\S)(-n|--numprocesses)(=|\s+)?([^\s;&|]+)")
+_SEGMENT_SPLIT_RE = re.compile(r"(&&|\|\||;|\|)")
+
+
 def add_maxprocesses(command: str) -> str:
     """Cap xdist in pod commands: pytest segments with -n/--numprocesses get
     --maxprocesses=4 appended (so `-n auto` cannot read the node's core count)."""
-    from .agent_tools import _SEGMENT_SPLIT_RE, _XDIST_FLAG_RE
-
     parts = _SEGMENT_SPLIT_RE.split(command)
     for i in range(0, len(parts), 2):
         seg = parts[i]
@@ -705,6 +952,14 @@ def fallback_cap(settings: dict) -> int:
     value = settings.get("worker_fallback_parallel")
     if value is None:
         return int(DEFAULTS["worker_fallback_parallel"])
+    return int(value)
+
+
+def pending_limit(settings: dict) -> int:
+    """worker_pending_limit_s; missing or None gives the default, 0 stays 0."""
+    value = settings.get("worker_pending_limit_s")
+    if value is None:
+        return int(DEFAULTS["worker_pending_limit_s"])
     return int(value)
 
 
@@ -759,6 +1014,8 @@ class PodExecutor:
         *,
         story_log: Callable[[str], None] | None = None,
         on_output: Callable[[str], None] | None = None,
+        on_devnode_wait: Callable[[bool], None] | None = None,
+        on_pod_event: Callable[[str, dict[str, Any]], None] | None = None,
         kube_factory: Callable[[], KubeApi] | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
@@ -772,6 +1029,8 @@ class PodExecutor:
         self.disabled = False
         self._story_log = story_log
         self._on_output = on_output
+        self._on_devnode_wait = on_devnode_wait
+        self._on_pod_event = on_pod_event
         self._kube_factory = kube_factory
         self._kube: KubeApi | None = None
         self._clock = clock
@@ -779,7 +1038,16 @@ class PodExecutor:
         self._lock = threading.RLock()  # serializes prepare/sync/run
         self._state = threading.Lock()  # guards the pod identity; never held across IO
         self._synced_sha: str | None = None
+        self._created_at: float | None = None  # clock() at create_pod, per pod
+        self._running_at: float | None = None  # clock() at Running, per pod
+        self._pending_wait: tuple[str, float] | None = None  # (pod, start) of the W1 wait
         self._exec_n = 0
+        # staged story refs to ship to the pod before a CLI session (set by
+        # the runner for spec/code runs; None = the story has no refs)
+        self.refs_dir: Path | None = None
+        # prototype branch of the story (set by the runner); None = main-bound
+        self.target_branch: str | None = None
+        self.memcap_hit = False  # the last run/run_mutation exec hit the memory cap
         self._logged = False
         self._claimed = False
         self._closed = False
@@ -797,6 +1065,20 @@ class PodExecutor:
             except Exception:  # noqa: BLE001 - a log line never fails a run
                 log.debug("story log line failed", exc_info=True)
 
+    def _devnode_wait(self, started: bool) -> None:
+        if self._on_devnode_wait is not None:
+            try:
+                self._on_devnode_wait(started)
+            except Exception:  # noqa: BLE001 - a callback error never fails a run
+                log.debug("dev-node wait callback failed", exc_info=True)
+
+    def _pod_event(self, kind: str, data: dict[str, Any]) -> None:
+        if self._on_pod_event is not None:
+            try:
+                self._on_pod_event(kind, data)
+            except Exception:  # noqa: BLE001 - a callback error never fails a run
+                log.debug("pod event callback failed", exc_info=True)
+
     def fallback(self, cause: str, message: str) -> PodUnavailable:
         """Disable the pod path for the rest of the run; return the exception
         to raise (the pod is deleted first)."""
@@ -804,7 +1086,7 @@ class PodExecutor:
         if not self.disabled:
             self.disabled = True
             self._log_line(f"[verify] worker pod unavailable ({message}); running in-process\n")
-        self._delete_pod()
+        self._delete_pod(reason=f"fallback:{cause}")
         return PodUnavailable(message)
 
     def _api(self) -> KubeApi:
@@ -832,6 +1114,19 @@ class PodExecutor:
     def _setting(self, key: str) -> str:
         return self.settings.get(key) or DEFAULTS[key]
 
+    def _cap_kib(self) -> int:
+        return parse_memory_bytes(self._setting("worker_test_memory_cap")) // 1024
+
+    def _memcap_result(self, rc: int, err: str, cap_kib: int) -> tuple[int, str]:
+        """Fold the watcher's sentinels out of `err`: (rc, err + cap lines);
+        sets `memcap_hit` and forces a nonzero rc."""
+        err, notes = split_memcap(err, cap_kib)
+        if notes:
+            self.memcap_hit = True
+            err = "\n".join([err, *notes]) if err.strip() else "\n".join(notes)
+            rc = rc or 1
+        return rc, err
+
     def _create(self, kube: KubeApi) -> None:
         name = f"fubala-verify-{re.sub('[^a-z0-9]', '', self.story_id.lower())[:12]}-" + (
             secrets.token_hex(3)
@@ -843,6 +1138,7 @@ class PodExecutor:
             image=f"{worker_image_repo()}:{image_tag}",
             story_label=story_label(),
             dev_node_label=dev_node_label(),
+            require_dev_node=(fallback_cap(self.settings) == 0),
             owner_name=os.environ.get("POD_NAME", ""),
             owner_uid=os.environ.get("POD_UID", ""),
             node_name=backend_node(),
@@ -852,17 +1148,48 @@ class PodExecutor:
             memory_request=self._setting("worker_memory_request"),
             memory_limit=self._setting("worker_memory_limit"),
         )
+        note = quota_preflight(
+            kube, self._setting("worker_memory_limit"), self._setting("worker_memory_request")
+        )
+        if note:
+            raise QuotaFull(note)
         try:
             kube.create_pod(body)
         except Exception as e:  # noqa: BLE001 - 403 or any API error
             raise self.fallback("create", f"creating the worker pod failed: {e}") from e
         self.pod_name = name
+        self._created_at = self._clock()
+        self._running_at = None
+        self._synced_sha = None
         with _LIVE_LOCK:
             _LIVE[self.story_id] = self
+        self._pod_event("pod_created", {"pod": name})
+
+    def _end_pending_wait(self) -> None:
+        wait, self._pending_wait = self._pending_wait, None
+        if wait is not None:
+            pod, began = wait
+            self._pod_event(
+                "pod_wait_end",
+                {"pod": pod, "wait_kind": "pending", "wait_s": round(self._clock() - began, 3)},
+            )
 
     def _wait_running(self, kube: KubeApi) -> None:
         assert self.pod_name is not None
+        self._pending_wait = (self.pod_name, self._clock())
+        self._pod_event("pod_wait_start", {"pod": self.pod_name, "wait_kind": "pending"})
+        try:
+            self._poll_running(kube)
+        finally:
+            self._end_pending_wait()
+
+    def _poll_running(self, kube: KubeApi) -> None:
+        assert self.pod_name is not None
         started = self._clock()
+        required = fallback_cap(self.settings) == 0 and bool(dev_node_label())
+        limit = pending_limit(self.settings)
+        beats = 0
+        wait_sent = False
         while True:
             try:
                 state = kube.read_pod(self.pod_name)
@@ -875,27 +1202,60 @@ class PodExecutor:
             if node and node == backend_node() and not self._claimed:
                 cap = fallback_cap(self.settings)
                 if not try_claim_fallback(self.story_id, cap, kube):
-                    self._delete_pod()
+                    self._end_pending_wait()
+                    self._delete_pod(reason="cap_full")
                     raise FallbackCapFull(f"fallback cap {cap} reached on {node}")
                 self._claimed = True
             if phase == "Running":
                 self.node_name = state.get("node") or ""
+                self._running_at = self._clock()
+                self._pod_event(
+                    "pod_running",
+                    {
+                        "pod": self.pod_name,
+                        "node": self.node_name,
+                        "create_to_running_s": (
+                            round(self._running_at - self._created_at, 3)
+                            if self._created_at is not None
+                            else None
+                        ),
+                    },
+                )
                 if not self._logged:
                     self._logged = True
                     kind = "backend node" if self.node_name == backend_node() else "dev node"
                     self._log_line(
                         f"[verify] verify pod {self.pod_name} on node {self.node_name} ({kind})\n"
                     )
+                if wait_sent:
+                    self._devnode_wait(False)
                 return
             if phase in ("Failed", "Succeeded"):
                 raise self.fallback("ended", f"the worker pod ended early ({phase})")
-            if self._clock() - started >= PENDING_LIMIT:
+            if required:
+                waited = self._clock() - started
+                if waited >= limit:
+                    self._end_pending_wait()
+                    self._delete_pod(reason="pending_limit")
+                    raise FallbackCapFull(
+                        f"worker pod still Pending after worker_pending_limit_s={limit}s"
+                    )
+                if not wait_sent and not node and phase == "Pending" and waited >= 60:
+                    wait_sent = True
+                    self._devnode_wait(True)
+                if waited // 300 > beats:
+                    beats = int(waited // 300)
+                    self._log_line(
+                        f"[verify] worker pod {self.pod_name} Pending: "
+                        f"waiting for the dev node ({int(waited // 60)} min)\n"
+                    )
+            elif self._clock() - started >= PENDING_LIMIT:
                 raise self.fallback(
                     "pending", f"the worker pod was still Pending after {PENDING_LIMIT:.0f}s"
                 )
             self._sleep(2.0)
 
-    def _delete_pod(self) -> None:
+    def _delete_pod(self, *, reason: str = "unknown") -> None:
         with self._state:
             name, self.pod_name, self.node_name = self.pod_name, None, None
             self._synced_sha = None
@@ -904,6 +1264,8 @@ class PodExecutor:
         with _LIVE_LOCK:
             if _LIVE.get(self.story_id) is self:
                 _LIVE.pop(self.story_id, None)
+        if name is not None:
+            self._pod_event("pod_deleted", {"pod": name, "reason": reason})
         if name is None or self._kube is None:
             return
         try:
@@ -928,7 +1290,7 @@ class PodExecutor:
                 self.kill()
             # what the killed exec left behind (pod deletion stays the backstop)
             self._reap("cancel", active[1] if active else (), CLOSE_REAP_TIMEOUT)
-        self._delete_pod()
+        self._delete_pod(reason="close")
 
     def _reap(
         self, reason: str, literals: tuple[str, ...] = (), timeout: float = REAP_TIMEOUT
@@ -966,14 +1328,25 @@ class PodExecutor:
         except Exception as e:  # noqa: BLE001 - transport failure
             raise self.fallback("exec", f"exec in the worker pod failed: {e}") from e
 
-    def sync_workspace(self, workspace: Path, reset_to: str | None = None) -> None:
+    def sync_workspace(
+        self, workspace: Path, reset_to: str | None = None, merge_head: str | None = None
+    ) -> None:
         """Ship the worktree state (uncommitted and untracked included).
         `reset_to` (headless): `git reset -q` the pod to it afterwards."""
         with self._lock:
             self.prepare()
+            target_ref = (
+                workspaces.pod_target_ref(workspace, self.story_id)
+                if self._synced_sha is None
+                else None
+            )
             try:
                 bundle, sha = workspaces.snapshot_bundle(
-                    workspace, self.story_id, since=self._synced_sha
+                    workspace,
+                    self.story_id,
+                    since=self._synced_sha,
+                    extra_parent=merge_head,
+                    target_ref=target_ref,
                 )
             except workspaces.WorkspaceError as e:
                 raise self.fallback("bundle", f"snapshot bundle failed: {e}") from e
@@ -982,15 +1355,32 @@ class PodExecutor:
                 "sh", "-c", SYNC_SCRIPT, "_",
                 f"{workspaces.SNAPSHOT_REF_PREFIX}{self.story_id}", sha,
             ]  # fmt: skip
-            if reset_to:
-                argv.append(reset_to)
+            if reset_to or target_ref:
+                argv.append(reset_to or "")
+            if target_ref:
+                argv.append(target_ref)
             try:
                 rc, _out, err = self._exec(argv, payload, 120.0 + len(bundle) / 1e6)
             except ExecTimeout as e:
                 raise self.fallback("sync", f"workspace sync timed out: {e}") from e
             if rc != 0:
                 raise self.fallback("sync", f"workspace sync failed (rc {rc}): {err[-300:]}")
+            first_sync = self._synced_sha is None
             self._synced_sha = sha
+            if first_sync and self.pod_name is not None and self._created_at is not None:
+                now = self._clock()
+                self._pod_event(
+                    "pod_synced",
+                    {
+                        "pod": self.pod_name,
+                        "running_to_synced_s": (
+                            round(now - self._running_at, 3)
+                            if self._running_at is not None
+                            else None
+                        ),
+                        "cold_start_s": round(now - self._created_at, 3),
+                    },
+                )
 
     def run(
         self,
@@ -1006,7 +1396,9 @@ class PodExecutor:
             self.prepare()
             self._exec_n += 1
             cwd = f"{REPO_DIR}/{cwd_rel}".rstrip("/") if cwd_rel else REPO_DIR
-            argv = exec_argv(command, cwd, timeout, self._exec_n)
+            cap_kib = self._cap_kib()
+            argv = exec_argv(command, cwd, timeout, self._exec_n, cap_kib)
+            self.memcap_hit = False
             emit = on_output or self._on_output
             self._in_exec = True
             try:
@@ -1021,6 +1413,7 @@ class PodExecutor:
             finally:
                 self._in_exec = False
             self._reap("timeout" if rc == 124 else "round_end")
+        rc, err = self._memcap_result(rc, err, cap_kib)
         output = out[-MAX_OUTPUT:]
         if err.strip():
             output += f"\nstderr:\n{err[-MAX_OUTPUT:]}"
@@ -1048,6 +1441,9 @@ class PodExecutor:
         except TimeoutError as e:
             raise ExecTimeout(headless._redact(str(e), literals)) from None
         except Exception as e:  # noqa: BLE001 - transport failure
+            if is_stopped_container_error(e):
+                msg = stopped_container_message(kube, name)
+                raise PodRunLost(headless._redact(msg, literals)) from None
             raise PodRunLost(headless._redact(f"exec failed: {e}", literals)) from None
 
     def git(self, *args: str, ok_codes: tuple[int, ...] = ()) -> str:
@@ -1100,6 +1496,19 @@ class PodExecutor:
             except OSError:
                 pass
 
+    def _check_target_base(self, base_ref: str | None) -> None:
+        """A prototype story's base sha must exist in the pod's clone; fail
+        fast instead of diffing against a missing commit."""
+        if not self.target_branch or not base_ref:
+            return
+        try:
+            self.git("cat-file", "-e", f"{base_ref}^{{commit}}")
+        except workspaces.WorkspaceError as e:
+            raise workspaces.WorkspaceError(
+                f"pod cannot resolve base {base_ref} of target branch "
+                f"{self.target_branch}: {e}"
+            ) from None
+
     def _commit_and_pull(
         self,
         project_root: str,
@@ -1108,12 +1517,21 @@ class PodExecutor:
         commit_message: str,
         on_artefacts: Callable[[list[str]], None] | None,
         literals: tuple[str, ...],
+        *,
+        base_ref: str | None = None,
+        abort_local_merge: bool = False,
     ) -> None:
         """Commit the round in the pod (shared artefact guard), then
         fast-forward the local worktree from a bundle of start..HEAD."""
         try:
+            self._check_target_base(base_ref)
             workspaces.commit(
-                project_root, self.story_id, commit_message, on_artefacts, git=self.git
+                project_root,
+                self.story_id,
+                commit_message,
+                on_artefacts,
+                git=self.git,
+                base_ref=base_ref,
             )
             try:
                 rc, out, err = self._exec_started(
@@ -1132,7 +1550,13 @@ class PodExecutor:
             if data is None:
                 return  # HEAD did not move: nothing to pull
             bundle = base64.b64decode(data)
+            if abort_local_merge:
+                # the pod concluded the merge; the fast-forward lands on a
+                # worktree without MERGE_HEAD
+                workspaces.abort_merge(workspace)
             workspaces.pull_bundle(workspace, self.story_id, bundle, start, new)
+        except workspaces.ArtefactDeletionRefused:
+            raise  # a requeue would only repeat the same failure
         except workspaces.WorkspaceError as e:
             raise PodRunLost(headless._redact(f"commit/pull-back: {e}", literals)) from None
 
@@ -1147,8 +1571,14 @@ class PodExecutor:
         commit_message: str,
         on_artefacts: Callable[[list[str]], None] | None = None,
         resume: tuple[str, str] | None = None,
+        base_ref: str | None = None,
+        merge_head: str | None = None,
     ) -> headless.HeadlessOutcome:
         """One headless CODE round in the pod.
+
+        `merge_head` (a conflict round: the worktree has a pending merge): the
+        pod is synced to the start commit with a clean tree and the merge is
+        redone in the pod, so the index has real unmerged stages.
 
         `resume` = (session id, config dir) of a previous segment that ended
         with a run_tests outcome: the CLI is resumed (`--resume`) in the same
@@ -1166,7 +1596,18 @@ class PodExecutor:
                 start = workspaces.worktree_head(workspace)
             except workspaces.WorkspaceError as e:
                 raise self.fallback("bundle", f"reading the local HEAD failed: {e}") from e
-            self.sync_workspace(workspace, reset_to=start)
+            local_conflicts: list[str] = []
+            if merge_head:
+                try:
+                    local_conflicts = workspaces._conflicted_paths(workspace)
+                except workspaces.WorkspaceError as e:
+                    raise self.fallback("bundle", f"reading the conflicts failed: {e}") from e
+            self.sync_workspace(workspace, reset_to=start, merge_head=merge_head)
+            if merge_head:
+                self._redo_merge(start, merge_head, local_conflicts)
+            if self.refs_dir is not None:
+                self._push_refs()
+                config = dataclasses.replace(config, add_dirs=(REFS_DIR,))
             # ---- started: from here on no fallback, only PodRunLost
             self._exec_n += 1
             n = self._exec_n
@@ -1221,7 +1662,14 @@ class PodExecutor:
                     transcript_path=transcript,
                 )
             self._commit_and_pull(
-                project_root, workspace, start, commit_message, on_artefacts, literals
+                project_root,
+                workspace,
+                start,
+                commit_message,
+                on_artefacts,
+                literals,
+                base_ref=base_ref,
+                abort_local_merge=bool(merge_head),
             )
             if timed_out:
                 self._delete_pod()  # a later round gets a fresh pod
@@ -1229,13 +1677,49 @@ class PodExecutor:
                 outcome.config_dir = config_dir
             return outcome
 
+    def _redo_merge(self, start: str, merge_head: str, local_conflicts: list[str]) -> None:
+        """Clean tree at `start`, then the take-in merge again in the pod.
+        A conflict is expected (exit 1); other conflict paths than the local
+        merge had fail the round (PodRunLost)."""
+        try:
+            rc, out, err = self._exec(
+                ["sh", "-c", MERGE_SCRIPT, "_", start, merge_head], None, 120.0
+            )
+        except ExecTimeout as e:
+            raise PodRunLost(f"redoing the merge in the pod timed out: {e}") from None
+        if rc != 0:
+            raise PodRunLost(f"redoing the merge in the pod failed (rc {rc}): {err[-300:]}")
+        pod_conflicts = sorted(p for p in out.splitlines() if p.strip())
+        if pod_conflicts != sorted(local_conflicts):
+            raise PodRunLost(
+                f"in-pod merge conflicts {pod_conflicts} differ from local "
+                f"{sorted(local_conflicts)}"
+            )
+
+    def _push_refs(self) -> list[str]:
+        """Send the staged refs to REFS_DIR in the pod (before the session
+        starts, so a failure is a fallback). Returns the CLI's `--add-dir`
+        argv, [] when the run has no refs."""
+        if self.refs_dir is None:
+            return []
+        data = refs.tar_bytes(self.refs_dir)
+        try:
+            rc, _out, err = self._exec(
+                ["sh", "-c", _REFS_SCRIPT], f"{len(data)}\n".encode() + data, 120.0
+            )
+        except ExecTimeout as e:
+            raise self.fallback("refs", f"sending the refs timed out: {e}") from e
+        if rc != 0:
+            raise self.fallback("refs", f"sending the refs failed (rc {rc}): {err[-300:]}")
+        return ["--add-dir", REFS_DIR]
+
     def _spill(self, path: str, data: bytes) -> None:
         """Write `data` to `path` in the pod (an argv value past SPILL_BYTES
         would hit the kernel's per-argument limit; stdin has none)."""
         try:
             rc, _out, err = self._exec(
-                ["sh", "-c", 'mkdir -p /work/.exec && cat > "$1"', "_", path],
-                data,
+                ["sh", "-c", _SPILL_SCRIPT, "_", path],
+                f"{len(data)}\n".encode() + data,
                 120.0,
             )
         except ExecTimeout as e:
@@ -1271,6 +1755,7 @@ class PodExecutor:
         prompt: str,
         timeout: float,
         workspace: Path,
+        token_ceiling: int = 0,
     ) -> tuple[int, str, str]:
         """One non-interactive `claude -p` session (spec phase, built by
         claude_code.build_cli_session) in the pod, against a snapshot of
@@ -1278,7 +1763,10 @@ class PodExecutor:
 
         Returns (rc, stdout, stderr) redacted of the token; rc 124 when the
         outer bound expired. PodUnavailable before the exec starts (the caller
-        runs the session locally); PodRunLost after it started."""
+        runs the session locally); PodRunLost after it started. With a
+        `token_ceiling` the argv streams (stream-json): the session is killed
+        in the pod once its usage passes it and TokenCeilingHit is raised; a
+        normal finish returns the `result` line as stdout."""
         secret_keys = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN")
         literals = tuple(v for k, v in env.items() if v and k in secret_keys)
         with self._lock:
@@ -1286,9 +1774,10 @@ class PodExecutor:
             if timeout + EXEC_MARGIN > pod_deadline(self.settings, self.mode):
                 raise self.fallback("deadline", "the session outlives the pod deadline")
             self.sync_workspace(workspace)
+            add_dir = self._push_refs()
             self._exec_n += 1
             n = self._exec_n
-            child = self._cli_argv(argv, prompt, n)
+            child = self._cli_argv([*argv, *add_dir], prompt, n)
             # ---- started: from here on no fallback, only PodRunLost
             if "--mcp-config" in argv:
                 child = code_graph.pod_argv(child, REPO_DIR)
@@ -1296,11 +1785,22 @@ class PodExecutor:
                 timeout, {**env, "CLAUDE_CONFIG_DIR": f"{CLAUDE_DIR}/{n}"}, child
             )
             exec_argv_ = ["sh", "-c", HEADLESS_SCRIPT, "_", REPO_DIR, str(n)]
+            tally = headless.UsageTally()
+            on_output = None
+            hit = threading.Event()
+            if token_ceiling > 0:
+                def on_line(line: str) -> None:
+                    if tally.feed(line) > token_ceiling and not hit.is_set():
+                        hit.set()
+                        # off the exec reader, which must keep draining
+                        threading.Thread(target=self.kill, daemon=True).start()
+
+                on_output = _LineBuffer(on_line).feed
             self._in_exec = True
             try:
                 try:
                     rc, out, err = self._exec_started(
-                        exec_argv_, frame, timeout + EXEC_MARGIN, literals
+                        exec_argv_, frame, timeout + EXEC_MARGIN, literals, on_output
                     )
                 except ExecTimeout:
                     warn_once("exec-timeout", "a CLI session outlived its bound")
@@ -1311,16 +1811,20 @@ class PodExecutor:
                 self._reap("timeout" if rc == 124 else "round_end", literals)
             finally:
                 self._in_exec = False
+            if hit.is_set():
+                raise headless.TokenCeilingHit(tally.tokens)
             if rc == 124:
                 self._delete_pod()  # a later session gets a fresh pod
+        if token_ceiling > 0 and tally.result_line is not None:
+            out = tally.result_line
         return rc, headless._redact(out, literals), headless._redact(err, literals)
 
     def run_mutation(
         self, rel_path: str, mutated_bytes: bytes, command: str, timeout: float
     ) -> tuple[int, str]:
         """One mutation run in the pod: write `mutated_bytes` over `rel_path`
-        (from stdin), run `command`, and restore the file with `git checkout
-        --` in a trap, all in ONE exec. Returns (rc, output tail); rc 124 when
+        (a length-prefixed stdin frame), run `command`, and restore the file
+        with `git checkout --` in a trap, all in ONE exec. Returns (rc, output tail); rc 124 when
         the timeout expired. The pod must hold the synced snapshot (a
         `run_cli_session` or `sync_workspace` call before). PodUnavailable
         before the exec starts; nothing ever runs locally."""
@@ -1328,14 +1832,18 @@ class PodExecutor:
             self.prepare()
             self._exec_n += 1
             n = self._exec_n
+            cap_kib = self._cap_kib()
+            self.memcap_hit = False
             argv = [
                 "sh", "-c", _MUTATE_SCRIPT, "_",
                 REPO_DIR, rel_path, add_maxprocesses(command),
                 str(max(1, int(math.ceil(timeout)))), str(n),
+                MEMCAP_SCRIPT, str(cap_kib),
             ]  # fmt: skip
             self._in_exec = True
             try:
-                rc, out, err = self._exec(argv, mutated_bytes, timeout + EXEC_MARGIN)
+                frame = f"{len(mutated_bytes)}\n".encode() + mutated_bytes
+                rc, out, err = self._exec(argv, frame, timeout + EXEC_MARGIN)
             except ExecTimeout:
                 warn_once("exec-timeout", "a mutation exec outlived its bound; pod deleted")
                 self._reap("timeout")
@@ -1344,6 +1852,7 @@ class PodExecutor:
             finally:
                 self._in_exec = False
             self._reap("timeout" if rc == 124 else "round_end")
+        rc, err = self._memcap_result(rc, err, cap_kib)
         output = out[-MAX_OUTPUT:]
         if err.strip():
             output += f"\nstderr:\n{err[-MAX_OUTPUT:]}"
@@ -1379,6 +1888,8 @@ def build_executor(
     *,
     story_log: Callable[[str], None] | None = None,
     on_output: Callable[[str], None] | None = None,
+    on_devnode_wait: Callable[[bool], None] | None = None,
+    on_pod_event: Callable[[str, dict[str, Any]], None] | None = None,
     kube_factory: Callable[[], KubeApi] | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
@@ -1407,6 +1918,8 @@ def build_executor(
         settings,
         story_log=story_log,
         on_output=on_output,
+        on_devnode_wait=on_devnode_wait,
+        on_pod_event=on_pod_event,
         kube_factory=kube_factory,
         clock=clock,
         sleep=sleep,
@@ -1434,11 +1947,57 @@ def _kill_story_pod(story_id: str) -> None:
         threading.Thread(target=ex.close, daemon=True).start()
 
 
+SHUTDOWN_CLOSE_DEADLINE_S = 2.0
+
+
+def close_executors_bounded(executors: Any, deadline_s: float) -> list[str]:
+    """Close every executor on its own daemon thread and wait for all of them
+    against one deadline. Returns the pod names (story id when there is no
+    pod) not confirmed closed; the boot sweep removes those. Never raises.
+
+    Daemon threads, not to_thread/ThreadPoolExecutor: asyncio.run joins the
+    default executor at exit and the interpreter joins pool workers, so a
+    hung delete would hold the process."""
+    try:
+        unique: list[Any] = []
+        for ex in executors:
+            if not any(ex is u for u in unique):
+                unique.append(ex)
+        failed: dict[int, bool] = {}
+        jobs: list[tuple[str, threading.Thread]] = []
+        for i, ex in enumerate(unique):
+            label = getattr(ex, "pod_name", None) or getattr(ex, "story_id", "?")
+
+            def close(ex: Any = ex, i: int = i) -> None:
+                try:
+                    ex.close()
+                except Exception:  # noqa: BLE001 - reported in the warning below
+                    failed[i] = True
+                    log.debug("closing executor failed", exc_info=True)
+
+            t = threading.Thread(target=close, daemon=True, name=f"close-{label}")
+            t.start()
+            jobs.append((str(label), t))
+        end = time.monotonic() + max(0.0, deadline_s)
+        for _label, t in jobs:
+            t.join(max(0.0, end - time.monotonic()))
+        left = [label for i, (label, t) in enumerate(jobs) if t.is_alive() or failed.get(i)]
+        if left:
+            log.warning(
+                "worker pods not confirmed deleted within %.1fs, left for the boot sweep: %s",
+                deadline_s,
+                ", ".join(left),
+            )
+        return left
+    except Exception:  # noqa: BLE001 - shutdown must always proceed
+        log.exception("closing executors failed")
+        return []
+
+
 def _kill_all_pods() -> None:
     with _LIVE_LOCK:
         live = list(_LIVE.values())
-    for ex in live:
-        ex.close()
+    close_executors_bounded(live, SHUTDOWN_CLOSE_DEADLINE_S)
 
 
 procs.set_pod_hooks(_kill_story_pod, _kill_all_pods)
@@ -1470,6 +2029,55 @@ def sweep_pods(running: set[str]) -> list[str]:
         except Exception:  # noqa: BLE001
             log.warning("pod sweep: deleting %s failed", pod["name"], exc_info=True)
     return deleted
+
+
+def _kube_error(e: Exception) -> str:
+    return f"unreadable: {getattr(e, 'status', None) or type(e).__name__}"
+
+
+def capacity_snapshot(story_status: Callable[[list[str]], dict[str, str]]) -> dict:
+    """The build bottleneck: the namespace quota as used/hard and the count of
+    live worker pods per story status. Never raises; a failed read shows as
+    "unreadable: <status>". `story_status` maps story ids to their status."""
+    if _kube_factory is RealKubeApi and not in_cluster():
+        return {"quota": "unreadable: not in cluster", "pods_by_status": {}}
+    quota: Any
+    by_status: Any
+    try:
+        kube = _kube_factory()
+    except Exception as e:  # noqa: BLE001 - the route always answers
+        warn_once("capacity-quota", f"capacity: no kube client: {e}")
+        err = _kube_error(e)
+        return {"quota": err, "pods_by_status": err}
+    try:
+        name = quota_name(kube.namespace)
+        res = kube.read_resource_quota(name)
+        if res is None:
+            quota = "unreadable: no status"
+        else:
+            hard, used = res.get("hard", {}), res.get("used", {})
+            quota = {"name": name}
+            for key in ("limits.memory", "requests.memory", "pods"):
+                if key in hard:
+                    quota[key] = {"used": used.get(key), "hard": hard[key]}
+    except Exception as e:  # noqa: BLE001
+        warn_once("capacity-quota", f"capacity: quota unreadable: {e}")
+        quota = _kube_error(e)
+    try:
+        live = [
+            p
+            for p in kube.list_pods(MANAGED_SELECTOR)
+            if p.get("phase") not in ("Succeeded", "Failed")
+        ]
+        known = story_status(sorted({p["story"] for p in live if p.get("story")}))
+        by_status = {}
+        for p in live:
+            status = known.get(p.get("story") or "", "unknown")
+            by_status[status] = by_status.get(status, 0) + 1
+    except Exception as e:  # noqa: BLE001
+        warn_once("capacity-pods", f"capacity: pods unreadable: {e}")
+        by_status = _kube_error(e)
+    return {"quota": quota, "pods_by_status": by_status}
 
 
 def heartbeat_all() -> None:

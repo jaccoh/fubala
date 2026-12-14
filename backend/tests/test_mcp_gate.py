@@ -225,7 +225,7 @@ def test_verify_section_passed_with_fix_rounds_and_tail(monkeypatch):
         }
     )
     _setup_get(monkeypatch, story)
-    out = asyncio.run(mcp.get_story("story-1"))
+    out = asyncio.run(mcp.get_story("story-1", view="full"))
     assert "## Verify" in out
     assert "- command: uv run pytest" in out
     assert "- result: PASSED (exit_code 0), fix rounds: 1" in out
@@ -245,7 +245,7 @@ def test_verify_section_failed_zero_fix_rounds(monkeypatch):
         }
     )
     _setup_get(monkeypatch, story)
-    out = asyncio.run(mcp.get_story("story-1"))
+    out = asyncio.run(mcp.get_story("story-1", view="full"))
     assert "- result: FAILED (exit_code 1), fix rounds: 0" in out
     assert "E 2 failed" in out
 
@@ -253,7 +253,7 @@ def test_verify_section_failed_zero_fix_rounds(monkeypatch):
 def test_verify_not_applicable(monkeypatch):
     story = _story(verify_result={"applicable": False})
     _setup_get(monkeypatch, story)
-    out = asyncio.run(mcp.get_story("story-1"))
+    out = asyncio.run(mcp.get_story("story-1", view="full"))
     assert "## Verify" in out
     assert "not applicable (info/prep)" in out
 
@@ -264,7 +264,7 @@ def test_verify_falls_back_to_evidence(monkeypatch):
         evidence={"verify": {"passed": True, "command": "make ci", "output": "all green"}},
     )
     _setup_get(monkeypatch, story)
-    out = asyncio.run(mcp.get_story("story-1"))
+    out = asyncio.run(mcp.get_story("story-1", view="full"))
     assert "## Verify" in out
     assert "- command: make ci" in out
     assert "- result: PASSED" in out
@@ -281,7 +281,7 @@ def test_review_label_code_review_when_verify_has_passed_key(monkeypatch):
         verify_result={"passed": True, "command": "c", "attempts": 1, "exit_code": 0, "output": ""},
     )
     _setup_get(monkeypatch, story)
-    out = asyncio.run(mcp.get_story("story-1"))
+    out = asyncio.run(mcp.get_story("story-1", view="full"))
     assert "## Code review\ncode review verdict" in out
     assert "## AI review" not in out
 
@@ -289,7 +289,7 @@ def test_review_label_code_review_when_verify_has_passed_key(monkeypatch):
 def test_review_label_ai_review_without_verify(monkeypatch):
     story = _story(ai_review="spec review verdict", verify_result=None)
     _setup_get(monkeypatch, story)
-    out = asyncio.run(mcp.get_story("story-1"))
+    out = asyncio.run(mcp.get_story("story-1", view="full"))
     assert "## AI review\nspec review verdict" in out
     assert "## Code review" not in out
 
@@ -297,7 +297,7 @@ def test_review_label_ai_review_without_verify(monkeypatch):
 def test_review_label_ai_review_when_verify_lacks_passed_key(monkeypatch):
     story = _story(ai_review="spec review verdict", verify_result={"applicable": False})
     _setup_get(monkeypatch, story)
-    out = asyncio.run(mcp.get_story("story-1"))
+    out = asyncio.run(mcp.get_story("story-1", view="full"))
     assert "## AI review\nspec review verdict" in out
     assert "## Code review" not in out
 

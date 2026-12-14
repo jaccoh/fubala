@@ -1,0 +1,38 @@
+diff --git a/a.py b/a.py
+index e070abc..cbfbb09 100644
+--- a/a.py
++++ b/a.py
+@@ -7,15 +7,5 @@ def keep():
+     return os.getcwd()
+ 
+ 
+-def helper(a, b):
+-    """Add, then scale large totals."""
+-    total = a + b
+-    if total > 10:
+-        return total * 2
+-    if total < 0:
+-        return 0
+-    return total
+-
+-
+ def tail():
+     return 1
+diff --git a/b.py b/b.py
+index f8130de..bb0b2c9 100644
+--- a/b.py
++++ b/b.py
+@@ -4,3 +4,13 @@
+ class Box:
+     def other(self):
+         return 2
++
++
++def helper(a, b):
++    """Add, then scale large totals."""
++    total = a + b
++    if total > 11:
++        return total * 2
++    if total < 0:
++        return 0
++    return total

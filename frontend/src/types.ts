@@ -2,31 +2,6 @@
  * evidence (timeout, turn cap, no test run or mutation): a human decides. */
 export type AiVerdict = "approved" | "rejected" | "incomplete";
 
-export interface SessionInfo {
-  id: string;
-  title: string;
-  model: string;
-  project_id: string | null;
-  created_at: string;
-  updated_at: string;
-}
-
-export interface Message {
-  id: number;
-  session_id: string;
-  role: "user" | "assistant";
-  content: string;
-  model: string | null;
-  prompt_tokens: number | null;
-  completion_tokens: number | null;
-  finish_reason: string | null;
-  created_at: string;
-}
-
-export interface SessionDetail extends SessionInfo {
-  messages: Message[];
-}
-
 export type Tier = "low" | "medium" | "high";
 
 interface ModelInfo {
@@ -77,17 +52,11 @@ export interface PresetInfo {
   models: string[];
 }
 
-export interface DoneEvent {
-  message_id: number;
-  session_id: string;
-  model: string;
-  prompt_tokens: number | null;
-  completion_tokens: number | null;
-}
-
 // ---- stories ---------------------------------------------------------
 
 export type StoryStatus =
+  | "unrefined"
+  | "proposed"
   | "backlog"
   | "queued"
   | "in_progress"
@@ -97,6 +66,8 @@ export type StoryStatus =
   | "landing"
   | "done"
   | "failed"
+  | "blocked"
+  | "waiting"
   | "superseded";
 
 export type StoryExecution = "internal" | "external" | "headless";
@@ -106,8 +77,20 @@ export type StoryGate = "human" | "auto";
 
 /** How approving a code story lands the work in this project. */
 export type ProjectDelivery = "merge" | "push";
+export type PostMergeOnRed = "alert" | "pause_landing";
 
-export type StoryKind = "code" | "info" | "prep";
+export interface PostMergeRun {
+  head_sha: string;
+  status: "running" | "green" | "red" | "interrupted";
+  exit_code: number | null;
+  started_at: string;
+  finished_at: string | null;
+  output_tail: string;
+  pending_stories: string[];
+  red_stories: string[];
+}
+
+export type StoryKind = "code" | "info" | "prep" | "task";
 
 /** Where a story stands in the slot pools (in memory on the server):
  *  working = holds a model slot, waiting_tests = queued for or running its
@@ -120,12 +103,24 @@ export interface Story {
   description: string;
   acceptance: string;
   status: StoryStatus;
+  live_at?: string | null;
+  live_state?: "live" | "not_live" | "unknown" | null;
   project_id: string | null;
   epic_id: string | null;
   depends_on: string[];
+  /** Read-only refs: "<project>:<path>" or "story:<id>". */
+  refs?: string[];
   model: string | null;
   skill: string | null;
   created_by: string;
+  /** Who filed the story (intake); absent on older snapshots. */
+  filed_by?: string | null;
+  /** The schedule that filed this story; null or absent for any other story. */
+  schedule_id?: string | null;
+  /** Scope-growth proposal fields; null on a story filed without one. */
+  proposal_grows?: string | null;
+  proposal_why?: string | null;
+  proposal_unlocks?: string[] | null;
   /** Effective executor (explicit override, else the project's executor, else
    *  internal) — what the board renders and branches on. */
   execution: StoryExecution;
@@ -142,20 +137,45 @@ export interface Story {
    *  both auto gates. Never cleared by any write path. */
   human_rejected: boolean;
   kind: StoryKind;
+  /** Task owner; set on kind "task" stories only. */
+  assignee?: string | null;
+  /** UTC due date (YYYY-MM-DD) of a task. */
+  due?: string | null;
+  /** The story a task hangs off, when it has one. */
+  parent_story_id?: string | null;
   /** Per-story coder tool budget; null/absent = inherit the app's
    *  tools_max_calls. Optional because SSE snapshots built from story_payload
    *  and hand-built fixtures may omit it — readers must default to null. */
   max_tool_calls?: number | null;
+  /** Coder tool budget proposed by the spec writer, with its reason; an
+   *  approve without max_tool_calls applies it only to an empty budget. */
+  proposed_max_tool_calls?: number | null;
+  proposed_max_tool_calls_reason?: string | null;
   claimed_by: string | null;
   claimed_at: string | null;
   spec: string | null;
   spec_version: number;
   base_ref: string | null;
+  promote_of_epic?: string | null;
   verify_result: VerifyResult | null;
   ai_review: string | null;
   ai_verdict: AiVerdict | null;
+  coder_note?: string | null;
+  /** Diff scope verdict of the last code review, with its reason and time. */
+  scope_verdict?: "in_scope" | "out_of_scope" | "scope_growth" | null;
+  scope_verdict_reason?: string | null;
+  scope_verdict_at?: string | null;
   approved_by: string | null;
   error: string | null;
+  // "deliberate" when a session ended the run on purpose (FUBALA_FAIL block),
+  // "headless_crash" when the coder CLI exited non-zero unexplained
+  fail_kind: "deliberate" | "headless_crash" | null;
+  deliberate_fail_count: number;
+  // waiting queue: set only while status is "waiting"
+  wait_reason: string | null;
+  wait_until: string | null;
+  wait_then: "queued" | "backlog" | null;
+  last_fail_tokens: number | null;
   // push+PR delivery: set when approval opened a pull request (null until
   // then). landing = waiting for that PR to merge.
   pr_url: string | null;
@@ -310,16 +330,13 @@ export interface AppSettings {
   max_parallel_stories: number;
   story_poll_interval: number;
   auto_approve_after_ai_review: boolean;
-  chat_system_prompt: string | null;
   project_root: string | null;
-  chat_tools_enabled: boolean;
   spec_tools_enabled: boolean;
   tools_max_calls: number;
   tools_timeout_seconds: number;
   tools_deny_globs: string;
   write_tools_enabled: boolean;
   permission_mode: "ask" | "skip" | "strict";
-  allowed_paths: string;
   allowed_commands: string;
   context_files: string;
   verify_command: string;
@@ -332,14 +349,9 @@ export interface AppSettings {
    *  with "spec phase produced no spec" (model burned it all thinking);
    *  null = the gateway default (FUBALA_MAX_OUTPUT_TOKENS) */
   spec_max_output_tokens: number | null;
-  /** same, for the coder phase */
-  coder_max_output_tokens: number | null;
-  /** ceiling for cap-hit escalations inside a single run */
-  agent_max_output_tokens_cap: number;
   self_update_enabled: boolean;
   spec_writer_prompt: string | null;
   ai_reviewer_prompt: string | null;
-  max_external_wip_per_project: number;
   api_auth_enabled: boolean;
   /** wall-clock bound for ONE headless Claude Code child process (the CODE
    *  stage of a headless story); tools_timeout_seconds is untouched by it */
@@ -349,19 +361,78 @@ export interface AppSettings {
   worker_cpu_limit: string;
   worker_memory_request: string;
   worker_memory_limit: string;
+  worker_test_memory_cap: string;
   /** max coder runs on the backend node when the dev node is full; 0 = never */
   worker_fallback_parallel: number;
+  /** daily retention sweep of the data volume (kill switch) */
+  retention_enabled: boolean;
+  retention_worktree_days: number;
+  retention_headless_days: number;
+  retention_cache_limit_gib: number;
+  retention_db_backup_days: number;
   /** last 4 chars of the API token; null when none is configured */
   api_token_hint: string | null;
 }
 
+export interface RetentionCandidate {
+  area: "worktrees" | "headless" | "db_backups" | "caches";
+  path: string;
+  story_id: string | null;
+  reason: string;
+  bytes: number;
+}
+
+export interface RetentionPreview {
+  candidates: RetentionCandidate[];
+  totals: Record<string, number>;
+  total_bytes: number;
+}
+
+export interface DiskUsage {
+  repos: { roots: Record<string, number>; total: number };
+  headless: number;
+  home_caches: number;
+  db: number | null;
+  db_location: "file" | "external";
+}
+
+export type ProjectForge = "gitea" | "azure_devops" | "github" | "bitbucket";
+
+export interface RegenerateRule {
+  glob: string;
+  command: string;
+}
+
+export interface RegenerateRule {
+  glob: string;
+  command: string;
+}
+
+export interface ProjectLiveRepo {
+  repo: string;
+  primary: boolean;
+  status: string;
+  reason: string | null;
+  running_image: string | null;
+  running_tag: string | null;
+  newest_build: { tag: string; commit_sha: string; built_at: string } | null;
+}
+
+export interface ProjectLive {
+  checked_at: string | null;
+  repos: ProjectLiveRepo[];
+}
+
 export interface Project {
   id: string;
+  live?: ProjectLive;
   name: string;
   root: string;
   extra_paths: string[];
   verify_command: string | null;
   enabled: boolean;
+  /** Actor allowed to triage Intake stories; unset means any actor may. */
+  coordinator?: string | null;
   /** Who runs this project's stories by default: the internal runner or an
    *  outside agent. Stories without an explicit override inherit this. */
   executor: StoryExecution;
@@ -376,8 +447,12 @@ export interface Project {
    *  no_frozen_paths and parks the story at the human gate. */
   protected_globs: string;
   frozen_globs: string;
+  /** Land-conflict files matching a glob are rebuilt by the command. */
+  regenerate_on_conflict: RegenerateRule[];
   /** Cap on added+removed diff lines for the CODE auto gate. */
   auto_max_diff_lines: number;
+  /** Forge the PR fields talk to; unset reads as gitea. */
+  forge?: ProjectForge | null;
   pr_api_base: string | null;
   pr_web_base: string | null;
   pr_repo: string | null;
@@ -386,6 +461,17 @@ export interface Project {
   pr_token_file: string | null;
   /** Merge train on: gate-approved stories are batched into one PR per window. */
   merge_train: boolean;
+  /** false: the repo has no CI land job; a green, up-to-date PR is merged at once. */
+  land_job?: boolean;
+  post_merge_command?: string | null;
+  post_merge_on_red?: PostMergeOnRed;
+  /** Server-side: command non-blank and merge train off. */
+  post_merge_active?: boolean;
+  post_merge?: PostMergeRun | null;
+  landing_paused?: boolean;
+  landing_pause_reason?: string | null;
+  landing_paused_at?: string | null;
+  landing_pause_head?: string | null;
   /** Seconds a forming batch waits before flushing. */
   train_window_s: number;
   /** Members at which a forming batch flushes immediately. */
@@ -395,9 +481,6 @@ export interface Project {
   train_paused_by?: string | null;
   train_pause_reason?: string | null;
   train_paused_at?: string | null;
-  /** Share of new stories A/B'd to the headless CODE executor (0..1).
-   *  Deterministic per story id; 0 (default) assigns none. */
-  ab_headless_share: number;
   /** Approximate token budget for the project brief (default 8000). */
   brief_token_budget: number;
   /** Send only the brief's Owner rules and Non-goals (plus the story's epic
@@ -406,6 +489,8 @@ export interface Project {
   /** code-review-graph: an MCP server for CLI sessions plus an impact report
    *  at every code review. Off by default. */
   code_graph_enabled: boolean;
+  /** The human-written scope (version 0 = none saved yet). */
+  scope?: ProjectScope;
   story_count: number;
   root_exists: boolean;
   root_is_repo: boolean;
@@ -425,6 +510,82 @@ export interface ProjectBrief {
   template?: string;
 }
 
+export interface DigestStory {
+  id: string;
+  title: string;
+  status: string;
+  tier: number | null;
+  tier_reason: string | null;
+  creator: string;
+  tier_decided_by: string | null;
+  /** Scope-growth proposal: what grows, why, and the story ids it unlocks;
+   *  null on a story filed without a proposal. */
+  proposal_grows: string | null;
+  proposal_why: string | null;
+  proposal_unlocks: string[] | null;
+  created_at: string;
+}
+
+export interface DigestTierMove {
+  story_id: string;
+  title: string;
+  from: number | null;
+  to: number | null;
+  reason: string | null;
+  at: string;
+}
+
+/** Stories added and tier moves since `since`, plus every proposed story. */
+export interface ProjectDigest {
+  since: string;
+  stories: DigestStory[];
+  tier_moves: DigestTierMove[];
+  /** Diff scope verdicts stored since `since`, per verdict. */
+  scope_verdicts: { in_scope: number; out_of_scope: number; scope_growth: number };
+  proposals: DigestStory[];
+}
+
+/** One review window of a project: from_sha..to_sha, open until done. */
+export interface ReviewCycle {
+  id: string;
+  from_sha: string;
+  to_sha: string;
+  review_story_id: string | null;
+  status: "open" | "done" | "abandoned";
+  postponed_at: string | null;
+  postponed_by: string | null;
+  postpone_reason: string | null;
+  opened_at: string;
+  completed_at: string | null;
+}
+
+/** Review cadence of a project: commits landed since the last review. */
+export interface ProjectReviewStatus {
+  review_every: number;
+  status: "ok" | "unavailable" | "off";
+  last_cycle: ReviewCycle | null;
+  commits_since: number | null;
+  baseline_sha: string | null;
+  note: string | null;
+  next_trigger_in: number | null;
+  open_cycle: ReviewCycle | null;
+}
+
+/** A project's versioned, human-written scope (version 0 = none saved yet). */
+export interface ProjectScope {
+  version: number;
+  in_scope: string;
+  out_of_scope: string;
+  boundaries: string;
+  author: string;
+  created_at: string | null;
+}
+
+/** PUT result: saved, or refused because base_version was stale. */
+export type ScopeSaveResult =
+  | { ok: true; scope: ProjectScope }
+  | { ok: false; current: ProjectScope; message: string };
+
 export interface ProjectBriefVersionInfo {
   version: number;
   author: string;
@@ -436,6 +597,18 @@ export interface ProjectBriefVersionInfo {
 export type BriefSaveResult =
   | { ok: true; brief: ProjectBrief }
   | { ok: false; current: ProjectBrief; message: string };
+
+export interface ConflictRound {
+  round: number;
+  max_rounds: number;
+  files: string[];
+  landed_ids: string[];
+  /** clean merge | coder | regenerate | regenerate+coder | unknown; null while running */
+  mode: string | null;
+  /** re-landing | parked | running */
+  outcome: string;
+  park_reason: string | null;
+}
 
 /** One merge-train batch as served by GET /projects/{id}/train. */
 export interface TrainBatch {
@@ -456,24 +629,133 @@ export interface TrainBatch {
   ci_contexts?: Record<string, string> | null;
   parent_batch_id: string | null;
   created_at: string | null;
-  members: { id: string; title: string | null; status: string | null }[];
-}
-
-export interface PermissionRequestInfo {
-  id: string;
-  kind: string;
-  value: string;
-  reason: string;
-  story_id: string | null;
-  session_id: string | null;
-  created_at: string;
+  members: {
+    id: string;
+    title: string | null;
+    status: string | null;
+    conflict_rounds?: ConflictRound[];
+  }[];
 }
 
 export interface Epic {
   id: string;
   title: string;
   description: string;
+  goal: string;
+  in_scope: string;
+  out_of_scope: string;
+  done_criterion: string;
   status: string;
+  state: string | null;
+  is_maintenance: boolean;
+  projects: { project_id: string; rank: number | null }[];
   story_count: number;
   done_count: number;
+  waiting_count: number;
+  target_branch: string | null;
+}
+
+/** One cron match of a schedule: a filed story, a recorded skip or a failed firing. */
+export interface ScheduleFiring {
+  fired_at: string;
+  outcome: "filed" | "skipped" | "failed";
+  story_id: string | null;
+  reason: string | null;
+}
+
+/** A cron-driven story template (Settings, Schedules tab). */
+export interface Schedule {
+  id: string;
+  name: string;
+  project_id: string;
+  cron: string;
+  timezone: string;
+  title: string;
+  description: string;
+  acceptance: string;
+  kind: StoryKind;
+  enabled: boolean;
+  /** The open pull requests pasted into each filed story; null for none. */
+  input_block: { kind: "open_pull_requests"; head_prefix: string } | null;
+  /** Stamped on every story the schedule files. */
+  gate_spec: StoryGate;
+  gate_code: StoryGate;
+  /** UTC; null while the schedule is paused. */
+  next_run: string | null;
+  /** The newest filed story with its current status; null when none was filed. */
+  last_run: { fired_at: string; story_id: string; outcome: string } | null;
+  skip_count: number;
+  /** Newest first, at most 20. */
+  firings: ScheduleFiring[];
+}
+
+/** The editable fields of a schedule. */
+export type ScheduleInput = Pick<
+  Schedule,
+  | "name"
+  | "project_id"
+  | "cron"
+  | "timezone"
+  | "title"
+  | "description"
+  | "acceptance"
+  | "kind"
+  | "enabled"
+  | "input_block"
+  | "gate_spec"
+  | "gate_code"
+>;
+
+/** One row of GET /api/v1/my_work. Unused fields are null. `kind` is a
+ * string, not a union: new server kinds need no UI change. */
+export interface MyWorkItem {
+  kind: string;
+  story_id: string | null;
+  epic_id: string | null;
+  target_branch: string | null;
+  batch_id: string | null;
+  project_id: string | null;
+  project: string | null;
+  title: string;
+  since: string | null;
+  age_h: number | null;
+  stale: boolean;
+  action: string | null;
+  link: string | null;
+  detail: string | null;
+  stage: string | null;
+  waiting_on: string | null;
+}
+
+export interface MyWorkResponse {
+  as: string;
+  view: string;
+  generated_at: string;
+  items: MyWorkItem[];
+}
+
+export interface ProjectEpicCounts {
+  total: number;
+  done: number;
+  in_flight: number;
+  backlog: number;
+  failed: number;
+}
+
+export interface ProjectEpicRow {
+  id: string;
+  title: string;
+  status: string;
+  state: string | null;
+  rank: number | null;
+  is_maintenance: boolean;
+  counts: ProjectEpicCounts;
+  ready_to_close: boolean;
+}
+
+export interface ProjectEpicList {
+  active_limit: number;
+  active_count: number;
+  next_planned: { id: string; title: string } | null;
+  epics: ProjectEpicRow[];
 }

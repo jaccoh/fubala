@@ -8,17 +8,22 @@ checkout — it works in `.fubala-worktrees/<story>` on branch
 from __future__ import annotations
 
 import codecs
+import dataclasses
 import itertools
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+
+from .guardrails import redact_secrets
+from .models import ProjectDelivery, Repo, RepoCredKind
 
 log = logging.getLogger(__name__)
 
@@ -71,11 +76,26 @@ GIT_ENV_KEYS: tuple[str, ...] = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
 # activated environment.
 VENV_ENV_KEYS: tuple[str, ...] = ("VIRTUAL_ENV", "PYTHONHOME", "PYTHONPATH")
 
+# git identity env vars: they override every `git -c user.*` and gitconfig
+# identity, so a verify suite that commits would stamp the board's identity
+# on its fixtures. The identity is applied only to the git subprocess that
+# needs it (see _SNAPSHOT_IDENT), never to a child.
+GIT_IDENT_KEYS: tuple[str, ...] = (
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_AUTHOR_DATE",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+    "GIT_COMMITTER_DATE",
+)
+
 
 def scrub_child_env(env: dict[str, str] | None) -> dict[str, str] | None:
     """Drop host-state variables from a child env (git + interpreter hygeine).
 
-    Two families: git-control vars (GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE —
+    Three families: git-identity vars (GIT_AUTHOR_*/GIT_COMMITTER_*, which
+    override any identity a child's git config or `git -c` sets), git-control
+    vars (GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE —
     a leaked scratch index would aim the child's own git calls at a throwaway
     index) and interpreter-activation vars (VIRTUAL_ENV/PYTHONHOME/PYTHONPATH
     — leaked from whoever launched the board, or from the `uv run` wrapper
@@ -88,7 +108,9 @@ def scrub_child_env(env: dict[str, str] | None) -> dict[str, str] | None:
     return {
         k: v
         for k, v in env.items()
-        if k not in GIT_ENV_KEYS and k not in VENV_ENV_KEYS
+        if k not in GIT_ENV_KEYS
+        and k not in VENV_ENV_KEYS
+        and k not in GIT_IDENT_KEYS
     }
 
 # unique suffixes for per-call scratch index files (see _scratch_index_path)
@@ -97,6 +119,55 @@ _SCRATCH_SEQ = itertools.count()
 
 class WorkspaceError(Exception):
     """User-presentable workspace failure (message goes to story.error)."""
+
+
+class NotAncestorError(WorkspaceError):
+    """The sha is not an ancestor of the remote target branch."""
+
+
+class ForeignCommitsError(WorkspaceError):
+    """The remote story branch has commits Fubala did not write."""
+
+    def __init__(self, message: str, remote_tip: str = "", local_head: str = ""):
+        super().__init__(message)
+        self.remote_tip = remote_tip
+        self.local_head = local_head
+
+
+class HeadGuardError(WorkspaceError):
+    """A land-time merge would push a head that is not the story's own.
+    `str(e)` is the park error; `expected`/`actual` are the shas compared."""
+
+    def __init__(self, error: str, expected: str, actual: str) -> None:
+        super().__init__(error)
+        self.error = error
+        self.expected = expected
+        self.actual = actual
+
+
+class ArtefactDeletionRefused(WorkspaceError):
+    """A coder commit would drop artefact paths tracked at the story's base."""
+
+
+class ConflictMarkersRefused(WorkspaceError):
+    """A commit would add git conflict-marker lines (`<<<<<<< ` / `>>>>>>> `)."""
+
+
+_CONFLICT_MARKER_RE = re.compile(r"^[+](<<<<<<< |>>>>>>> )")
+
+
+def _staged_marker_files(git: GitFn) -> list[str]:
+    """Files whose ADDED lines in the staged diff carry a conflict marker. A
+    lone `=======` is a valid rst/markdown underline and does not count."""
+    out = git("diff", "--cached", "-U0", "HEAD")
+    found: list[str] = []
+    current = ""
+    for line in out.splitlines():
+        if line.startswith("+++ "):
+            current = line[4:].removeprefix("b/")
+        elif _CONFLICT_MARKER_RE.match(line) and current and current not in found:
+            found.append(current)
+    return found
 
 
 # ---- push delivery: keep the root current with the remote default branch ----
@@ -124,7 +195,41 @@ class SyncOutcome:
     new: str = ""
 
 
-def _remote_default_ref(repo: Path, remote: str) -> str:
+def _git_remote(
+    repo_row: Repo | None,
+    root: Path,
+    *args: str,
+    extra_env: dict[str, str] | None = None,
+) -> str:
+    """Run a remote-facing git call with the repo's own credentials.
+
+    No repo or no credentials: plain `_git`, the global helper applies."""
+    if repo_row is None or repo_row.cred_kind == RepoCredKind.NONE:
+        return _git(root, *args, env=dict(extra_env) if extra_env else None)
+    from . import mirrors
+
+    with mirrors.credential_env(repo_row) as (overlay, secrets):
+        try:
+            return _git(
+                root,
+                *args,
+                git_config=("credential.helper=",),
+                env={**overlay, "GIT_TERMINAL_PROMPT": "0", **(extra_env or {})},
+            )
+        except WorkspaceError as e:
+            text = str(e)
+            for secret in secrets:
+                if secret:
+                    text = text.replace(secret, "[REDACTED]")
+            raise WorkspaceError(redact_secrets(text)) from None
+
+
+def _remote_default_ref(
+    repo: Path,
+    remote: str,
+    repo_row: Repo | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> str:
     """refs/remotes/<remote>/HEAD, seeded when a fresh clone lacks it.
 
     `git remote set-head origin --auto` writes the ref from the remote's own
@@ -138,7 +243,9 @@ def _remote_default_ref(repo: Path, remote: str) -> str:
     except WorkspaceError:
         pass
     try:
-        _git(repo, "remote", "set-head", remote, "--auto")
+        _git_remote(
+            repo_row, repo, "remote", "set-head", remote, "--auto", extra_env=extra_env
+        )
     except WorkspaceError:
         pass
     try:
@@ -148,7 +255,9 @@ def _remote_default_ref(repo: Path, remote: str) -> str:
         pass
     # last resort: ask the remote directly which branch HEAD points at
     try:
-        out = _git(repo, "ls-remote", "--symref", remote, "HEAD")
+        out = _git_remote(
+            repo_row, repo, "ls-remote", "--symref", remote, "HEAD", extra_env=extra_env
+        )
     except WorkspaceError:
         return ""
     for line in out.splitlines():
@@ -160,7 +269,42 @@ def _remote_default_ref(repo: Path, remote: str) -> str:
     return ""
 
 
-def sync_root(project_root: str, remote: str = "origin") -> SyncOutcome:
+def _scrub_config_values(text: str, extra_env: dict[str, str] | None) -> str:
+    """Redact each non-empty GIT_CONFIG_VALUE_* value, then its parts over 8 chars."""
+    if not extra_env or not text:
+        return text
+    for key, value in extra_env.items():
+        if not key.startswith("GIT_CONFIG_VALUE_") or not value:
+            continue
+        text = text.replace(value, "[REDACTED]")
+        for part in value.split():
+            if len(part) > 8:
+                text = text.replace(part, "[REDACTED]")
+    return text
+
+
+def sync_root(
+    project_root: str,
+    remote: str = "origin",
+    repo: Repo | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> SyncOutcome:
+    """Fast-forward the project root; see `_sync_root` (this wrapper scrubs
+    any credential header in `extra_env` from the outcome message)."""
+    outcome = _sync_root(project_root, remote, repo, extra_env)
+    if extra_env and outcome.message:
+        outcome = dataclasses.replace(
+            outcome, message=_scrub_config_values(outcome.message, extra_env)
+        )
+    return outcome
+
+
+def _sync_root(
+    project_root: str,
+    remote: str,
+    repo: Repo | None,
+    extra_env: dict[str, str] | None,
+) -> SyncOutcome:
     """Fast-forward the project root to the remote default branch.
 
     Never raises, never rewinds, never resets: a root that is not strictly
@@ -170,6 +314,7 @@ def sync_root(project_root: str, remote: str = "origin") -> SyncOutcome:
     `origin/HEAD` points at), not the root's own branch name: a push root
     legitimately sits on `fubala/integration` while `origin/main` advances.
     """
+    repo_row = repo
     try:
         repo = _repo_root(project_root)
     except WorkspaceError as e:
@@ -183,11 +328,11 @@ def sync_root(project_root: str, remote: str = "origin") -> SyncOutcome:
         )
 
     try:
-        _git(repo, "fetch", remote)
+        _git_remote(repo_row, repo, "fetch", remote, extra_env=extra_env)
     except WorkspaceError as e:
         return SyncOutcome("fetch_failed", f"fetch {remote} failed: {e}")
 
-    ref = _remote_default_ref(repo, remote)
+    ref = _remote_default_ref(repo, remote, repo_row, extra_env)
     if not ref:
         return SyncOutcome(
             "no_remote", f"cannot resolve {remote}'s default branch; using local HEAD"
@@ -280,6 +425,7 @@ def _git(
     cwd: Path | None = None,
     env: dict | None = None,
     ok_codes: tuple[int, ...] = (),
+    git_config: tuple[str, ...] = (),
 ) -> str:
     workdir = Path(cwd or project_root).resolve()
     lock = _lock_for(workdir)
@@ -288,7 +434,13 @@ def _git(
         with lock:
             try:
                 res = subprocess.run(
-                    ["git", "-C", str(cwd or project_root), *args],
+                    [
+                        "git",
+                        "-C",
+                        str(cwd or project_root),
+                        *(opt for c in git_config for opt in ("-c", c)),
+                        *args,
+                    ],
                     capture_output=True,
                     text=True,
                     timeout=60,
@@ -449,7 +601,258 @@ def shared_cache_env(project_root: str) -> dict[str, str]:
         return {}
 
 
-def create(project_root: str, story_id: str) -> tuple[Path, str, bool]:
+def target_ref(target: str | None, delivery: str | None) -> str | None:
+    """Full ref of a prototype branch's tip: the remote-tracking ref for push
+    delivery, the local branch for merge delivery. None means no target."""
+    if not target:
+        return None
+    if delivery == ProjectDelivery.PUSH:
+        return f"refs/remotes/origin/{target}"
+    return f"refs/heads/{target}"
+
+
+def set_story_target(project_root: str, story_id: str, ref: str | None) -> None:
+    """Record (or clear) the story's target tip in the root repo's git config,
+    so the many diff/commit helpers need no extra argument."""
+    repo = _repo_root(project_root)
+    key = f"fubala.{story_id}.target"
+    if ref:
+        _git(repo, "config", key, ref)
+    else:
+        try:
+            _git(repo, "config", "--unset", key)
+        except WorkspaceError:
+            pass  # not set
+
+
+def _target_tip(repo: Path, story_id: str) -> str:
+    """The story's target tip ref, or "HEAD" when it has no target."""
+    try:
+        out = _git(repo, "config", "--get", f"fubala.{story_id}.target")
+    except WorkspaceError:
+        return "HEAD"  # not set
+    return out.strip() or "HEAD"
+
+
+def target_head(project_root: str, story_id: str) -> str:
+    """Commit of the story's target tip (root HEAD without a target)."""
+    repo = _repo_root(project_root)
+    return _git(repo, "rev-parse", _target_tip(repo, story_id)).strip()
+
+
+def ensure_target_branch(
+    project_root: str,
+    target: str,
+    *,
+    delivery: str | None,
+    repo_row: Repo | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> None:
+    """Create the prototype branch from the default tip when it is missing.
+
+    Idempotent: an existing target ref is left alone. Refused on a read-only
+    repo."""
+    if repo_row is not None and not repo_row.write_allowed:
+        raise WorkspaceError(
+            f"target branch refused: repo {repo_row.name} is read-only (write_allowed=false)"
+        )
+    repo = _repo_root(project_root)
+    ref = target_ref(target, delivery)
+    assert ref is not None
+
+    def resolves() -> bool:
+        try:
+            _git(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+        except WorkspaceError:
+            return False
+        return True
+
+    if resolves():
+        return
+    if delivery != ProjectDelivery.PUSH:
+        _git(repo, "branch", target, "HEAD")
+        return
+    default_ref = _remote_default_ref(repo, "origin", repo_row, extra_env)
+    if not default_ref:
+        raise WorkspaceError(
+            f"cannot create {target}: origin's default branch is unresolved"
+        )
+    sha = _git(repo, "rev-parse", "--verify", default_ref).strip()
+    try:
+        _git_remote(
+            repo_row, repo, "push", "origin", f"{sha}:refs/heads/{target}",
+            extra_env=extra_env,
+        )
+    except WorkspaceError:
+        # rejected: the remote already has <t>; fetch it below instead
+        pass
+    _git_remote(repo_row, repo, "fetch", "origin", target, extra_env=extra_env)
+    if not resolves():
+        raise WorkspaceError(f"target branch {target} is unresolved after create")
+
+
+def delete_target_branch(
+    project_root: str,
+    target: str,
+    *,
+    delivery: str | None,
+    repo_row: Repo | None = None,
+) -> str | None:
+    """Delete the prototype branch; returns its former tip sha, or None when
+    it is already gone. Idempotent.
+
+    Push delivery deletes it on origin and then drops the remote-tracking
+    ref; merge delivery removes the `_target/<t>` worktree and the local
+    branch. A failing remote delete raises WorkspaceError and leaves the
+    tracking ref in place, so a retry still finds the sha."""
+    repo = _repo_root(project_root)
+    ref = target_ref(target, delivery)
+    if ref is None:
+        raise WorkspaceError("no target branch")
+    sha: str | None
+    try:
+        sha = _git(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}").strip()
+    except WorkspaceError:
+        sha = None
+    if delivery == ProjectDelivery.PUSH:
+        absent = False
+        if sha is None:
+            # no local tracking ref (stale fetch): ask origin for the tip
+            try:
+                out = _git_remote(
+                    repo_row, repo, "ls-remote", "origin", f"refs/heads/{target}"
+                ).strip()
+                absent = not out
+                sha = out.split()[0] if out else None
+            except WorkspaceError:
+                pass  # tip unknown; the delete below still runs
+        if absent:
+            return None
+        gone = False
+        try:
+            _git_remote(repo_row, repo, "push", "origin", "--delete", target)
+        except WorkspaceError as e:
+            if "remote ref does not exist" not in str(e):
+                raise
+            gone = True  # deleted by hand on origin; only the tracking ref is stale
+        try:
+            _git(repo, "update-ref", "-d", ref)
+        except WorkspaceError:
+            pass  # already pruned
+        return None if gone else sha
+    if sha is None:
+        return None
+    wt = repo / WORKTREE_DIR / "_target" / target
+    if wt.exists():
+        _git(repo, "worktree", "remove", "--force", str(wt))
+    _git(repo, "branch", "-D", target)
+    return sha
+
+
+def _fetch_target_remote(
+    repo: Path,
+    target: str | None,
+    repo_row: Repo | None,
+    extra_env: dict[str, str] | None,
+) -> str:
+    """Fetch only the target branch (or the remote's default branch without a
+    target) into refs/remotes/origin/<t>; returns that ref, "" without an
+    `origin` remote. Raises WorkspaceError when the fetch fails."""
+    try:
+        _git(repo, "remote", "get-url", "origin")
+    except WorkspaceError:
+        return ""
+    branch = target
+    if not branch:
+        default = _remote_default_ref(repo, "origin", repo_row, extra_env)
+        if default.endswith("/HEAD"):
+            default = _git(repo, "symbolic-ref", "--quiet", default).strip()
+        if not default:
+            raise WorkspaceError("cannot resolve origin's default branch")
+        branch = default.removeprefix("refs/remotes/origin/")
+    _git_remote(
+        repo_row,
+        repo,
+        "fetch",
+        "origin",
+        f"+refs/heads/{branch}:refs/remotes/origin/{branch}",
+        extra_env=extra_env,
+    )
+    return f"refs/remotes/origin/{branch}"
+
+
+def ensure_target_remote_ref(
+    project_root: str,
+    target: str | None,
+    *,
+    repo_row: Repo | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> str:
+    """Make origin/<target> resolvable so a coder can diff against it.
+
+    With an `origin` remote (either delivery mode) only the target branch is
+    fetched. Without one (merge delivery) nothing happens: the local target is
+    shared with every worktree. Never raises: returns "" on success and the
+    failure text otherwise, for the caller to record as a note."""
+    try:
+        repo = _repo_root(project_root)
+        _fetch_target_remote(repo, target, repo_row, extra_env)
+    except WorkspaceError as e:
+        text = _scrub_config_values(str(e), extra_env)
+        return f"fetch of origin/{target or 'default'} failed: {text}"
+    return ""
+
+
+def reset_story_branch(
+    project_root: str,
+    story_id: str,
+    *,
+    delivery: str | None,
+    repo_row: Repo | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> None:
+    """Drop the story's worktree and branch, and for push delivery the branch
+    on origin plus its remote-tracking ref. A remote branch that is already
+    gone counts as success."""
+    discard(project_root, story_id)
+    if delivery != ProjectDelivery.PUSH:
+        return
+    repo = _repo_root(project_root)
+    branch = f"fubala/{story_id}"
+    try:
+        _git_remote(repo_row, repo, "push", "origin", "--delete", branch, extra_env=extra_env)
+    except WorkspaceError as e:
+        if "remote ref does not exist" not in str(e):
+            raise
+    try:
+        _git(repo, "update-ref", "-d", f"refs/remotes/origin/{branch}")
+    except WorkspaceError:
+        pass  # already pruned
+
+
+def resolve_target_tip(
+    project_root: str,
+    target: str | None,
+    *,
+    delivery: str | None,
+    repo_row: Repo | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> str:
+    """Current tip commit of the target: origin/<t> after a fetch for push
+    delivery, the local branch for merge delivery, root HEAD without a target."""
+    repo = _repo_root(project_root)
+    if delivery == ProjectDelivery.PUSH:
+        ref = _fetch_target_remote(repo, target, repo_row, extra_env)
+        if not ref:
+            raise WorkspaceError("push delivery without an origin remote")
+    else:
+        ref = target_ref(target, delivery) or "HEAD"
+    return _git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}").strip()
+
+
+def create(
+    project_root: str, story_id: str, target_ref: str | None = None
+) -> tuple[Path, str, bool]:
     """Ensure the story's worktree exists; returns (path, base_commit,
     created_new).
 
@@ -462,6 +865,8 @@ def create(project_root: str, story_id: str) -> tuple[Path, str, bool]:
     would show already-merged main commits as coder output — the 005 bug).
     """
     repo = _repo_root(project_root)
+    set_story_target(project_root, story_id, target_ref)
+    tip = _target_tip(repo, story_id)
     branch = f"fubala/{story_id}"
     legacy = repo.parent / WORKTREE_DIR / story_id
     wt = repo / WORKTREE_DIR / story_id
@@ -478,7 +883,7 @@ def create(project_root: str, story_id: str) -> tuple[Path, str, bool]:
             except WorkspaceError as e:
                 log.debug("legacy worktree cleanup %s failed: %s", cleanup, e)
     if wt.exists():
-        base = _git(repo, "merge-base", branch, "HEAD").strip() or _git(
+        base = _git(repo, "merge-base", branch, tip).strip() or _git(
             repo, "rev-parse", branch
         ).strip()
         return wt, base, False
@@ -491,12 +896,12 @@ def create(project_root: str, story_id: str) -> tuple[Path, str, bool]:
         _git(repo, "branch", "-D", branch)
     except WorkspaceError as e:
         log.debug("pre-creation branch cleanup %s failed: %s", branch, e)
-    base = _git(repo, "rev-parse", "HEAD").strip()
-    _add_worktree(repo, branch, wt)
+    base = _git(repo, "rev-parse", tip).strip()
+    _add_worktree(repo, branch, wt, tip)
     return wt, base, True
 
 
-def _add_worktree(repo: Path, branch: str, wt: Path) -> None:
+def _add_worktree(repo: Path, branch: str, wt: Path, tip: str = "HEAD") -> None:
     """`git worktree add -b` with one best-effort cleanup-and-retry.
 
     The proactive `branch -D` above covers the common stale-branch case, but
@@ -506,7 +911,7 @@ def _add_worktree(repo: Path, branch: str, wt: Path) -> None:
     permissions) is a real error and is surfaced with its stderr.
     """
     try:
-        _git(repo, "worktree", "add", "-b", branch, str(wt), "HEAD")
+        _git(repo, "worktree", "add", "-b", branch, str(wt), tip)
         return
     except WorkspaceError as first_error:
         for cleanup in (["worktree", "prune"], ["branch", "-D", branch]):
@@ -515,7 +920,7 @@ def _add_worktree(repo: Path, branch: str, wt: Path) -> None:
             except WorkspaceError:
                 pass  # best-effort; the retry below tells us if it mattered
         try:
-            _git(repo, "worktree", "add", "-b", branch, str(wt), "HEAD")
+            _git(repo, "worktree", "add", "-b", branch, str(wt), tip)
             return
         except WorkspaceError as second_error:
             raise WorkspaceError(
@@ -527,6 +932,108 @@ def _add_worktree(repo: Path, branch: str, wt: Path) -> None:
 def head(project_root: str) -> str:
     """Current HEAD commit of the main checkout."""
     return _git(_repo_root(project_root), "rev-parse", "HEAD").strip()
+
+
+def default_branch_head(
+    project_root: str,
+    *,
+    delivery: str | None,
+    forge=None,
+    api_base: str = "",
+    pr_repo: str = "",
+    token: str = "",
+    base_branch: str | None = None,
+    remote: str = "origin",
+    repo_row: Repo | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> str | None:
+    """Head sha of the project's default branch, or None when unreadable. Never raises.
+
+    Merge delivery (or None): the root checkout's HEAD. Push delivery: the
+    forge's branch head, then a fetch of that one branch so the commit exists
+    locally (no `refs/heads/*` refspec)."""
+    try:
+        root = _repo_root(project_root)
+        if delivery != "push":
+            return _git(root, "rev-parse", "HEAD").strip() or None
+        branch = base_branch or "main"
+        sha = forge.branch_head(api_base, pr_repo, token, branch)
+        if not sha:
+            return None
+        _git_remote(repo_row, root, "fetch", remote, branch, extra_env=extra_env)
+        _git(root, "cat-file", "-e", f"{sha}^{{commit}}")
+        return sha
+    except Exception as e:
+        log.debug("default_branch_head failed: %s", redact_secrets(str(e)))
+        return None
+
+
+_PROJECT_ID_RE = re.compile(r"[A-Za-z0-9-]+")
+
+
+def postmerge_worktree_path(project_root: str, project_id: str) -> Path:
+    if not _PROJECT_ID_RE.fullmatch(project_id or ""):
+        raise WorkspaceError(f"invalid project id: {project_id!r}")
+    return _repo_root(project_root) / WORKTREE_DIR / f"postmerge-{project_id}"
+
+
+def _clear_postmerge_path(repo: Path, wt: Path) -> None:
+    if wt.exists() or wt.is_symlink():
+        try:
+            _git(repo, "worktree", "remove", "--force", str(wt))
+        except WorkspaceError:
+            pass
+        if wt.is_symlink() or wt.is_file():
+            wt.unlink()
+        elif wt.exists():
+            shutil.rmtree(wt, ignore_errors=True)
+    _git(repo, "worktree", "prune")
+
+
+def create_postmerge_worktree(project_root: str, project_id: str, sha: str) -> Path:
+    """Detached, read-only-by-convention checkout of `sha`; replaces a stale leftover."""
+    repo = _repo_root(project_root)
+    wt = postmerge_worktree_path(project_root, project_id)
+    _exclude_worktrees_dir(repo)
+    wt.parent.mkdir(parents=True, exist_ok=True)
+    _clear_postmerge_path(repo, wt)
+    _git(repo, "worktree", "add", "--detach", str(wt), sha)
+    return wt
+
+
+def remove_postmerge_worktree(project_root: str, project_id: str) -> None:
+    repo = _repo_root(project_root)
+    _clear_postmerge_path(repo, postmerge_worktree_path(project_root, project_id))
+
+
+def spec_worktree_path(project_root: str, story_id: str) -> Path:
+    if not _PROJECT_ID_RE.fullmatch(story_id or ""):
+        raise WorkspaceError(f"invalid story id: {story_id!r}")
+    return _repo_root(project_root) / WORKTREE_DIR / f"spec-{story_id}"
+
+
+def create_spec_worktree(project_root: str, story_id: str, sha: str) -> Path:
+    """Detached checkout of `sha` for the spec stage; replaces a stale leftover."""
+    repo = _repo_root(project_root)
+    wt = spec_worktree_path(project_root, story_id)
+    _exclude_worktrees_dir(repo)
+    wt.parent.mkdir(parents=True, exist_ok=True)
+    _clear_postmerge_path(repo, wt)
+    _git(repo, "worktree", "add", "--detach", str(wt), sha)
+    return wt
+
+
+def remove_spec_worktree(project_root: str, story_id: str) -> None:
+    """Idempotent: a missing checkout is fine."""
+    repo = _repo_root(project_root)
+    _clear_postmerge_path(repo, spec_worktree_path(project_root, story_id))
+
+
+def root_branch_label(project_root: str) -> str:
+    """`<branch> at <sha12>` of the main checkout's HEAD."""
+    repo = _repo_root(project_root)
+    branch = _git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip()
+    return f"{branch} at {_git(repo, 'rev-parse', 'HEAD').strip()[:12]}"
 
 
 CONFLICT_START = "<<<<<<<"
@@ -564,14 +1071,15 @@ def _story_touched_paths(project_root: str, story_id: str) -> list[str]:
             return []
         repo = _repo_root(project_root)
         branch = f"fubala/{story_id}"
+        tip = _target_tip(repo, story_id)
         try:
             base = (
-                _git(repo, "merge-base", "HEAD", branch).strip()
+                _git(repo, "merge-base", tip, branch).strip()
                 if _branch_exists(repo, branch)
-                else "HEAD"
+                else tip
             )
         except WorkspaceError:
-            base = "HEAD"
+            base = tip
         scratch = _stage_scratch_index(wt)
         try:
             out = _git(
@@ -664,7 +1172,7 @@ def take_in_main(project_root: str, story_id: str) -> tuple[bool, list[str]]:
     wt = worktree_path(project_root, story_id)
     if not wt.exists():
         raise WorkspaceError(f"worktree for {story_id} does not exist")
-    main_head = _git(repo, "rev-parse", "HEAD").strip()
+    main_head = _git(repo, "rev-parse", _target_tip(repo, story_id)).strip()
     try:
         _git(
             wt,
@@ -690,6 +1198,367 @@ def take_in_main(project_root: str, story_id: str) -> tuple[bool, list[str]]:
     # merge reported success — but a marker left behind by an aborted
     # earlier attempt still means "unresolved" for the caller
     return False, _conflicted_paths(wt)
+
+
+_LANDED_STORY_RE = re.compile(r"\bstory ([0-9a-f]{8,})")
+
+
+def landed_story_ids(
+    project_root: str,
+    old_base: str | None,
+    story_id: str,
+    extra: Iterable[str] = (),
+) -> list[str]:
+    """Ids of the stories that landed on main since `old_base`: read from the
+    subjects of `git log <old_base>..HEAD` of the project root (`story <id>`,
+    `train <batch>: story <id>`), plus `extra` (a train batch's members).
+    Deduped, in order, the story itself dropped. Never raises."""
+    ids: list[str] = []
+    try:
+        if old_base:
+            repo = _repo_root(project_root)
+            subjects = _git(
+                repo, "log", "--format=%s", f"{old_base}..{_target_tip(repo, story_id)}"
+            ).splitlines()
+        else:
+            subjects = []
+    except WorkspaceError:
+        subjects = []
+    for sid in [m for s in subjects for m in _LANDED_STORY_RE.findall(s)] + list(extra):
+        if sid and sid != story_id and sid not in ids:
+            ids.append(sid)
+    return ids
+
+
+def stage0_blobs(wt: Path, rev: str | None = None) -> dict[str, str]:
+    """path -> `mode sha` of the resolved entries: the index (stage 0 only,
+    unmerged paths left out) or, with `rev`, that commit's tree."""
+    if rev is None:
+        out = _git(wt, "ls-files", "-s", "-z")
+    else:
+        out = _git(wt, "ls-tree", "-r", "-z", rev)
+    blobs: dict[str, str] = {}
+    for entry in out.split("\0"):
+        meta, _, path = entry.partition("\t")
+        parts = meta.split()
+        if not path or len(parts) < 3:
+            continue
+        if rev is None:
+            if parts[2] != "0":
+                continue
+            blobs[path] = f"{parts[0]} {parts[1]}"
+        else:
+            blobs[path] = f"{parts[0]} {parts[2]}"
+    return blobs
+
+
+def restore_worktree(project_root: str, story_id: str) -> Path:
+    """The story's worktree, rebuilt from `origin/fubala/<id>` when landing
+    discarded it (per-PR delivery). A no-op while the worktree exists."""
+    repo = _repo_root(project_root)
+    wt = worktree_path(project_root, story_id)
+    if wt.exists():
+        return wt
+    _exclude_worktrees_dir(repo)
+    wt.parent.mkdir(parents=True, exist_ok=True)
+    # a per-story remote-tracking ref, never FETCH_HEAD: the repo has one
+    # FETCH_HEAD and a parallel restore of another story overwrites it
+    tracking = f"refs/remotes/origin/fubala/{story_id}"
+    _git(repo, "fetch", "origin", f"+refs/heads/fubala/{story_id}:{tracking}")
+    _git(repo, "worktree", "prune")
+    _git(repo, "worktree", "add", "-B", f"fubala/{story_id}", str(wt), tracking)
+    return wt
+
+
+def _is_ancestor(root: Path, old: str, new: str) -> bool:
+    try:
+        _git(root, "merge-base", "--is-ancestor", old, new)
+    except WorkspaceError:
+        return False
+    return True
+
+
+def _first_parent_guard_error(actual: str, expected: str) -> HeadGuardError:
+    return HeadGuardError(
+        f"land failed: merge-main first parent {actual} is not story head {expected}",
+        expected,
+        actual,
+    )
+
+
+def assert_first_parent(wt: Path, expected: str) -> None:
+    """Raise HeadGuardError unless the worktree's HEAD is `expected` or a
+    merge/commit whose first parent descends from it. Ancestry, not equality
+    with HEAD^1: a tip that already is a merge commit (an earlier merge-main)
+    with a local merge on top is the story's own work."""
+    actual = _git(wt, "rev-parse", "HEAD").strip()
+    parents = _git(wt, "rev-list", "--parents", "-n1", "HEAD").split()
+    fp = parents[1] if len(parents) > 2 else actual
+    if actual == expected or _is_ancestor(wt, expected, fp):
+        return
+    raise _first_parent_guard_error(fp, expected)
+
+
+def assert_descends_from_pushed(wt: Path, tip: str, pushed_sha: str | None) -> None:
+    """Raise HeadGuardError when the remote story branch `tip` does not
+    descend from the sha the story pushed (a poisoned branch)."""
+    if pushed_sha and not _is_ancestor(wt, pushed_sha, tip):
+        raise HeadGuardError(
+            "land failed: remote story branch does not descend from pushed_sha",
+            pushed_sha,
+            tip,
+        )
+
+
+def resume_pushed_worktree(
+    project_root: str,
+    story_id: str,
+    pushed_sha: str | None,
+    target_ref: str | None,
+) -> tuple[bool, str | None, str]:
+    """Rebuild the worktree of a push-delivery story whose landing discarded
+    it, from the pushed story branch, and bring the branch onto the current
+    target by a local merge (never a rebase: that would rewrite the pushed
+    history and need a force-push to the open PR; never pushes).
+
+    Returns (resumed, merged_tip, status). Status is "" when nothing was
+    done (the worktree exists or there is no pushed sha), else `merged`
+    (`merged_tip` is the target tip merged in: the caller re-pins its
+    base_ref to it), `up_to_date`, or `conflict` (merge aborted, HEAD stays
+    on the pushed branch; the land-time merge handles the conflict). Raises
+    WorkspaceError when the pushed commit cannot be restored and
+    HeadGuardError when the restored branch does not descend from it (the
+    worktree is removed again: the next round must not reuse it unguarded)."""
+    wt = worktree_path(project_root, story_id)
+    if wt.exists() or not pushed_sha:
+        return False, None, ""
+    repo = _repo_root(project_root)
+    try:
+        restore_worktree(project_root, story_id)
+    except WorkspaceError as e:
+        try:
+            _git(repo, "cat-file", "-e", f"{pushed_sha}^{{commit}}")
+        except WorkspaceError:
+            raise e from None
+        # the remote branch is unreachable or gone, but the pushed commit is
+        # in the shared object store
+        _git(repo, "worktree", "prune")
+        _git(repo, "worktree", "add", "-B", f"fubala/{story_id}", str(wt), pushed_sha)
+    try:
+        assert_descends_from_pushed(wt, "HEAD", pushed_sha)
+    except HeadGuardError:
+        discard(project_root, story_id)
+        raise
+    tip, status, _ = _merge_target_into_pushed(wt, project_root, story_id, target_ref)
+    return True, tip, status
+
+
+def _merge_target_into_pushed(
+    wt: Path, project_root: str, story_id: str, target_ref: str | None
+) -> tuple[str | None, str, str]:
+    """Merge the story's target tip into the worktree branch (see
+    `resume_pushed_worktree`). Returns (merged_tip, status, target_sha)."""
+    repo = _repo_root(project_root)
+    set_story_target(project_root, story_id, target_ref)
+    target_sha = _git(repo, "rev-parse", f"{_target_tip(repo, story_id)}^{{commit}}").strip()
+    if _is_ancestor(wt, target_sha, "HEAD"):
+        return None, "up_to_date", target_sha
+    try:
+        _git(
+            wt,
+            "-c",
+            "user.name=fubala",
+            "-c",
+            "user.email=fubala@local",
+            "merge",
+            "--no-ff",
+            "-m",
+            f"merge {target_sha[:12]} into fubala/{story_id}",
+            target_sha,
+        )
+    except WorkspaceError:
+        conflicted = _conflicted_paths(wt)
+        try:
+            _git(wt, "merge", "--abort", ok_codes=(1, 128))
+        except WorkspaceError as ae:
+            log.debug("git merge --abort resuming %s failed: %s", story_id, ae)
+        if not conflicted:
+            raise
+        return None, "conflict", target_sha
+    return target_sha, "merged", target_sha
+
+
+def realign_pushed_worktree(
+    project_root: str,
+    story_id: str,
+    pushed_sha: str | None,
+    target_ref: str | None,
+    repo_row: Repo | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[bool, str | None, str, str]:
+    """Realign an EXISTING worktree whose HEAD lacks the story's `pushed_sha`
+    (an old reject reset it to main) onto the remote story branch, then merge
+    the target in like `resume_pushed_worktree`. Whatever the stale worktree
+    held is dropped; the old HEAD is returned for the audit note.
+
+    Returns (realigned, base_to_pin, status, old_head); (False, None, "", "")
+    when the worktree is missing, there is no pushed sha, or HEAD already
+    contains it. `base_to_pin` is the target sha for `merged`/`up_to_date`
+    and the merge-base with the target for `conflict`. Raises WorkspaceError
+    (naming the sha) when the remote branch or commit is gone: no local
+    fallback, never a coder round on a branch without the pushed work."""
+    wt = worktree_path(project_root, story_id)
+    if not wt.exists() or not pushed_sha or _is_ancestor(wt, pushed_sha, "HEAD"):
+        return False, None, "", ""
+    repo = _repo_root(project_root)
+    old_head = _git(wt, "rev-parse", "HEAD").strip()
+    branch = f"fubala/{story_id}"
+    tracking = f"refs/remotes/origin/{branch}"
+    try:
+        _git_remote(
+            repo_row,
+            repo,
+            "fetch",
+            "origin",
+            f"+refs/heads/{branch}:{tracking}",
+            extra_env=extra_env,
+        )
+        _git(repo, "rev-parse", "--verify", "--quiet", f"{tracking}^{{commit}}")
+        _git(repo, "cat-file", "-e", f"{pushed_sha}^{{commit}}")
+    except WorkspaceError as e:
+        raise WorkspaceError(
+            f"pushed_sha {pushed_sha} unreachable: remote branch {branch} gone ({e})"
+        ) from None
+    assert_descends_from_pushed(wt, tracking, pushed_sha)
+    _git(wt, "checkout", "-f", "-B", branch, tracking)
+    _git(wt, "reset", "--hard", tracking)
+    tip, status, target_sha = _merge_target_into_pushed(wt, project_root, story_id, target_ref)
+    base = tip
+    if status == "up_to_date":
+        base = target_sha
+    elif status == "conflict":
+        base = _git(wt, "merge-base", "HEAD", target_sha).strip()
+    return True, base, status, old_head
+
+
+def conflict_start_head(wt: Path, story_id: str, pushed_sha: str | None) -> str:
+    """The story's own head a conflict round must start from: the remote
+    story branch tip, else `pushed_sha`, else the worktree HEAD. A worktree
+    behind it is fast-forwarded; one that does not descend from it raises
+    HeadGuardError."""
+    head = _git(wt, "rev-parse", "HEAD").strip()
+    try:
+        tip = _git(
+            wt, "rev-parse", "-q", "--verify", f"refs/remotes/origin/fubala/{story_id}"
+        ).strip()
+    except WorkspaceError:
+        tip = ""
+    expected = tip or pushed_sha or head
+    if tip:
+        assert_descends_from_pushed(wt, tip, pushed_sha)
+    elif pushed_sha:
+        assert_descends_from_pushed(wt, head, pushed_sha)
+    if head == expected:
+        return head
+    if _is_ancestor(wt, head, expected):
+        _git(wt, "merge", "--ff-only", expected)
+        return expected
+    if _is_ancestor(wt, expected, head):
+        return expected
+    raise _first_parent_guard_error(head, expected)
+
+
+def changed_files(root: Path | str, a: str, b: str) -> str:
+    return _git(Path(root), "diff", "--name-only", a, b)
+
+
+def verify_landed(root: Path | str, target: str, sha: str) -> list[str]:
+    """Fetch origin/<target>, require sha to be its ancestor, return sha's changed files."""
+    _git(Path(root), "fetch", "origin", target)
+    behind = _git(Path(root), "rev-list", "--count", sha, "--not", f"origin/{target}").strip()
+    if behind != "0":
+        raise NotAncestorError(f"{sha} is not an ancestor of origin/{target}")
+    return changed_files(root, f"{sha}^1", sha).split()
+
+
+def merge_base_into_story(
+    project_root: str,
+    story_id: str,
+    base: str,
+    repo: Repo | None = None,
+    extra_env: dict[str, str] | None = None,
+    pushed_sha: str | None = None,
+) -> tuple[str, str, list[str]]:
+    """Merge `origin/<base>` into `origin/fubala/<id>` in the story worktree
+    and push the result: the fallback for forges whose API cannot update a PR
+    branch. Returns (status, sha, conflicts); status is `up_to_date`, `merged`
+    or `conflict`. Never forces: a rejected push raises WorkspaceError.
+
+    Idempotent across restarts: a merge made but never pushed is pushed
+    as it is, never merged a second time."""
+    wt = restore_worktree(project_root, story_id)
+    branch = f"fubala/{story_id}"
+    remote_branch = f"origin/{branch}"
+    remote_base = f"origin/{base}"
+    _git_remote(repo, wt, "fetch", "origin", extra_env=extra_env)
+
+    tip = _git(wt, "rev-parse", remote_branch).strip()
+    assert_descends_from_pushed(wt, tip, pushed_sha)
+
+    def is_ancestor(old: str, new: str) -> bool:
+        return _is_ancestor(wt, old, new)
+
+    def head() -> str:
+        return _git(wt, "rev-parse", "HEAD").strip()
+
+    def push() -> None:
+        _git_remote(repo, wt, "push", "origin", f"HEAD:refs/heads/{branch}", extra_env=extra_env)
+
+    if is_ancestor(remote_base, remote_branch):
+        return "up_to_date", tip, []
+    if is_ancestor(remote_base, "HEAD") and is_ancestor(remote_branch, "HEAD"):
+        assert_first_parent(wt, tip)
+        push()
+        return "merged", head(), []
+    try:
+        _git(wt, "rev-parse", "-q", "--verify", "MERGE_HEAD")
+    except WorkspaceError:
+        pass
+    else:
+        _git(wt, "merge", "--abort")
+    if _git(wt, "status", "--porcelain").strip():
+        raise WorkspaceError(f"worktree of {branch} has uncommitted changes: not merging")
+    _git(wt, "checkout", "-B", branch, remote_branch)
+    try:
+        _git(wt, "merge", "--no-ff", remote_base, "-m", f"merge {base} into {branch}")
+    except WorkspaceError as e:
+        conflicts = [
+            line.strip()
+            for line in _git(wt, "diff", "--name-only", "--diff-filter=U").splitlines()
+            if line.strip()
+        ]
+        try:
+            _git(wt, "merge", "--abort")
+        except WorkspaceError as ae:
+            log.debug("git merge --abort merging %s into %s failed: %s", base, branch, ae)
+        if not conflicts:
+            raise WorkspaceError(f"merge of {base} into {branch} failed: {e}") from e
+        return "conflict", head(), conflicts
+    assert_first_parent(wt, tip)
+    push()
+    return "merged", head(), []
+
+
+def behind_main(project_root: str, story_id: str) -> bool:
+    """True when the project root's HEAD is not an ancestor of the story
+    branch, i.e. main moved past what the story has taken in."""
+    repo = _repo_root(project_root)
+    main_head = _git(repo, "rev-parse", _target_tip(repo, story_id)).strip()
+    try:
+        _git(repo, "merge-base", "--is-ancestor", main_head, f"fubala/{story_id}")
+    except WorkspaceError:
+        return True
+    return False
 
 
 def unmerged(
@@ -721,6 +1590,30 @@ def unmerged(
             seen.add(p)
             unresolved.append(p)
     return unresolved
+
+
+def diff_file_stats(diff: str) -> list[tuple[str, int, int]]:
+    """Per-file added/removed line counts parsed from a unified diff
+    (`diff --git a/… b/…` sections; +/- lines, excluding +++/---). Renames
+    and binary entries yield approximate counts — review aid only."""
+    files: list[tuple[str, int, int]] = []
+    path: str | None = None
+    added = removed = 0
+    for line in diff.splitlines():
+        if line.startswith("diff --git "):
+            if path is not None:
+                files.append((path, added, removed))
+            _, _, rest = line.partition(" b/")
+            path = rest or line[len("diff --git "):]
+            added = removed = 0
+        elif path is not None:
+            if line.startswith("+") and not line.startswith("+++"):
+                added += 1
+            elif line.startswith("-") and not line.startswith("---"):
+                removed += 1
+    if path is not None:
+        files.append((path, added, removed))
+    return files
 
 
 def diff(
@@ -794,7 +1687,7 @@ def _diff_base(project_root: str, story_id: str, base_ref: str | None) -> str:
     try:
         if not _branch_exists(repo, branch):
             return base_ref
-        base = _git(repo, "merge-base", "HEAD", branch).strip()
+        base = _git(repo, "merge-base", _target_tip(repo, story_id), branch).strip()
     except WorkspaceError:
         return base_ref
     return base or base_ref
@@ -1001,6 +1894,60 @@ def _tracked_artefact_roots(git: GitFn) -> list[str]:
     return artefact_matches([p for p in out if p])
 
 
+def _base_tracked(project_root: str, story_id: str, base_ref: str | None, wt: Path) -> set[str]:
+    """Paths tracked at the story's base: the guard never drops these.
+
+    Union of the trees of `base_ref`, the `_diff_base` merge-base and (mid
+    merge) MERGE_HEAD. Always read locally, never through a pod's git. No
+    `base_ref` means the merge-base of the root HEAD and the story branch.
+    Any lookup failure falls back to the worktree HEAD tree: when in doubt,
+    delete nothing that is already tracked."""
+
+    def tree(where: Path, ref: str) -> set[str]:
+        out = _git(where, "ls-tree", "-r", "--name-only", "-z", ref)
+        return {p for p in out.split("\0") if p}
+
+    try:
+        repo = _repo_root(project_root)
+        if base_ref is None:
+            base_ref = _git(
+                repo, "merge-base", _target_tip(repo, story_id), f"fubala/{story_id}"
+            ).strip()
+        paths = tree(wt, base_ref) | tree(wt, _diff_base(project_root, story_id, base_ref))
+        try:
+            merge_head = _git(wt, "rev-parse", "-q", "--verify", "MERGE_HEAD").strip()
+        except WorkspaceError:
+            merge_head = ""
+        if merge_head:
+            paths |= tree(wt, merge_head)
+        return paths
+    except WorkspaceError as e:
+        log.debug("base tree lookup for %s failed: %s", story_id, e)
+    try:
+        return tree(wt, "HEAD")
+    except WorkspaceError:
+        return set()
+
+
+def _refuse_base_artefact_deletions(git: GitFn, protected: set[str], base: str) -> None:
+    """Raise when base-tracked artefact paths are missing from the index."""
+    try:
+        index = {p for p in git("ls-files", "-z").split("\0") if p}
+    except WorkspaceError as e:
+        log.debug("ls-files failed: %s", e)
+        return
+    missing = sorted(set(artefact_matches(sorted(protected))) - index)
+    if not missing:
+        return
+    shown = " ".join(missing[:20])
+    rest = f" (and {len(missing) - 20} more)" if len(missing) > 20 else ""
+    raise ArtefactDeletionRefused(
+        f"refusing to commit: {len(missing)} artefact path(s) tracked at the story's "
+        f"base would be deleted: {shown}{rest}. Restore them in the story worktree "
+        f"with `git checkout {base} -- <paths>` and commit."
+    )
+
+
 def _unstage_paths(git: GitFn, paths: list[str]) -> list[str]:
     """Remove artefact paths from the index (worktree files untouched).
 
@@ -1019,6 +1966,8 @@ def commit(
     message: str,
     on_artefacts: Callable[[list[str]], None] | None = None,
     git: GitFn | None = None,
+    *,
+    base_ref: str | None = None,
 ) -> str:
     """Commit any pending worktree changes onto the story branch.
 
@@ -1032,10 +1981,13 @@ def commit(
     worktree files stay on disk; only the commit is kept clean. When
     nothing but artefacts were staged, the staged set is empty afterwards
     and the commit is skipped exactly as before. `on_artefacts` (optional,
-    runner passes a StoryNote writer) hears the unstaged paths."""
+    runner passes a StoryNote writer) hears the unstaged paths. Paths
+    tracked at the story's base (`base_ref`, see `_base_tracked`) are never
+    unstaged; a commit that would drop one raises ArtefactDeletionRefused."""
     wt = worktree_path(project_root, story_id)
     if not wt.exists() or not _registered_worktree(wt):
         return ""
+    protected = _base_tracked(project_root, story_id, base_ref, wt)
     if git is None:
         git = _local_git(wt)
     git("add", "-A")
@@ -1049,17 +2001,20 @@ def commit(
     # This runs BEFORE the empty-status bail: a round whose only "change" is
     # a tracked artefact still has to untrack it, otherwise the artefact
     # would ride along in every future commit.
-    tracked = _tracked_artefact_roots(git)
+    tracked = [p for p in _tracked_artefact_roots(git) if p not in protected]
     if tracked:
         reported.extend(_unstage_paths(git, tracked))
         # the unstage registers index deletions: refresh so the emptiness
         # check below and the returned status reflect the real staged set
         status = git("status", "--porcelain").strip()
+    _refuse_base_artefact_deletions(git, protected, base_ref or "<base>")
     if not status and not reported:
         return ""
     # (2) anything still staged that matches the patterns
     still_staged = staged_paths(git("status", "--porcelain"))
-    reported.extend(_unstage_paths(git, artefact_matches(still_staged)))
+    reported.extend(
+        _unstage_paths(git, [p for p in artefact_matches(still_staged) if p not in protected])
+    )
     if reported:
         # de-duplicate while keeping a stable order for the note
         seen_paths: set[str] = set()
@@ -1075,6 +2030,9 @@ def commit(
         # on the STAGED set, not on the raw porcelain text.
         if not staged_paths(git("status", "--porcelain")):
             return ""
+    marked = _staged_marker_files(git)
+    if marked:
+        raise ConflictMarkersRefused("conflict markers in " + ", ".join(marked))
     git("-c", "user.name=fubala", "-c", "user.email=fubala@local", "commit", "-qm", message)
     return status
 
@@ -1102,6 +2060,16 @@ def branch_head(project_root: str, story_id: str) -> str:
         return _git(repo, "rev-parse", branch).strip()
     except WorkspaceError:
         return ""
+
+
+def branch_contains(project_root: str, story_id: str, sha: str) -> bool:
+    """Whether the story branch's tip contains commit `sha`. Never raises."""
+    try:
+        repo = _repo_root(project_root)
+        branch = f"fubala/{story_id}"
+        return _branch_exists(repo, branch) and _is_ancestor(repo, sha, branch)
+    except WorkspaceError:
+        return False
 
 
 def head_branch(project_root: str, story_id: str) -> str:
@@ -1172,15 +2140,33 @@ def _is_merged(repo: Path, branch: str) -> bool:
     return True
 
 
-def merge(project_root: str, story_id: str) -> str:
+def _target_worktree(repo: Path, target: str) -> Path:
+    """The worktree holding `target` checked out, created when missing."""
+    wt = repo / WORKTREE_DIR / "_target" / target
+    if not wt.exists():
+        _exclude_worktrees_dir(repo)
+        wt.parent.mkdir(parents=True, exist_ok=True)
+        _git(repo, "worktree", "add", str(wt), target)
+    return wt
+
+
+def merge(project_root: str, story_id: str, target: str | None = None) -> str:
     """Merge the story branch back into the main checkout (--no-ff).
+
+    With `target`, merge into the dedicated worktree
+    `.fubala-worktrees/_target/<target>` instead and never touch the root
+    checkout. That worktree holds `target` checked out, so `git checkout
+    <target>` elsewhere fails; the worktree stays until someone removes it by hand
+    (`git worktree remove`).
 
     Idempotent: a branch that is missing or already merged means this
     story was merged before (and its worktree discarded) — report
     "already merged" instead of failing a retried approve. A conflicting
     merge is aborted, so the main checkout keeps neither MERGE_HEAD nor a
     half-staged index."""
-    repo = _repo_root(project_root)
+    root = _repo_root(project_root)
+    repo = _target_worktree(root, target) if target else root
+    base_name = target or "main"
     branch = f"fubala/{story_id}"
     # Never silently merged: unmerged paths or leftover markers in the story
     # worktree would be staged as "resolved" by commit()'s `git add -A` and
@@ -1189,13 +2175,13 @@ def merge(project_root: str, story_id: str) -> str:
     unresolved = unmerged(project_root, story_id)
     if unresolved:
         raise WorkspaceError(
-            "merge with main has conflicts — resolve before approving: "
+            f"merge with {base_name} has conflicts — resolve before approving: "
             + ", ".join(unresolved)
         )
     # commit FIRST: until the worktree's work is committed, the branch tip
     # is the fork point itself and would trivially read as "merged"
     commit(project_root, story_id, f"story {story_id}: executed changes")
-    if not _branch_exists(repo, branch) or _is_merged(repo, branch):
+    if not _branch_exists(root, branch) or _is_merged(repo, branch):
         log.info("merge story %s skipped: branch %s missing or already merged", story_id, branch)
         return "already merged"
     try:
@@ -1235,6 +2221,149 @@ def merge(project_root: str, story_id: str) -> str:
         detail += " — resolve the conflict manually or discard the story"
         raise WorkspaceError(detail) from e
     return output.strip()
+
+
+class SyncStatus(str):
+    """`merged`, `up_to_date` or `conflict`; `default_sha` is the default-branch
+    tip that was (or would have been) merged."""
+
+    default_sha: str = ""
+
+
+def promote_snapshot(
+    project_root: str,
+    target: str,
+    *,
+    delivery: str | None,
+    repo_row: Repo | None = None,
+) -> dict:
+    """Read-only drift snapshot of the prototype branch against the default
+    branch: `sha` (target head), `stat` (`diff --stat <default>...<t>`),
+    `drift` (`log --oneline <base>..<default>`) and `both` (files changed on
+    both sides since `base`, the merge base). A sync-main merge moves the
+    merge base, so `base` covers "since branched" and "since last sync".
+    Resolves both tips like `sync_main_into_target`; never writes."""
+    root = _repo_root(project_root)
+    ref = target_ref(target, delivery)
+    if ref is None:
+        raise WorkspaceError("no target branch")
+    if delivery == ProjectDelivery.PUSH:
+        _git_remote(repo_row, root, "fetch", "origin")
+        default_ref = _remote_default_ref(root, "origin", repo_row)
+        if not default_ref:
+            raise WorkspaceError("origin's default branch is unresolved")
+    else:
+        default_ref = "HEAD"
+    try:
+        sha = _git(root, "rev-parse", "--verify", f"{ref}^{{commit}}").strip()
+    except WorkspaceError:
+        raise WorkspaceError(f"target branch {target} does not exist yet") from None
+    default_sha = _git(root, "rev-parse", "--verify", f"{default_ref}^{{commit}}").strip()
+    base = _git(root, "merge-base", default_sha, sha).strip()
+
+    def names(tip: str) -> set[str]:
+        return {
+            line.strip()
+            for line in _git(root, "diff", "--name-only", f"{base}..{tip}").splitlines()
+            if line.strip()
+        }
+
+    return {
+        "sha": sha,
+        "default_sha": default_sha,
+        "stat": _git(root, "diff", "--stat", f"{default_sha}...{sha}").strip(),
+        "drift": _git(root, "log", "--oneline", f"{base}..{default_sha}").strip(),
+        "both": sorted(names(default_sha) & names(sha)),
+    }
+
+
+def sync_main_into_target(
+    project_root: str,
+    target: str,
+    *,
+    delivery: str | None,
+    repo_row: Repo | None = None,
+) -> tuple[SyncStatus, str, list[str]]:
+    """Merge the default-branch tip into the prototype branch, on demand.
+
+    Returns (status, sha, conflicts): status `merged`, `up_to_date` or
+    `conflict`; sha is the branch tip afterwards. A conflicting merge is
+    aborted and leaves the branch unchanged. Never creates the branch and
+    never writes the default branch. Push delivery resets the target
+    worktree to origin/<t> (origin is authoritative), merges the remote
+    default tip and pushes on a clean merge; a rejected push raises.
+
+    Not locked: the target worktree is shared with `merge`, so a concurrent
+    merge-delivery approve can race a sync (accepted for v1)."""
+    if repo_row is not None and not repo_row.write_allowed:
+        raise WorkspaceError(
+            f"sync refused: repo {repo_row.name} is read-only (write_allowed=false)"
+        )
+    root = _repo_root(project_root)
+    push_delivery = delivery == ProjectDelivery.PUSH
+    ref = target_ref(target, delivery)
+    assert ref is not None
+    if push_delivery:
+        _git_remote(repo_row, root, "fetch", "origin")
+        default_ref = _remote_default_ref(root, "origin", repo_row)
+        if not default_ref:
+            raise WorkspaceError("origin's default branch is unresolved")
+        default_name = default_ref[len("refs/remotes/") :]
+    else:
+        default_ref = "HEAD"
+        try:
+            default_name = _git(root, "symbolic-ref", "--short", "HEAD").strip() or "HEAD"
+        except WorkspaceError:
+            default_name = "HEAD"
+    try:
+        _git(root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+    except WorkspaceError:
+        raise WorkspaceError(f"target branch {target} does not exist yet") from None
+    default_sha = _git(root, "rev-parse", "--verify", f"{default_ref}^{{commit}}").strip()
+
+    def result(status: str, sha: str, conflicts: list[str]):
+        out = SyncStatus(status)
+        out.default_sha = default_sha
+        return out, sha, conflicts
+
+    if push_delivery:
+        wt = root / WORKTREE_DIR / "_target" / target
+        if not wt.exists():
+            _exclude_worktrees_dir(root)
+            wt.parent.mkdir(parents=True, exist_ok=True)
+            _git(root, "worktree", "add", "--detach", str(wt), ref)
+        _git(wt, "reset", "--hard", ref)
+    else:
+        wt = _target_worktree(root, target)
+    try:
+        _git(wt, "merge-base", "--is-ancestor", default_sha, "HEAD")
+        return result("up_to_date", _git(wt, "rev-parse", "HEAD").strip(), [])
+    except WorkspaceError:
+        pass
+    try:
+        _git(wt, "merge", "--no-ff", default_sha, "-m", f"merge {default_name} into {target}")
+    except WorkspaceError as e:
+        conflicts: list[str] = []
+        try:
+            conflicts = [
+                line.strip()
+                for line in _git(wt, "diff", "--name-only", "--diff-filter=U").splitlines()
+                if line.strip()
+            ]
+        except WorkspaceError as ce:
+            log.debug("listing conflicted files syncing %s failed: %s", target, ce)
+        try:
+            _git(wt, "merge", "--abort")
+        except WorkspaceError as ae:
+            log.debug("git merge --abort syncing %s failed: %s", target, ae)
+        if not conflicts:
+            raise WorkspaceError(f"sync of {default_name} into {target} failed: {e}") from e
+        return result("conflict", _git(wt, "rev-parse", "HEAD").strip(), conflicts)
+    sha = _git(wt, "rev-parse", "HEAD").strip()
+    if push_delivery:
+        _git_remote(repo_row, wt, "push", "origin", f"HEAD:refs/heads/{target}")
+        _git_remote(repo_row, root, "fetch", "origin", target)
+    return result("merged", sha, [])
 
 
 # git push stderr markers that mean "the transport died", not "git refused":
@@ -1278,6 +2407,10 @@ def push(
     story_id: str,
     remote: str = "origin",
     base_ref: str | None = None,
+    repo: Repo | None = None,
+    verify_tree: str | None = None,
+    extra_env: dict[str, str] | None = None,
+    expected_remote: str | None = None,
 ) -> str:
     """Push the story's work to the remote; returns the pushed sha.
 
@@ -1300,8 +2433,13 @@ def push(
     commit is a valid push, not "empty", which is why the comparison is
     against the pin.
 
-    The main checkout is never touched — no fetch, no merge, no reset — so
-    this is safe to run while a human works in the root.
+    The remote ref is only overwritten when it is absent, equals the pushed
+    head, equals `expected_remote` (the sha Fubala last pushed) or is an
+    ancestor of the head; any other tip holds commits Fubala did not write
+    and raises ForeignCommitsError with the remote untouched.
+
+    The main checkout's working tree is never touched — no merge, no reset
+    — so this is safe to run while a human works in the root.
 
     Unlike merge, a missing/unregistered worktree is an error, not "already
     done": there is no idempotent local state to observe, and silently
@@ -1312,6 +2450,11 @@ def push(
     WorkspaceError message is prefixed `transient network error (N attempts)`
     so story.error says "transient" on both halves of the landing step.
     """
+    if repo is not None and not repo.write_allowed:
+        raise WorkspaceError(
+            f"push refused: repo {repo.name} is read-only (write_allowed=false)"
+        )
+    repo_row = repo
     repo = _repo_root(project_root)
     branch = f"fubala/{story_id}"
     wt = worktree_path(project_root, story_id)
@@ -1321,8 +2464,12 @@ def push(
         )
     # commit FIRST (same contract as merge): until the worktree's work is
     # committed, the branch tip is the fork point and would push nothing.
+    before = _git(wt, "rev-parse", "HEAD").strip()
     commit(project_root, story_id, f"story {story_id}: executed changes")
     head = _git(wt, "rev-parse", "HEAD").strip()
+    if verify_tree and head != before:
+        if worktree_tree(wt) != verify_tree:
+            raise WorkspaceError("tree changed after verify; re-run verify")
     if base_ref:
         try:
             _git(repo, "merge-base", "--is-ancestor", head, base_ref)
@@ -1346,50 +2493,88 @@ def push(
         on_branch = _git(wt, "rev-parse", "--abbrev-ref", "HEAD").strip()
     except WorkspaceError:
         pass
-    # Always force the remote ref to the local branch: a re-run story pushes
-    # a rewritten branch and must overwrite whatever the earlier attempt left
-    # on the remote (it is fubala's own namespace).
-    last_error = ""
-    deadline = time.monotonic() + PUSH_RETRY_WINDOW
-    for attempt in range(1, PUSH_MAX_ATTEMPTS + 1):
-        try:
-            _git(
+    # Force the remote ref to the local branch (a re-run story pushes a
+    # rewritten branch), but only over a tip Fubala wrote: absent, the head,
+    # the last pushed sha, or an ancestor of the head. Anything else is a
+    # foreign commit and is never overwritten.
+    def with_retry(label: str, op):
+        """Run a remote git call inside the push retry window; transient
+        failures retry, anything else (and an exhausted window) raises."""
+        last_error = ""
+        deadline = time.monotonic() + PUSH_RETRY_WINDOW
+        for attempt in range(1, PUSH_MAX_ATTEMPTS + 1):
+            try:
+                return op()
+            except WorkspaceError as e:
+                message = str(e)
+                if not _is_transient_push_failure(message):
+                    raise
+                last_error = message
+                if attempt >= PUSH_MAX_ATTEMPTS:
+                    break
+                # only an exhausted WINDOW stops the retrying: a zero backoff
+                # base must retry at once, not give up after the first attempt
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                delay = min(PUSH_BACKOFF_BASE * (2 ** (attempt - 1)), remaining)
+                log.warning(
+                    "%s of %s failed transiently (attempt %d/%d): %s — retrying in %.1fs",
+                    label,
+                    branch,
+                    attempt,
+                    PUSH_MAX_ATTEMPTS,
+                    message,
+                    delay,
+                )
+                if delay > 0:
+                    time.sleep(delay)
+        raise WorkspaceError(
+            f"transient network error ({attempt}): git {label} {branch}: {last_error}"
+        )
+
+    # fail closed: a tip we could not read is never forced over
+    ls = with_retry(
+        "ls-remote",
+        lambda: _git_remote(
+            repo_row, repo, "ls-remote", remote, f"refs/heads/{branch}", extra_env=extra_env
+        ),
+    ).split()
+    remote_tip = ls[0] if ls else ""
+    if remote_tip and remote_tip not in (head, expected_remote):
+        with_retry(
+            "fetch",
+            lambda: _git_remote(
+                repo_row,
                 repo,
-                "push",
-                "--force",
+                "fetch",
                 remote,
-                f"{branch}:refs/heads/{branch}",
+                f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}",
+                extra_env=extra_env,
+            ),
+        )
+        if not _is_ancestor(repo, remote_tip, head):
+            raise ForeignCommitsError(
+                f"remote {branch} tip {remote_tip} has commits not in local head {head}",
+                remote_tip,
+                head,
             )
-            result = PushedSha(head)
-            result.adopted = adopted
-            result.head_branch = "" if on_branch == "HEAD" else on_branch
-            return result
-        except WorkspaceError as e:
-            message = str(e)
-            if not _is_transient_push_failure(message):
-                raise
-            last_error = message
-            if attempt >= PUSH_MAX_ATTEMPTS:
-                break
-            # only an exhausted WINDOW stops the retrying: a zero backoff
-            # base must retry at once, not give up after the first attempt
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            delay = min(PUSH_BACKOFF_BASE * (2 ** (attempt - 1)), remaining)
-            log.warning(
-                "push of %s failed transiently (attempt %d/%d): %s — retrying in %.1fs",
-                branch,
-                attempt,
-                PUSH_MAX_ATTEMPTS,
-                message,
-                delay,
-            )
-            if delay > 0:
-                time.sleep(delay)
-    raise WorkspaceError(
-        f"transient network error ({attempt}): git push {branch}: {last_error}"
+    with_retry(
+        "push",
+        lambda: _git_remote(
+            repo_row,
+            repo,
+            "push",
+            "--force",
+            remote,
+            f"{branch}:refs/heads/{branch}",
+            extra_env=extra_env,
+        ),
     )
+    result = PushedSha(head)
+    result.adopted = adopted
+    result.head_branch = "" if on_branch == "HEAD" else on_branch
+    return result
 
 
 def discard(project_root: str, story_id: str) -> None:
@@ -1430,7 +2615,11 @@ _SNAPSHOT_IDENT = {
 
 
 def snapshot_bundle(
-    worktree: Path | str, story_id: str, since: str | None = None
+    worktree: Path | str,
+    story_id: str,
+    since: str | None = None,
+    extra_parent: str | None = None,
+    target_ref: str | None = None,
 ) -> tuple[bytes, str]:
     """Bundle the worktree's current state, uncommitted and untracked included.
 
@@ -1445,6 +2634,12 @@ def snapshot_bundle(
     removed in `finally`, and HEAD, the real index and the files stay as they
     were. The fixed author/committer (and date) make equal trees give equal
     shas, which is what makes the "nothing new" case detectable.
+
+    `extra_parent` (a pending MERGE_HEAD) becomes a second parent of the
+    snapshot, so the receiver gets that side's commits in the bundle too.
+
+    `target_ref` (refs/remotes/origin/<t>) rides along in a full bundle so the
+    receiver can diff against the target.
     """
     wt = Path(worktree)
     ref = f"{SNAPSHOT_REF_PREFIX}{story_id}"
@@ -1463,8 +2658,9 @@ def snapshot_bundle(
             _unlink_quietly(scratch)
         _git(wt, "add", "-A", env=env)
         tree = _git(wt, "write-tree", env=env).strip()
+        parents = ["-p", "HEAD"] + (["-p", extra_parent] if extra_parent else [])
         sha = _git(
-            wt, "commit-tree", tree, "-p", "HEAD", "-m", f"fubala snapshot {story_id}",
+            wt, "commit-tree", tree, *parents, "-m", f"fubala snapshot {story_id}",
             env=env,
         ).strip()
         _git(wt, "update-ref", ref, sha)
@@ -1472,12 +2668,16 @@ def snapshot_bundle(
         if since and since == sha:
             return b"", sha
         args = ["bundle", "create", str(bundle), ref]
+        full = True
         if since:
             try:
                 _git(wt, "cat-file", "-e", f"{since}^{{commit}}")
                 args.append(f"^{since}")
+                full = False
             except WorkspaceError:
                 pass  # the base is gone locally: send a full bundle
+        if full and target_ref:
+            args.append(target_ref)
         _git(wt, *args)
         return bundle.read_bytes(), sha
     except OSError as e:
@@ -1492,11 +2692,37 @@ def snapshot_bundle(
         _unlink_quietly(bundle)
 
 
+def pod_target_ref(worktree: Path | str, story_id: str) -> str | None:
+    """refs/remotes/origin/<t> of the story's target when it resolves in the
+    worktree's repo, else None. The pod checkout has no remote, so this ref is
+    shipped in the bundle."""
+    wt = Path(worktree)
+    try:
+        tip = _git(wt, "config", "--get", f"fubala.{story_id}.target").strip()
+    except WorkspaceError:
+        tip = ""
+    try:
+        if tip.startswith("refs/heads/"):
+            ref = f"refs/remotes/origin/{tip.removeprefix('refs/heads/')}"
+        elif tip.startswith("refs/remotes/origin/"):
+            ref = tip
+        else:
+            ref = _git(wt, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD").strip()
+        _git(wt, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+    except WorkspaceError:
+        return None
+    return ref or None
+
+
 PULL_REF_PREFIX = "refs/fubala-pull/"
 
 
 def worktree_head(worktree: Path | str) -> str:
     return _git(Path(worktree), "rev-parse", "HEAD").strip()
+
+
+def worktree_tree(worktree: Path | str) -> str:
+    return _git(Path(worktree), "rev-parse", "HEAD^{tree}").strip()
 
 
 def merge_in_progress(worktree: Path | str) -> bool:
@@ -1505,6 +2731,52 @@ def merge_in_progress(worktree: Path | str) -> bool:
         _git(Path(worktree), "rev-parse", "-q", "--verify", "MERGE_HEAD")
     except WorkspaceError:
         return False
+    return True
+
+
+def merge_head_sha(worktree: Path | str) -> str | None:
+    """The pending MERGE_HEAD sha of the worktree, None without a merge."""
+    try:
+        return _git(Path(worktree), "rev-parse", "-q", "--verify", "MERGE_HEAD").strip()
+    except WorkspaceError:
+        return None
+
+
+def abort_merge(
+    worktree: Path | str,
+    *,
+    on_fallback: Callable[[str, str], None] | None = None,
+) -> bool:
+    """Clear a pending merge; True when it was cleared, False without one.
+
+    `merge --abort` refuses a half merge whose paths are also dirty in the
+    work tree ("Entry ... not uptodate"). Fall back to `reset --merge`, then
+    to `reset --hard HEAD` + `clean -fd`, only inside a linked story worktree.
+    `on_fallback(used, error)` is told which fallback ran."""
+    wt = Path(worktree)
+    if not merge_in_progress(wt):
+        return False
+    try:
+        _git(wt, "merge", "--abort")
+        return True
+    except WorkspaceError as first:
+        err = first
+    try:
+        _git(wt, "reset", "--merge")
+        used = "reset --merge"
+    except WorkspaceError:
+        if wt.resolve().parent.name != WORKTREE_DIR or _git(
+            wt, "rev-parse", "--git-dir"
+        ).strip() == _git(wt, "rev-parse", "--git-common-dir").strip():
+            raise err from None
+        _git(wt, "reset", "-q", "--hard", "HEAD")
+        _git(wt, "clean", "-fd")
+        used = "reset --hard + clean"
+    log.warning("abort_merge %s: merge --abort failed, used %s: %s", wt, used, str(err)[:200])
+    if on_fallback is not None:
+        on_fallback(used, str(err))
+    if merge_in_progress(wt):
+        raise WorkspaceError(f"merge still pending in {wt} after {used}")
     return True
 
 

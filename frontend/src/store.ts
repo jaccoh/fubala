@@ -1,20 +1,20 @@
 import { create } from "zustand";
 
-import { api, streamMessage, UnauthorizedError } from "@/api";
+import { api, UnauthorizedError } from "@/api";
 import { playReviewDing } from "@/utils/softDing";
 import { parseActivityEvent } from "@/types";
 import { parseLocation } from "@/url";
 import type {
   AppSettings,
   Epic,
-  Message,
   ModelsResponse,
-  PermissionRequestInfo,
   Project,
+  ProjectForge,
+  RegenerateRule,
+  PostMergeOnRed,
   ProjectDelivery,
   ProviderInfo,
   ProviderLimit,
-  SessionInfo,
   SlotState,
   Story,
   StoryActivityEvent,
@@ -26,7 +26,6 @@ import type {
   Tier,
 } from "@/types";
 
-let controller: AbortController | null = null;
 let boardEvents: EventSource | null = null;
 let healthTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -112,7 +111,7 @@ function scheduleDetailRefresh(id: string): void {
 }
 
 interface FubalaState {
-  view: "chat" | "board" | "settings" | "projects";
+  view: "board" | "settings" | "projects";
   /**
    * True when init's first API call came back 401: no session cookie and not
    * loopback. App.tsx renders the sign-in gate instead of the shell (which
@@ -125,17 +124,7 @@ interface FubalaState {
    * deep-link params before the restore has happened.
    */
   urlRestored: boolean;
-  sessions: SessionInfo[];
-  currentId: string | null;
-  messages: Message[];
-  streaming: boolean;
-  streamText: string;
-  streamTools: { name: string; arguments: string }[];
-  streamError: string | null;
   models: ModelsResponse | null;
-  /** model for the next message; kept in sync with the open session's model */
-  selectedModel: string | null;
-
   stories: Story[];
   openStoryId: string | null;
   storyDetail: StoryDetail | null;
@@ -158,7 +147,6 @@ interface FubalaState {
   epicFilter: string | null;
   projectFilter: string | null;
   setProjectFilter: (id: string | null) => void;
-  pendingPermissions: PermissionRequestInfo[];
 
   /** ID of the story whose toast is currently showing (null = no toast) */
   pendingToastId: string | null;
@@ -178,14 +166,7 @@ interface FubalaState {
    * without jsdom.
    */
   applyLocation: (loc: { pathname: string; search: string }) => Promise<void>;
-  setView: (view: "chat" | "board" | "settings" | "projects") => void;
-  newSession: (projectId?: string) => Promise<void>;
-  openSession: (id: string) => Promise<void>;
-  deleteSession: (id: string) => Promise<void>;
-  setSelectedModel: (model: string) => Promise<void>;
-  send: (content: string) => Promise<void>;
-  stop: () => void;
-
+  setView: (view: "board" | "settings" | "projects") => void;
   refreshStories: () => Promise<void>;
   openStory: (id: string) => Promise<void>;
   closeStory: () => void;
@@ -194,9 +175,9 @@ interface FubalaState {
     description?: string;
     acceptance?: string;
     model?: string;
-    skill?: string;
     project_id?: string;
-    execution?: "internal" | "external";
+    refs?: string[];
+    execution?: "internal" | "headless";
     gate_spec?: StoryGate;
     gate_code?: StoryGate;
     priority?: "normal" | "urgent";
@@ -204,14 +185,24 @@ interface FubalaState {
   deleteStory: (id: string) => Promise<void>;
   storyAction: (
     id: string,
-    action: "queue" | "unqueue" | "approve" | "reject" | "discard" | "claim" | "complete" | "release",
+    action: "queue" | "unqueue" | "approve" | "reject" | "discard",
     /** JSON body; `max_tool_calls` (number) is accepted on the spec-gate approve. */
     body?: Record<string, string | number>,
   ) => Promise<void>;
   /** Close a FAILED or HUMAN_REVIEW story as superseded (dedicated endpoint, 409 otherwise). */
-  supersedeStory: (id: string, by: string, supersededBy: string) => Promise<void>;
+  supersedeStory: (id: string, by: string, supersededBy: string, reason: string) => Promise<void>;
+  /** Intake triage actions; errors (403/409/422/404) propagate to the caller. */
+  acceptStory: (
+    id: string,
+    by: string,
+    edits?: { title?: string; description?: string; acceptance?: string },
+  ) => Promise<void>;
+  declineStory: (id: string, by: string, reason: string) => Promise<void>;
+  mergeIntoStory: (id: string, by: string, target: string) => Promise<void>;
   /** Re-arm the landing poller for a failed push+PR story (retry to `landing`). */
   retryLanding: (id: string, by: string) => Promise<void>;
+  /** Retry a failed story from the current target tip (fresh branch, PR closed). */
+  retryFresh: (id: string, by: string) => Promise<void>;
   connectBoard: () => void;
   /** Dismiss the current toast (if any) */
   dismissToast: () => void;
@@ -245,14 +236,18 @@ interface FubalaState {
     body: { skill?: Tier; cost?: Tier; enabled?: boolean },
   ) => Promise<void>;
   deleteProviderModel: (id: string, rowId: number) => Promise<void>;
-  refreshProviderModels: (id: string, removeMissing?: boolean) => Promise<void>;
   patchAppSettings: (body: Partial<AppSettings>) => Promise<void>;
   refreshSettings: () => Promise<void>;
 
   refreshProjects: () => Promise<void>;
   refreshEpics: () => Promise<void>;
   setEpicFilter: (epicId: string | null) => void;
-  createEpic: (title: string) => Promise<Epic | null>;
+  createEpic: (title: string, projectId?: string, targetBranch?: string) => Promise<Epic | null>;
+  /** "locked" when the server refused with 409 (a story has started). */
+  patchEpicTargetBranch: (id: string, targetBranch: string) => Promise<"ok" | "locked" | "error">;
+  syncEpicMain: (id: string, project?: string) => Promise<void>;
+  promoteEpic: (id: string, by: string, project?: string) => Promise<void>;
+  abandonEpic: (id: string) => Promise<void>;
   createProject: (body: {
     name: string;
     root: string;
@@ -260,7 +255,9 @@ interface FubalaState {
     verify_command?: string;
     executor?: StoryExecution;
     delivery?: ProjectDelivery;
+    forge?: ProjectForge;
     merge_train?: boolean;
+    land_job?: boolean;
     train_window_s?: number;
     train_max?: number;
     pr_api_base?: string;
@@ -276,16 +273,20 @@ interface FubalaState {
       root?: string;
       extra_paths?: string[];
       verify_command?: string;
+      post_merge_command?: string;
+      post_merge_on_red?: PostMergeOnRed;
       enabled?: boolean;
       executor?: StoryExecution;
       delivery?: ProjectDelivery;
+      forge?: ProjectForge;
       default_gate_spec?: StoryGate;
       default_gate_code?: StoryGate;
       protected_globs?: string;
       frozen_globs?: string;
+      regenerate_on_conflict?: RegenerateRule[] | null;
       auto_max_diff_lines?: number;
-      ab_headless_share?: number;
       merge_train?: boolean;
+      land_job?: boolean;
       train_window_s?: number;
       train_max?: number;
       brief_token_budget?: number;
@@ -299,8 +300,6 @@ interface FubalaState {
     },
   ) => Promise<void>;
   deleteProject: (id: string) => Promise<void>;
-  refreshPermissions: () => Promise<void>;
-  decidePermission: (id: string, decision: "approve" | "deny") => Promise<void>;
   patchStoryAction: (
     id: string,
     body: {
@@ -309,6 +308,7 @@ interface FubalaState {
       acceptance?: string;
       epic_id?: string | null;
       depends_on?: string[];
+      refs?: string[];
       execution?: StoryExecution | null;
       kind?: string;
     },
@@ -352,17 +352,9 @@ function activityFromEvents(
 }
 
 export const useStore = create<FubalaState>()((set, get) => ({
-  view: "chat",
+  view: "board",
   urlRestored: false,
-  sessions: [],
-  currentId: null,
-  messages: [],
-  streaming: false,
-  streamText: "",
-  streamTools: [],
-  streamError: null,
   models: null,
-  selectedModel: null,
   stories: [],
   openStoryId: null,
   storyDetail: null,
@@ -377,7 +369,6 @@ export const useStore = create<FubalaState>()((set, get) => ({
   epics: [],
   epicFilter: null,
   projectFilter: null,
-  pendingPermissions: [],
   pendingToastId: null,
   schedulerStalledSince: null,
   authRequired: false,
@@ -385,24 +376,20 @@ export const useStore = create<FubalaState>()((set, get) => ({
   init: async () => {
     const [
       models,
-      sessions,
       stories,
       providers,
       providerLimits,
       appSettings,
       projects,
       epics,
-      perms,
     ] = await Promise.all([
         api.models(),
-        api.listSessions(),
         api.listStories(),
         api.listProviders(),
         api.fetchProviderLimits(),
         api.getSettings(),
         api.listProjects(),
         api.listEpics(),
-        api.pendingPermissions(),
       ]).catch((e: unknown) => {
         // A 401 here means the silent loopback mint failed too: the browser
         // is remote and has no session cookie. Show the sign-in gate rather
@@ -413,7 +400,6 @@ export const useStore = create<FubalaState>()((set, get) => ({
       });
     set({
       models,
-      sessions,
       stories,
       storyRunningTools: runningToolsOf(stories),
       providers,
@@ -421,11 +407,8 @@ export const useStore = create<FubalaState>()((set, get) => ({
       appSettings,
       projects,
       epics,
-      pendingPermissions: perms,
-      selectedModel: models.default_model,
     });
     get().connectBoard();
-    if (sessions.length > 0) await get().openSession(sessions[0].id);
     await get().applyLocation(document.location);
   },
 
@@ -448,134 +431,6 @@ export const useStore = create<FubalaState>()((set, get) => ({
   },
 
   setView: (view) => set({ view }),
-
-  newSession: async (projectId) => {
-    const { selectedModel } = get();
-    const session = await api.createSession({
-      model: selectedModel ?? undefined,
-      ...(projectId ? { project_id: projectId } : {}),
-    });
-    set({
-      currentId: session.id,
-      sessions: [session, ...get().sessions],
-      messages: [],
-      streamError: null,
-      view: "chat",
-    });
-  },
-
-  openSession: async (id) => {
-    if (get().streaming) get().stop();
-    const detail = await api.getSession(id);
-    set({
-      currentId: detail.id,
-      messages: detail.messages,
-      streaming: false,
-      streamText: "",
-      streamTools: [],
-      streamError: null,
-    });
-  },
-
-  deleteSession: async (id) => {
-    await api.deleteSession(id);
-    const sessions = get().sessions.filter((s) => s.id !== id);
-    set({ sessions });
-    if (get().currentId === id) {
-      if (sessions.length > 0) {
-        await get().openSession(sessions[0].id);
-      } else {
-        set({ currentId: null, messages: [] });
-      }
-    }
-  },
-
-  setSelectedModel: async (model) => {
-    set({ selectedModel: model });
-    const { currentId } = get();
-    if (currentId) {
-      await api.patchSession(currentId, { model });
-      set({
-        sessions: get().sessions.map((s) =>
-          s.id === currentId ? { ...s, model } : s,
-        ),
-      });
-    }
-  },
-
-  send: async (content) => {
-    if (get().streaming) return;
-    let sessionId = get().currentId;
-    const { selectedModel } = get();
-
-    if (!sessionId) {
-      const session = await api.createSession({ model: selectedModel ?? undefined });
-      sessionId = session.id;
-      set({ currentId: sessionId, sessions: [session, ...get().sessions] });
-    }
-
-    const optimistic: Message = {
-      id: -Date.now(),
-      session_id: sessionId,
-      role: "user",
-      content,
-      model: null,
-      prompt_tokens: null,
-      completion_tokens: null,
-      finish_reason: null,
-      created_at: new Date().toISOString(),
-    };
-    set((st) => ({
-      messages: [...st.messages, optimistic],
-      streaming: true,
-      streamText: "",
-      streamTools: [],
-      streamError: null,
-    }));
-
-    controller = new AbortController();
-    const sid = sessionId;
-    try {
-      await streamMessage(
-        sid,
-        content,
-        selectedModel,
-        {
-          onDelta: (text) => set((st) => ({ streamText: st.streamText + text })),
-          onTool: (tool) =>
-            set((st) => ({
-              streamTools: [...st.streamTools, { name: tool.name, arguments: tool.arguments }],
-            })),
-          onDone: () => {},
-          onError: (message) => set({ streamError: message }),
-        },
-        controller.signal,
-      );
-    } catch (e) {
-      if ((e as Error).name !== "AbortError") set({ streamError: (e as Error).message });
-    } finally {
-      controller = null;
-      set({ streaming: false, streamText: "", streamTools: [] });
-      // re-sync with server truth (ids, usage, partial/error persistence)
-      try {
-        const [detail, sessions] = await Promise.all([api.getSession(sid), api.listSessions()]);
-        set({ messages: detail.messages, sessions });
-        const s = sessions.find((x) => x.id === sid);
-        if (s && s.title === "New chat") {
-          const title = content.length > 48 ? `${content.slice(0, 48)}…` : content;
-          await api.patchSession(sid, { title });
-          set({ sessions: await api.listSessions() });
-        }
-      } catch {
-        /* refresh is best-effort; UI keeps optimistic state */
-      }
-    }
-  },
-
-  stop: () => {
-    controller?.abort();
-    set({ streaming: false });
-  },
 
   refreshStories: async () => {
     const stories = await api.listStories();
@@ -630,8 +485,45 @@ export const useStore = create<FubalaState>()((set, get) => ({
   // Supersede is a dedicated endpoint (only failed or human-review stories
   // may be closed this way), but board handling is identical to any other
   // status change.
-  supersedeStory: async (id, by, supersededBy) => {
-    const story = await api.supersedeStory(id, by, supersededBy);
+  supersedeStory: async (id, by, supersededBy, reason) => {
+    const story = await api.supersedeStory(id, by, supersededBy, reason);
+    set({ stories: upsertStory(get().stories, story) });
+    if (get().openStoryId === id) {
+      try {
+        set({ storyDetail: await api.getStory(id) });
+      } catch {
+        /* detail refresh is best-effort */
+      }
+    }
+  },
+
+  // Intake triage: same upsert + best-effort detail refresh as supersede.
+  acceptStory: async (id, by, edits) => {
+    const story = await api.acceptStory(id, by, edits);
+    set({ stories: upsertStory(get().stories, story) });
+    if (get().openStoryId === id) {
+      try {
+        set({ storyDetail: await api.getStory(id) });
+      } catch {
+        /* detail refresh is best-effort */
+      }
+    }
+  },
+
+  declineStory: async (id, by, reason) => {
+    const story = await api.declineStory(id, by, reason);
+    set({ stories: upsertStory(get().stories, story) });
+    if (get().openStoryId === id) {
+      try {
+        set({ storyDetail: await api.getStory(id) });
+      } catch {
+        /* detail refresh is best-effort */
+      }
+    }
+  },
+
+  mergeIntoStory: async (id, by, target) => {
+    const story = await api.mergeIntoStory(id, by, target);
     set({ stories: upsertStory(get().stories, story) });
     if (get().openStoryId === id) {
       try {
@@ -647,6 +539,18 @@ export const useStore = create<FubalaState>()((set, get) => ({
   // same upsert + best-effort detail refresh as every other action.
   retryLanding: async (id, by) => {
     const story = await api.retryLanding(id, by);
+    set({ stories: upsertStory(get().stories, story) });
+    if (get().openStoryId === id) {
+      try {
+        set({ storyDetail: await api.getStory(id) });
+      } catch {
+        /* detail refresh is best-effort */
+      }
+    }
+  },
+
+  retryFresh: async (id, by) => {
+    const story = await api.retryFresh(id, by);
     set({ stories: upsertStory(get().stories, story) });
     if (get().openStoryId === id) {
       try {
@@ -683,10 +587,17 @@ export const useStore = create<FubalaState>()((set, get) => ({
     boardEvents.addEventListener("story", (e) => {
       const { story } = JSON.parse((e as MessageEvent).data) as { story: Story };
       const currentPendingId = get().pendingToastId;
+      const previous = get().stories.find((s) => s.id === story.id);
 
       // Check if story just transitioned to human_review
       if (story.status === "human_review" && story.id !== currentPendingId) {
         // Play ding and set toast
+        playReviewDing();
+        set({ pendingToastId: story.id });
+      }
+      // a proposal was filed (new story, or one that just moved to proposed):
+      // notify the owner once; a repeat event for the same story stays silent
+      if (story.status === "proposed" && previous?.status !== "proposed") {
         playReviewDing();
         set({ pendingToastId: story.id });
       }
@@ -766,18 +677,6 @@ export const useStore = create<FubalaState>()((set, get) => ({
         });
       }
     });
-    boardEvents.addEventListener("permission", () => {
-      api
-        .pendingPermissions()
-        .then((pendingPermissions) => set({ pendingPermissions }))
-        .catch(() => {});
-    });
-    boardEvents.addEventListener("permission_decided", () => {
-      api
-        .pendingPermissions()
-        .then((pendingPermissions) => set({ pendingPermissions }))
-        .catch(() => {});
-    });
     boardEvents.addEventListener("story_log", (e) => {
       const { story_id, text } = JSON.parse((e as MessageEvent).data) as {
         story_id: string;
@@ -833,7 +732,6 @@ export const useStore = create<FubalaState>()((set, get) => ({
   setProviderKey: async (id, key) => {
     await api.setProviderKey(id, key);
     await get().refreshProviders();
-    if (key) get().refreshProviderModels(id).catch(() => {}); // auto-sync live models
   },
 
   addProviderModel: async (id, model_id, skill, cost) => {
@@ -848,11 +746,6 @@ export const useStore = create<FubalaState>()((set, get) => ({
 
   deleteProviderModel: async (id, rowId) => {
     await api.deleteProviderModel(id, rowId);
-    await get().refreshProviders();
-  },
-
-  refreshProviderModels: async (id, removeMissing = false) => {
-    await api.refreshProviderModels(id, removeMissing);
     await get().refreshProviders();
   },
 
@@ -874,13 +767,58 @@ export const useStore = create<FubalaState>()((set, get) => ({
   setEpicFilter: (epicId) => set({ epicFilter: epicId }),
   setProjectFilter: (id) => set({ projectFilter: id }),
 
-  createEpic: async (title) => {
+  createEpic: async (title, projectId, targetBranch) => {
     try {
-      const epic = await api.createEpic({ title });
+      const branch = targetBranch?.trim();
+      const epic = await api.createEpic({
+        title,
+        ...(projectId ? { projects: [projectId] } : {}),
+        ...(branch ? { target_branch: branch } : {}),
+      });
       await get().refreshEpics();
       return epic;
-    } catch {
+    } catch (e) {
+      if (targetBranch?.trim()) alert((e as Error).message);
       return null;
+    }
+  },
+
+  patchEpicTargetBranch: async (id, targetBranch) => {
+    try {
+      await api.patchEpic(id, { target_branch: targetBranch.trim() });
+      await get().refreshEpics();
+      return "ok";
+    } catch (e) {
+      const msg = (e as Error).message;
+      alert(msg);
+      return /locked/i.test(msg) ? "locked" : "error";
+    }
+  },
+
+  syncEpicMain: async (id, project) => {
+    try {
+      await api.syncEpicMain(id, project);
+      await get().refreshEpics();
+    } catch (e) {
+      alert((e as Error).message);
+    }
+  },
+
+  promoteEpic: async (id, by, project) => {
+    try {
+      await api.promoteEpic(id, by, project);
+      await Promise.all([get().refreshEpics(), get().refreshStories()]);
+    } catch (e) {
+      alert((e as Error).message);
+    }
+  },
+
+  abandonEpic: async (id) => {
+    try {
+      await api.abandonEpic(id);
+      await Promise.all([get().refreshEpics(), get().refreshStories()]);
+    } catch (e) {
+      alert((e as Error).message);
     }
   },
 
@@ -897,15 +835,6 @@ export const useStore = create<FubalaState>()((set, get) => ({
   deleteProject: async (id) => {
     await api.deleteProject(id);
     await Promise.all([get().refreshProjects(), get().refreshStories()]);
-  },
-
-  refreshPermissions: async () => {
-    set({ pendingPermissions: await api.pendingPermissions() });
-  },
-
-  decidePermission: async (id, decision) => {
-    await api.decidePermission(id, decision);
-    await get().refreshPermissions();
   },
 
   patchStoryAction: async (id, body) => {

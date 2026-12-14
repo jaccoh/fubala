@@ -105,16 +105,17 @@ def test_create_from_preset_and_key_hint_only(client):
     assert TOKEN not in json.dumps(client.get("/api/v1/providers").json())
 
 
-def test_refresh_models_has_no_remote_list(client):
-    res = client.post("/api/v1/providers/claude-max/refresh_models", json={})
+def test_remote_model_routes_are_gone(client):
+    # the SPA fallback answers 200 on unknown GETs when frontend/dist is built, so check the routes
+    paths = {getattr(r, "path", "") for r in client.app.routes}
+    assert not any(p.endswith(("/refresh_models", "/remote_models")) for p in paths)
+    r = client.post("/api/v1/providers/claude-max/refresh_models", json={})
+    assert r.status_code in (404, 405)
+
+
+def test_kind_cannot_be_patched_to_a_removed_kind(client):
+    res = client.patch("/api/v1/providers/claude-max", json={"kind": "openai_compatible"})
     assert res.status_code == 400
-    assert "manually" in res.json()["detail"]
-
-
-def test_kind_can_be_patched_to_claude_code(client):
-    res = client.patch("/api/v1/providers/custom", json={"kind": "claude_code"})
-    assert res.status_code == 200
-    assert res.json()["kind"] == "claude_code"
 
 
 # ---- (a) code phase: child env ---------------------------------------------
@@ -295,22 +296,13 @@ def test_real_subprocess_roundtrip_with_a_fake_claude(tmp_path, monkeypatch):
     assert "ANTHROPIC_AUTH_TOKEN" not in events[0].text
 
 
-def test_other_kinds_still_take_the_litellm_path(monkeypatch):
+def test_unsupported_kinds_raise_a_visible_error(monkeypatch):
     """litellm / openai_compatible never touch the CLI."""
-    _mock_spawn(monkeypatch, out=_ok_json())
-    called = []
-
-    async def boom(*a, **k):
-        called.append(1)
-        raise RuntimeError("litellm path reached")
-
-    import litellm
-
-    monkeypatch.setattr(litellm, "acompletion", boom)
+    seen = _mock_spawn(monkeypatch, out=_ok_json())
     gw = LiteLLMGateway(_Registry("litellm"))
-    with pytest.raises(GatewayError, match="litellm path reached"):
+    with pytest.raises(GatewayError, match="no longer supported"):
         asyncio.run(_collect(gw, [{"role": "user", "content": "hi"}]))
-    assert called
+    assert "argv" not in seen
 
 
 # ---- (c) the token never leaks ---------------------------------------------
@@ -390,19 +382,9 @@ def test_cli_agent_session_passes_effort_and_keeps_its_other_flags(monkeypatch):
 
 def test_non_claude_code_kinds_never_see_effort(monkeypatch):
     seen = _mock_spawn(monkeypatch, out=_ok_json())
-    kwargs: dict = {}
-
-    async def boom(*a, **k):
-        kwargs.update(k)
-        raise RuntimeError("litellm path reached")
-
-    import litellm
-
-    monkeypatch.setattr(litellm, "acompletion", boom)
     gw = LiteLLMGateway(_Registry("litellm"))
-    with pytest.raises(GatewayError, match="litellm path reached"):
+    with pytest.raises(GatewayError, match="no longer supported"):
         asyncio.run(_collect(gw, [{"role": "user", "content": "hi"}], effort="high"))
-    assert "effort" not in kwargs
     assert "argv" not in seen  # the CLI was never spawned
 
 
@@ -418,3 +400,21 @@ def test_headless_argv_carries_effort_for_oauth_only():
     assert "--effort" not in argv(oauth=True)
     # an API-key provider's argv is unchanged even if an effort leaks in
     assert "--effort" not in argv(oauth=False, effort="medium")
+
+
+def test_claude_max_5h_limit_text_is_a_rate_limit():
+    err = cc._fail("claude-max", "You've hit your 5-hour limit · resets 7pm (UTC)", "tok")
+    assert "rate limit" in str(err)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "You've reached your Fable limit. Switch to another model to continue.",
+        "You\u2019ve reached your Opus limit.",
+    ],
+)
+def test_one_model_limit_text_is_a_rate_limit(text):
+    err = cc._fail("claude-max", text, "tok", model="claude-max/claude-opus-5-5")
+    assert str(err).startswith("[claude-max] rate limit: ")
+    assert hx.MODEL_LIMIT_RE.search(str(err)).group(1) in ("Fable", "Opus")

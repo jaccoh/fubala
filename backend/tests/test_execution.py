@@ -6,11 +6,23 @@ import threading
 import time
 
 import pytest
+from conftest import MINIMAL_SPEC, STORY_PHASE_MARKERS
+from db_rows import read_rows
+from headless_helpers import (  # noqa: F401
+    NoOpRetryGW,
+    ReasonedRetryGW,
+    RecoveringRetryGW,
+    TakeInGW,
+    _takein_story_to_review_gate,
+    _takein_wait_status,
+    cli_calls,
+    cli_prompts,
+    use_script_fake,
+    wait_for_park,
+    wait_pid_gone,
+)
 
 from app import workspaces
-from app.agent_tools import ToolBox
-
-from conftest import MINIMAL_SPEC, STORY_PHASE_MARKERS
 
 
 def phase_of(messages: list[dict]) -> str | None:
@@ -292,49 +304,8 @@ def test_non_git_root_rejected(tmp_path):
 # ---- command permissions ----------------------------------------------------
 
 
-def test_run_command_allowlist_and_skip(tmp_path):
-    repo = init_repo(tmp_path)
-    box = ToolBox(
-        engine=None,
-        project_root=repo,
-        workspace=repo,
-        allow_commands=("python3", "git"),
-        writable=True,
-    )
-    ok = box.execute("run_command", json.dumps({"command": "python3 -c 'print(1+1)'"}))
-    assert "exit=0" in ok and "2" in ok
-
-    denied = box.execute("run_command", json.dumps({"command": "rm -rf ."}))
-    assert "not on the allowed commands list" in denied
-
-    yolo = ToolBox(
-        engine=None, project_root=repo, workspace=repo,
-        allow_commands=(), skip_permissions=True, writable=True,
-    )
-    ran = yolo.execute("run_command", json.dumps({"command": "python3 -c 'print(42)'"}))
-    assert "42" in ran
 
 
-def test_write_file_jailed_and_deny(tmp_path):
-    repo = init_repo(tmp_path)
-    box = ToolBox(engine=None, project_root=repo, workspace=repo, writable=True)
-    assert "wrote" in box.execute(
-        "write_file", json.dumps({"path": "src/new.py", "content": "x = 1\n"})
-    )
-    assert (Path(repo) / "src" / "new.py").exists()
-    assert "escapes the workspace" in box.execute(
-        "write_file", json.dumps({"path": "../outside.txt", "content": "no"})
-    )
-    assert "sensitive-file policy" in box.execute(
-        "write_file", json.dumps({"path": ".env", "content": "k=v"})
-    )
-    # read-only toolboxes (chat, spec writer) never offer or accept writes:
-    # a spec-stage write leaking into the live checkout is the 003 bug
-    readonly = ToolBox(engine=None, project_root=repo)
-    assert "write_file" not in [t["function"]["name"] for t in readonly.schemas()]
-    assert "no workspace" in readonly.execute(
-        "write_file", json.dumps({"path": "leak.md", "content": "x"})
-    )
 
 
 # ---- full coder cycle -------------------------------------------------------
@@ -348,39 +319,9 @@ def test_full_execution_cycle(tmp_path, monkeypatch):
     repo = init_repo(tmp_path)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "exec.db"))
 
-    # scripted agent: spec -> ai review approve -> coder (write_file + text)
-    # -> code review approve
-    class ScriptedGateway:
-        def __init__(self):
-            self.calls = 0
-            self.seen_tools = []
-
-        async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
-            from app.providers import Delta as D
-            from app.providers import ToolCall as TC
-            from app.providers import Usage as U
-
-            self.calls += 1
-            if self.calls == 1:  # spec
-                yield D(text=MINIMAL_SPEC)
-            if self.calls == 2:  # ai review of spec
-                yield D(text="fine\n\nVERDICT: APPROVED")
-            if self.calls == 3:  # coder: one write, then done
-                assert any(t["function"]["name"] == "write_file" for t in tools or [])
-                yield TC(
-                    id="w1",
-                    name="write_file",
-                    arguments=json.dumps(
-                        {"path": "feature.py", "content": "VALUE = 'executed'\n"}
-                    ),
-                )
-            if self.calls == 4:  # coder final text
-                yield D(text="implemented feature.py; verified by reading it back")
-            if self.calls == 5:  # code review
-                yield D(text="diff matches spec\n\nVERDICT: APPROVED")
-            yield U(prompt_tokens=1, completion_tokens=1)
-
-    gateway = ScriptedGateway()
+    # spec / reviews on the gateway; the code round runs through the fake CLI
+    gateway = TakeInGW(write_path="feature.py", write_content="VALUE = 'executed'\n")
+    log = use_script_fake(tmp_path, monkeypatch, gateway)
     with TestClient(create_app(gateway=gateway)) as client:
         client.patch(
             "/api/v1/settings",
@@ -388,10 +329,12 @@ def test_full_execution_cycle(tmp_path, monkeypatch):
                 "story_poll_interval": 0.05,
                 "project_root": repo,
                 "write_tools_enabled": True,
-                "max_tool_calls": 8,
+                "default_model": "echo/dev",
             },
         )
-        story = client.post("/api/v1/stories", json={"title": "feature X"}).json()
+        story = client.post(
+            "/api/v1/stories", json={"title": "feature X", "execution": "headless"}
+        ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
 
         deadline = time.time() + 30
@@ -423,6 +366,7 @@ def test_full_execution_cycle(tmp_path, monkeypatch):
         assert final["status"] == "done"
         assert (Path(repo) / "feature.py").read_text() == "VALUE = 'executed'\n"
         assert not (Path(repo) / ".fubala-worktrees" / story["id"]).exists()
+        assert cli_prompts(log, "code")
 
 
 def test_approve_conflict_returns_409_and_keeps_story_in_review(tmp_path, monkeypatch):
@@ -444,29 +388,8 @@ def test_approve_conflict_returns_409_and_keeps_story_in_review(tmp_path, monkey
     workspaces.discard(repo, "story-a")
     clean_head = _git_out(repo, "rev-parse", "HEAD")
 
-    class GW:
-        def __init__(self):
-            self.calls = 0
-
-        async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
-            from app.providers import Delta as D
-            from app.providers import ToolCall as TC
-            from app.providers import Usage as U
-
-            self.calls += 1
-            if self.calls == 1:  # spec
-                yield D(text=MINIMAL_SPEC)
-            elif self.calls == 2:  # ai review
-                yield D(text="VERDICT: APPROVED")
-            elif self.calls == 3:  # coder writes the conflicting file
-                yield TC(id="w", name="write_file",
-                         arguments=json.dumps({"path": "feature.py",
-                                               "content": "VALUE = 'second'\n"}))
-            elif self.calls == 4:
-                yield D(text="done")
-            else:  # code review
-                yield D(text="VERDICT: APPROVED")
-            yield U(prompt_tokens=1, completion_tokens=1)
+    gw = TakeInGW(write_path="feature.py", write_content="VALUE = 'second'\n")
+    log = use_script_fake(tmp_path, monkeypatch, gw)
 
     def wait_status(client, sid, want, timeout=30.0):
         deadline = time.time() + timeout
@@ -480,12 +403,14 @@ def test_approve_conflict_returns_409_and_keeps_story_in_review(tmp_path, monkey
             f"never reached {want}; last: {cur and cur['status']} {cur and cur.get('error')}"
         )
 
-    with TestClient(create_app(gateway=GW())) as client:
+    with TestClient(create_app(gateway=gw)) as client:
         client.patch("/api/v1/settings", json={
             "story_poll_interval": 0.05, "project_root": repo,
-            "write_tools_enabled": True,
+            "write_tools_enabled": True, "default_model": "echo/dev",
         })
-        story = client.post("/api/v1/stories", json={"title": "feature"}).json()
+        story = client.post(
+            "/api/v1/stories", json={"title": "feature", "execution": "headless"}
+        ).json()
         sid = story["id"]
         client.post(f"/api/v1/stories/{sid}/queue")
         # spec -> ai review -> human review
@@ -521,6 +446,7 @@ def test_approve_conflict_returns_409_and_keeps_story_in_review(tmp_path, monkey
         assert _git_out(repo, "rev-parse", "HEAD") == clean_head
         # the failed story's worktree survives for manual resolution
         assert (Path(repo) / ".fubala-worktrees" / sid).exists()
+        assert cli_prompts(log, "code")
 
 
 def test_slow_coder_not_re_entered_by_fast_ticks(tmp_path, monkeypatch):
@@ -528,7 +454,6 @@ def test_slow_coder_not_re_entered_by_fast_ticks(tmp_path, monkeypatch):
     regression for duplicate concurrent coders (multiple worktree notes and
     gateway calls for one story) when story_poll_interval is small."""
     import asyncio
-    import sqlite3
 
     from fastapi.testclient import TestClient
 
@@ -537,45 +462,35 @@ def test_slow_coder_not_re_entered_by_fast_ticks(tmp_path, monkeypatch):
     repo = init_repo(tmp_path)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "exec2.db"))
 
-    class SlowGateway:
-        def __init__(self):
-            self.calls = 0
-
+    class SlowReviewGW(TakeInGW):
         async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
-            from app.providers import Delta as D
-            from app.providers import ToolCall as TC
-            from app.providers import Usage as U
-
-            self.calls += 1
-            if self.calls == 1:  # spec
-                yield D(text=MINIMAL_SPEC)
-            elif self.calls == 2:  # ai review
-                yield D(text="ok\n\nVERDICT: APPROVED")
-            elif self.calls == 3:  # coder: slow enough for several ticks to fire
+            if (messages[-1].get("content") or "").startswith("=== CODE REVIEW REQUEST"):
                 await asyncio.sleep(0.8)
-                yield TC(
-                    id="w1",
-                    name="write_file",
-                    arguments=json.dumps({"path": "thing.py", "content": "X = 1\n"}),
-                )
-            elif self.calls == 4:
-                yield D(text="wrote thing.py")
-            elif self.calls == 5:  # code review
-                await asyncio.sleep(0.8)
-                yield D(text="good\n\nVERDICT: APPROVED")
-            yield U(prompt_tokens=1, completion_tokens=1)
+            async for ev in super().stream_chat(
+                model=model, messages=messages, tools=tools,
+                max_output_tokens=max_output_tokens,
+            ):
+                yield ev
 
-    with TestClient(create_app(gateway=SlowGateway())) as client:
+    # the CLI coder is slow enough for several ticks to fire
+    gw = SlowReviewGW(
+        write_path="thing.py", write_content="X = 1\n",
+        extra_env={"FAKE_CLAUDE_DELAY": "0.8"},
+    )
+    log = use_script_fake(tmp_path, monkeypatch, gw)
+    with TestClient(create_app(gateway=gw)) as client:
         client.patch(
             "/api/v1/settings",
             json={
                 "story_poll_interval": 0.05,
                 "project_root": repo,
                 "write_tools_enabled": True,
-                "max_tool_calls": 8,
+                "default_model": "echo/dev",
             },
         )
-        story = client.post("/api/v1/stories", json={"title": "thing"}).json()
+        story = client.post(
+            "/api/v1/stories", json={"title": "thing", "execution": "headless"}
+        ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
 
         deadline = time.time() + 30
@@ -595,13 +510,13 @@ def test_slow_coder_not_re_entered_by_fast_ticks(tmp_path, monkeypatch):
             time.sleep(0.05)
         assert current["status"] == "human_review", current.get("error")
 
-        # exactly one coder run: one worktree note, five gateway calls total
-        db = sqlite3.connect(tmp_path / "exec2.db")
-        worktree_notes = db.execute(
-            "SELECT COUNT(*) FROM story_events WHERE kind='note' AND data LIKE '%worktree%'"
-        ).fetchone()[0]
-        db.close()
+        # exactly one coder run: one worktree note, one CLI code round
+        worktree_notes = read_rows(
+            tmp_path / "exec2.db",
+            "SELECT COUNT(*) FROM story_events WHERE kind='note' AND data LIKE '%worktree%'",
+        )[0][0]
         assert worktree_notes == 1, f"{worktree_notes} worktree notes — coder re-entered"
+        assert len(cli_calls(log, "code")) == 1
 
 
 def test_watchdog_cancels_and_requeues_hung_stream(tmp_path, monkeypatch):
@@ -610,7 +525,6 @@ def test_watchdog_cancels_and_requeues_hung_stream(tmp_path, monkeypatch):
 
     Regression: the hung asyncio task used to occupy its slot forever."""
     import asyncio
-    import sqlite3
 
     from fastapi.testclient import TestClient
 
@@ -648,12 +562,11 @@ def test_watchdog_cancels_and_requeues_hung_stream(tmp_path, monkeypatch):
         note = None
         deadline = time.time() + 30
         while time.time() < deadline:
-            db = sqlite3.connect(db_path)
-            rows = db.execute(
+            rows = read_rows(
+                db_path,
                 "SELECT data FROM story_events "
-                "WHERE kind='status' AND data LIKE '%watchdog%'"
-            ).fetchall()
-            db.close()
+                "WHERE kind='status' AND data LIKE '%watchdog%'",
+            )
             if rows:
                 note = rows[0][0]
                 break
@@ -688,45 +601,11 @@ def test_verify_stage_runs_fix_round_and_gates_merge(tmp_path, monkeypatch, lega
     repo = init_repo(tmp_path)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "verify.db"))
 
-    class ScriptedGateway:
-        def __init__(self):
-            self.calls = 0
-            self.prompts = []
-
-        async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
-            from app.providers import Delta as D
-            from app.providers import ToolCall as TC
-            from app.providers import Usage as U
-
-            self.calls += 1
-            self.prompts.append(messages[-1]["content"])
-            if self.calls == 1:  # spec
-                yield D(text=MINIMAL_SPEC)
-            elif self.calls == 2:  # ai review
-                yield D(text="fine\n\nVERDICT: APPROVED")
-            elif self.calls == 3:  # coder: writes the wrong thing
-                yield TC(
-                    id="w1",
-                    name="write_file",
-                    arguments=json.dumps({"path": "feature.py", "content": "X = 1\n"}),
-                )
-            elif self.calls == 4:
-                yield D(text="done")
-            elif self.calls == 5:  # fix round: create the marker verify wants
-                assert messages[-1]["content"].startswith("=== FIX REQUEST ===")
-                assert "Verification is failing" in messages[-1]["content"]
-                yield TC(
-                    id="w2",
-                    name="write_file",
-                    arguments=json.dumps({"path": "fixed.marker", "content": "ok\n"}),
-                )
-            elif self.calls == 6:
-                yield D(text="fixed by adding the marker")
-            elif self.calls == 7:  # code review
-                yield D(text="diff matches spec\n\nVERDICT: APPROVED")
-            yield U(prompt_tokens=1, completion_tokens=1)
-
-    gateway = ScriptedGateway()
+    gateway = TakeInGW(
+        write_path="feature.py", write_content="X = 1\n",
+        extra_env={"FAKE_CLAUDE_FIX_PATH": "fixed.marker", "FAKE_CLAUDE_FIX_CONTENT": "ok\n"},
+    )
+    log = use_script_fake(tmp_path, monkeypatch, gateway)
     with TestClient(create_app(gateway=gateway)) as client:
         client.patch(
             "/api/v1/settings",
@@ -734,12 +613,14 @@ def test_verify_stage_runs_fix_round_and_gates_merge(tmp_path, monkeypatch, lega
                 "story_poll_interval": 0.05,
                 "project_root": repo,
                 "write_tools_enabled": True,
-                "max_tool_calls": 8,
+                "default_model": "echo/dev",
                 "verify_command": "test -f fixed.marker",
                 "verify_fix_rounds": 2,
             },
         )
-        story = client.post("/api/v1/stories", json={"title": "marker"}).json()
+        story = client.post(
+            "/api/v1/stories", json={"title": "marker", "execution": "headless"}
+        ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
 
         deadline = time.time() + 30
@@ -767,6 +648,12 @@ def test_verify_stage_runs_fix_round_and_gates_merge(tmp_path, monkeypatch, lega
         # fix-round work landed in the worktree
         assert (Path(repo) / ".fubala-worktrees" / story["id"] / "fixed.marker").exists()
 
+        assert cli_prompts(log, "code")
+        fix_prompts = cli_prompts(log, "fix")
+        assert fix_prompts
+        assert fix_prompts[0].startswith("=== FIX REQUEST ===")
+        assert "Verification is failing" in fix_prompts[0]
+
         # code reviewer was told about verification
         assert "PASSED" in gateway.prompts[-1] or "Verification" in gateway.prompts[-1]
 
@@ -783,45 +670,24 @@ def test_merge_gate_blocks_failed_verify(tmp_path, monkeypatch):
     repo = init_repo(tmp_path)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "gate.db"))
 
-    class MinimalGateway:
-        def __init__(self):
-            self.calls = 0
+    gw = TakeInGW(write_path="x.py", write_content="x = 1\n")
+    log = use_script_fake(tmp_path, monkeypatch, gw)
 
-        async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
-            from app.providers import Delta as D
-            from app.providers import Usage as U
-
-            self.calls += 1
-            if self.calls == 1:
-                yield D(text=MINIMAL_SPEC)
-            elif self.calls == 2:
-                yield D(text="VERDICT: APPROVED")
-            elif self.calls == 3:  # coder writes something, verify still fails
-                from app.providers import ToolCall as TC
-
-                yield TC(
-                    id="w1",
-                    name="write_file",
-                    arguments=json.dumps({"path": "x.py", "content": "x = 1\n"}),
-                )
-            elif self.calls == 4:
-                yield D(text="done")
-            elif self.calls == 5:
-                yield D(text="VERDICT: APPROVED")
-            yield U(prompt_tokens=1, completion_tokens=1)
-
-    with TestClient(create_app(gateway=MinimalGateway())) as client:
+    with TestClient(create_app(gateway=gw)) as client:
         client.patch(
             "/api/v1/settings",
             json={
                 "story_poll_interval": 0.05,
                 "project_root": repo,
                 "write_tools_enabled": True,
+                "default_model": "echo/dev",
                 "verify_command": "false",  # always fails
                 "verify_fix_rounds": 0,  # no fix rounds: one attempt only
             },
         )
-        story = client.post("/api/v1/stories", json={"title": "gate"}).json()
+        story = client.post(
+            "/api/v1/stories", json={"title": "gate", "execution": "headless"}
+        ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
 
         deadline = time.time() + 30
@@ -842,14 +708,20 @@ def test_merge_gate_blocks_failed_verify(tmp_path, monkeypatch):
             time.sleep(0.05)
         assert current["status"] == "human_review", current.get("error")
         assert current["verify_result"]["passed"] is False
+        assert cli_prompts(log, "code")
 
         res = client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
         assert res.status_code == 409
         assert "verification failed" in res.json()["detail"]
 
-        # with verification unconfigured the gate is open again
+        # a recorded red verify blocks even with the app command cleared
         client.patch("/api/v1/settings", json={"verify_command": ""})
         res = client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
+        assert res.status_code == 409
+        res = client.post(
+            f"/api/v1/stories/{story['id']}/approve",
+            json={"by": "t", "override_verify": True, "justification": "test"},
+        )
         assert res.status_code == 200 and res.json()["status"] == "done"
 
 
@@ -861,45 +733,24 @@ def test_exit_zero_with_failed_counts_is_not_passed(tmp_path, monkeypatch):
     repo = init_repo(tmp_path)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "mismatch.db"))
 
-    class MinimalGateway:
-        def __init__(self):
-            self.calls = 0
+    gw = TakeInGW(write_path="x.py", write_content="x = 1\n")
+    log = use_script_fake(tmp_path, monkeypatch, gw)
 
-        async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
-            from app.providers import Delta as D
-            from app.providers import Usage as U
-
-            self.calls += 1
-            if self.calls == 1:
-                yield D(text=MINIMAL_SPEC)
-            elif self.calls == 2:
-                yield D(text="VERDICT: APPROVED")
-            elif self.calls == 3:  # coder writes something, verify still fails
-                from app.providers import ToolCall as TC
-
-                yield TC(
-                    id="w1",
-                    name="write_file",
-                    arguments=json.dumps({"path": "x.py", "content": "x = 1\n"}),
-                )
-            elif self.calls == 4:
-                yield D(text="done")
-            elif self.calls == 5:
-                yield D(text="VERDICT: APPROVED")
-            yield U(prompt_tokens=1, completion_tokens=1)
-
-    with TestClient(create_app(gateway=MinimalGateway())) as client:
+    with TestClient(create_app(gateway=gw)) as client:
         client.patch(
             "/api/v1/settings",
             json={
                 "story_poll_interval": 0.05,
                 "project_root": repo,
                 "write_tools_enabled": True,
+                "default_model": "echo/dev",
                 "verify_command": "printf '3 failed, 10 passed in 1.0s\\n'; exit 0",
                 "verify_fix_rounds": 0,  # no fix rounds: one attempt only
             },
         )
-        story = client.post("/api/v1/stories", json={"title": "gate"}).json()
+        story = client.post(
+            "/api/v1/stories", json={"title": "gate", "execution": "headless"}
+        ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
 
         deadline = time.time() + 30
@@ -921,6 +772,7 @@ def test_exit_zero_with_failed_counts_is_not_passed(tmp_path, monkeypatch):
         assert current["status"] == "human_review", current.get("error")
         vr = current["verify_result"]
         assert vr["passed"] is False and vr["exit_code"] == 0
+        assert cli_prompts(log, "code")
         assert "exit 0" in vr["mismatch"] and "3 failed" in vr["mismatch"]
         assert vr["counts"]["totals"]["passed"] == 10
         events = [
@@ -931,9 +783,9 @@ def test_exit_zero_with_failed_counts_is_not_passed(tmp_path, monkeypatch):
 
 
 def test_fix_round_gets_fresh_call_budget(tmp_path, monkeypatch):
-    """AC1: a fix round must start with a full tool-call budget. Round 1
-    spends every one of tools_max_calls calls; the fix round's read_file
-    still returns real content instead of "tool call budget exhausted"."""
+    """A fix round must start with a full call budget: headless maps
+    tools_max_calls to --max-turns, and every CLI session (code and fix) is
+    started with its own copy of it."""
     from fastapi.testclient import TestClient
 
     from app.main import create_app
@@ -941,49 +793,8 @@ def test_fix_round_gets_fresh_call_budget(tmp_path, monkeypatch):
     repo = init_repo(tmp_path)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "budget1.db"))
 
-    class ScriptedGateway:
-        def __init__(self):
-            self.calls = 0
-            self.msgs = []
-
-        async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
-            from app.providers import Delta as D
-            from app.providers import ToolCall as TC
-            from app.providers import Usage as U
-
-            self.calls += 1
-            self.msgs.append(messages)
-            if self.calls == 1:  # spec
-                yield D(text=MINIMAL_SPEC)
-            elif self.calls == 2:  # ai review
-                yield D(text="fine\n\nVERDICT: APPROVED")
-            elif self.calls == 3:  # coder round 1: spend ALL the calls
-                yield TC(
-                    id="w1",
-                    name="write_file",
-                    arguments=json.dumps({"path": "a.py", "content": "a = 1\n"}),
-                )
-                yield TC(
-                    id="w2",
-                    name="write_file",
-                    arguments=json.dumps({"path": "b.py", "content": "b = 2\n"}),
-                )
-            elif self.calls == 4:
-                yield D(text="spent the budget, answering\n")
-            elif self.calls == 5:  # fix round: read a file for real
-                assert messages[-1]["content"].startswith("=== FIX REQUEST ===")
-                yield TC(
-                    id="r1",
-                    name="read_file",
-                    arguments=json.dumps({"path": "README.md"}),
-                )
-            elif self.calls == 6:
-                yield D(text="read it, done\n")
-            elif self.calls == 7:  # code review
-                yield D(text="fine\n\nVERDICT: APPROVED")
-            yield U(prompt_tokens=1, completion_tokens=1)
-
-    gateway = ScriptedGateway()
+    gateway = TakeInGW(write_path="a.py", write_content="a = 1\n")
+    log = use_script_fake(tmp_path, monkeypatch, gateway)
     with TestClient(create_app(gateway=gateway)) as client:
         client.patch(
             "/api/v1/settings",
@@ -991,165 +802,30 @@ def test_fix_round_gets_fresh_call_budget(tmp_path, monkeypatch):
                 "story_poll_interval": 0.05,
                 "project_root": repo,
                 "write_tools_enabled": True,
-                "tools_max_calls": 2,  # round 1 spends both
+                "default_model": "echo/dev",
+                "tools_max_calls": 2,
                 "verify_command": "false",  # always red -> one fix round
                 "verify_fix_rounds": 1,
             },
         )
-        story = client.post("/api/v1/stories", json={"title": "budget"}).json()
+        story = client.post(
+            "/api/v1/stories", json={"title": "budget", "execution": "headless"}
+        ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
 
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            current = client.get(f"/api/v1/stories/{story['id']}").json()
-            if current["status"] in ("human_review", "failed"):
-                break
-            time.sleep(0.05)
+        current = _takein_wait_status(client, story["id"], ("human_review", "failed"))
         assert current["status"] == "human_review", current.get("error")
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
 
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            current = client.get(f"/api/v1/stories/{story['id']}").json()
-            if current["status"] in ("human_review", "failed", "done"):
-                break
-            time.sleep(0.05)
-        assert current["status"] == "human_review", current.get("error")
-
-        # fix round = gateway calls 5 and 6 (the same growing message list);
-        # find it by its FIX REQUEST prompt, not by call index
-        assert gateway.calls >= 6, f"only {gateway.calls} gateway calls"
-        fix_rounds = [
-            m
-            for m in gateway.msgs
-            if any(
-                isinstance(x.get("content"), str)
-                and x["content"].startswith("=== FIX REQUEST ===")
-                for x in m
-            )
-        ]
-        assert fix_rounds, "no fix round ran at all"
-        tool_msgs = [m for m in fix_rounds[-1] if m.get("role") == "tool"]
-        assert tool_msgs, "fix round saw no tool result at all"
-        content = tool_msgs[0]["content"]
-        assert "exhausted" not in content, content
-        assert content.startswith("[tool output"), content
-        # it really read the repo README committed at init
-        assert "# demo" in content
-
-
-def test_fix_round_gets_fresh_time_budget(tmp_path, monkeypatch):
-    """AC2: a fix round must start with a fresh time budget. Round 1 runs
-    against tools_timeout_seconds=2, then a verify command sleeping past it;
-    the fix round's first tool call is not refused with the
-    "tool time budget exhausted" message."""
-    from fastapi.testclient import TestClient
-
-    from app.main import create_app
-
-    repo = init_repo(tmp_path)
-    monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "budget2.db"))
-
-    class ScriptedGateway:
-        def __init__(self):
-            self.calls = 0
-            self.msgs = []
-
-        async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
-            from app.providers import Delta as D
-            from app.providers import ToolCall as TC
-            from app.providers import Usage as U
-
-            self.calls += 1
-            self.msgs.append(messages)
-            if self.calls == 1:  # spec
-                yield D(text=MINIMAL_SPEC)
-            elif self.calls == 2:  # ai review
-                yield D(text="fine\n\nVERDICT: APPROVED")
-            elif self.calls == 3:  # coder round 1: one write inside the budget
-                yield TC(
-                    id="w1",
-                    name="write_file",
-                    arguments=json.dumps({"path": "feature.py", "content": "x = 1\n"}),
-                )
-            elif self.calls == 4:
-                yield D(text="done\n")
-            elif self.calls == 5:  # fix round: one read
-                assert messages[-1]["content"].startswith("=== FIX REQUEST ===")
-                yield TC(
-                    id="r1",
-                    name="read_file",
-                    arguments=json.dumps({"path": "README.md"}),
-                )
-            elif self.calls == 6:
-                yield D(text="read it, done\n")
-            elif self.calls == 7:  # code review
-                yield D(text="fine\n\nVERDICT: APPROVED")
-            yield U(prompt_tokens=1, completion_tokens=1)
-
-    gateway = ScriptedGateway()
-    with TestClient(create_app(gateway=gateway)) as client:
-        # the API validator floors tools_timeout_seconds at 5s; write the
-        # round budget directly so this test stays fast
-        from app.settings_store import save_settings
-
-        save_settings(
-            client.app.state.engine,
-            {
-                "story_poll_interval": 0.05,
-                "project_root": repo,
-                "write_tools_enabled": True,
-                # 2s, not a bare 0.05s: the fresh fix-round budget must
-                # survive xdist CPU jitter between guarded.reset() and the
-                # first tool execution (~10 event-loop/thread hops), while
-                # the verify sleep below must still outlive the ROUND-1
-                # deadline so a missing reset() stays detected. 2s budget
-                # vs 4s sleep leaves >=2s margin on both sides.
-                "tools_timeout_seconds": 2.0,
-                # outlives the round-1 budget AND exits nonzero, so a fix
-                # round really runs after the old deadline has expired
-                "verify_command": "sleep 4; false",
-                "verify_fix_rounds": 1,
-            },
+        current = _takein_wait_status(
+            client, story["id"], ("human_review", "failed", "done")
         )
-        story = client.post("/api/v1/stories", json={"title": "clocks"}).json()
-        client.post(f"/api/v1/stories/{story['id']}/queue")
-
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            current = client.get(f"/api/v1/stories/{story['id']}").json()
-            if current["status"] in ("human_review", "failed"):
-                break
-            time.sleep(0.05)
-        assert current["status"] == "human_review", current.get("error")
-        client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
-
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            current = client.get(f"/api/v1/stories/{story['id']}").json()
-            if current["status"] in ("human_review", "failed", "done"):
-                break
-            time.sleep(0.05)
         assert current["status"] == "human_review", current.get("error")
 
-        # fix round = gateway calls 5 and 6; only its FIRST call is asserted.
-        # Located by its FIX REQUEST prompt, not by call index.
-        assert gateway.calls >= 5, f"only {gateway.calls} gateway calls"
-        fix_rounds = [
-            m
-            for m in gateway.msgs
-            if any(
-                isinstance(x.get("content"), str)
-                and x["content"].startswith("=== FIX REQUEST ===")
-                for x in m
-            )
-        ]
-        assert fix_rounds, "no fix round ran at all"
-        tool_msgs = [m for m in fix_rounds[-1] if m.get("role") == "tool"]
-        assert tool_msgs, "fix round saw no tool result at all"
-        content = tool_msgs[0]["content"]
-        assert "tool time budget exhausted" not in content, content
-        assert content.startswith("[tool output"), content
+        assert cli_calls(log, "code"), "no code round ran"
+        assert cli_calls(log, "fix"), "no fix round ran at all"
+        for row in cli_calls(log, "code") + cli_calls(log, "fix"):
+            assert row["max_turns"] == 2, row
 
 
 def test_red_verify_forces_code_review_rejection(tmp_path, monkeypatch, legacy_review):
@@ -1165,45 +841,24 @@ def test_red_verify_forces_code_review_rejection(tmp_path, monkeypatch, legacy_r
     repo = init_repo(tmp_path)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "gate.db"))
 
-    class MinimalGateway:
-        def __init__(self):
-            self.calls = 0
+    gw = TakeInGW(write_path="x.py", write_content="x = 1\n")
+    log = use_script_fake(tmp_path, monkeypatch, gw)
 
-        async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
-            from app.providers import Delta as D
-            from app.providers import Usage as U
-
-            self.calls += 1
-            if self.calls == 1:
-                yield D(text=MINIMAL_SPEC)
-            elif self.calls == 2:
-                yield D(text="VERDICT: APPROVED")
-            elif self.calls == 3:  # coder writes something, verify still fails
-                from app.providers import ToolCall as TC
-
-                yield TC(
-                    id="w1",
-                    name="write_file",
-                    arguments=json.dumps({"path": "x.py", "content": "x = 1\n"}),
-                )
-            elif self.calls == 4:
-                yield D(text="done")
-            elif self.calls == 5:  # code reviewer approves — but verify is red
-                yield D(text="VERDICT: APPROVED")
-            yield U(prompt_tokens=1, completion_tokens=1)
-
-    with TestClient(create_app(gateway=MinimalGateway())) as client:
+    with TestClient(create_app(gateway=gw)) as client:
         client.patch(
             "/api/v1/settings",
             json={
                 "story_poll_interval": 0.05,
                 "project_root": repo,
                 "write_tools_enabled": True,
+                "default_model": "echo/dev",
                 "verify_command": "false",  # always fails
                 "verify_fix_rounds": 0,  # no fix rounds: one attempt only
             },
         )
-        story = client.post("/api/v1/stories", json={"title": "gate"}).json()
+        story = client.post(
+            "/api/v1/stories", json={"title": "gate", "execution": "headless"}
+        ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
 
         deadline = time.time() + 30
@@ -1225,6 +880,7 @@ def test_red_verify_forces_code_review_rejection(tmp_path, monkeypatch, legacy_r
         # red verify + "VERDICT: APPROVED" must arrive rejected, never approved
         assert current["status"] == "human_review", current.get("error")
         assert current["verify_result"]["passed"] is False
+        assert cli_prompts(log, "code")
         assert current["ai_verdict"] == "rejected"
         assert current["ai_verdict"] != "approved"
 
@@ -1258,39 +914,35 @@ def test_missing_verdict_twice_rejects_at_human_gate(tmp_path, monkeypatch, lega
     from fastapi.testclient import TestClient
 
     from app.main import create_app
-    from app.providers import ToolCall
-
     repo = init_repo(tmp_path)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "noverdict_a.db"))
 
     narration = "The change is small and readable.|No obvious defects spotted."
 
-    class MinimalGateway:
+    class NoVerdictGW(TakeInGW):
+        """Every code review reply (and its retry) carries no verdict."""
+
         def __init__(self):
-            self.calls = 0
+            super().__init__(write_path="x.py", write_content="x = 1\n")
+            self.review_calls = 0
 
         async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
             from app.providers import Delta as D
             from app.providers import Usage as U
 
-            self.calls += 1
-            if self.calls == 1:
-                yield D(text=MINIMAL_SPEC)
-            elif self.calls == 2:
-                yield D(text="VERDICT: APPROVED")
-            elif self.calls == 3:  # coder writes something so the diff is real
-                yield ToolCall(
-                    id="w1",
-                    name="write_file",
-                    arguments=json.dumps({"path": "x.py", "content": "x = 1\n"}),
-                )
-            elif self.calls == 4:
-                yield D(text="done")
-            else:  # 5 = review, 6 = retry: both verdict-less
+            if any("=== CODE REVIEW REQUEST" in (m.get("content") or "") for m in messages):
+                self.review_calls += 1
                 yield D(text=narration)
-            yield U(prompt_tokens=1, completion_tokens=1)
+                yield U(prompt_tokens=1, completion_tokens=1)
+                return
+            async for ev in super().stream_chat(
+                model=model, messages=messages, tools=tools,
+                max_output_tokens=max_output_tokens,
+            ):
+                yield ev
 
-    gw = MinimalGateway()
+    gw = NoVerdictGW()
+    log = use_script_fake(tmp_path, monkeypatch, gw)
     with TestClient(create_app(gateway=gw)) as client:
         client.patch(
             "/api/v1/settings",
@@ -1298,9 +950,12 @@ def test_missing_verdict_twice_rejects_at_human_gate(tmp_path, monkeypatch, lega
                 "story_poll_interval": 0.05,
                 "project_root": repo,
                 "write_tools_enabled": True,
+                "default_model": "echo/dev",
             },
         )
-        story = client.post("/api/v1/stories", json={"title": "gate"}).json()
+        story = client.post(
+            "/api/v1/stories", json={"title": "gate", "execution": "headless"}
+        ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
 
         deadline = time.time() + 30
@@ -1324,7 +979,8 @@ def test_missing_verdict_twice_rejects_at_human_gate(tmp_path, monkeypatch, lega
         assert current["ai_verdict"] == "rejected", current
         assert current["ai_verdict"] != "approved"
         # exactly one corrective retry, never more
-        assert gw.calls == 6, f"expected 6 gateway calls, got {gw.calls}"
+        assert gw.review_calls == 2, f"expected 2 code review calls, got {gw.review_calls}"
+        assert cli_prompts(log, "code")
 
         detail = client.get(f"/api/v1/stories/{story['id']}").json()
         notes = [
@@ -1347,40 +1003,40 @@ def test_missing_verdict_retry_recovers_approval(tmp_path, monkeypatch, legacy_r
     from fastapi.testclient import TestClient
 
     from app.main import create_app
-    from app.providers import ToolCall
-
     repo = init_repo(tmp_path)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "noverdict_b.db"))
 
-    class MinimalGateway:
+    class RecoverGW(TakeInGW):
+        """The first code review has no verdict; the corrective retry approves."""
+
         def __init__(self):
-            self.calls: list[dict] = []
+            super().__init__(write_path="x.py", write_content="x = 1\n")
+            self.seen: list[dict] = []
 
         async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
             from app.providers import Delta as D
             from app.providers import Usage as U
 
-            self.calls.append({"model": model, "messages": messages})
-            n = len(self.calls)
-            if n == 1:
-                yield D(text=MINIMAL_SPEC)
-            elif n == 2:
-                yield D(text="VERDICT: APPROVED")
-            elif n == 3:
-                yield ToolCall(
-                    id="w1",
-                    name="write_file",
-                    arguments=json.dumps({"path": "x.py", "content": "x = 1\n"}),
+            self.seen.append({"model": model, "messages": messages})
+            if any("=== CODE REVIEW REQUEST" in (m.get("content") or "") for m in messages):
+                n_review = sum(
+                    1 for c in self.seen
+                    if "=== CODE REVIEW REQUEST" in (c["messages"][1].get("content") or "")
                 )
-            elif n == 4:
-                yield D(text="done")
-            elif n == 5:  # first review: narration only, no verdict
-                yield D(text="Looks fine overall.|No comments.")
-            else:  # retry: verdict recovered
-                yield D(text="VERDICT: APPROVED")
-            yield U(prompt_tokens=1, completion_tokens=1)
+                yield D(
+                    text="Looks fine overall.|No comments." if n_review == 1
+                    else "VERDICT: APPROVED"
+                )
+                yield U(prompt_tokens=1, completion_tokens=1)
+                return
+            async for ev in super().stream_chat(
+                model=model, messages=messages, tools=tools,
+                max_output_tokens=max_output_tokens,
+            ):
+                yield ev
 
-    gw = MinimalGateway()
+    gw = RecoverGW()
+    log = use_script_fake(tmp_path, monkeypatch, gw)
     with TestClient(create_app(gateway=gw)) as client:
         client.patch(
             "/api/v1/settings",
@@ -1388,9 +1044,12 @@ def test_missing_verdict_retry_recovers_approval(tmp_path, monkeypatch, legacy_r
                 "story_poll_interval": 0.05,
                 "project_root": repo,
                 "write_tools_enabled": True,
+                "default_model": "echo/dev",
             },
         )
-        story = client.post("/api/v1/stories", json={"title": "gate"}).json()
+        story = client.post(
+            "/api/v1/stories", json={"title": "gate", "execution": "headless"}
+        ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
 
         deadline = time.time() + 30
@@ -1411,10 +1070,11 @@ def test_missing_verdict_retry_recovers_approval(tmp_path, monkeypatch, legacy_r
 
         assert current["status"] == "human_review", current.get("error")
         assert current["ai_verdict"] == "approved", current
+        assert cli_prompts(log, "code")
 
         review_calls = [
             c
-            for c in gw.calls
+            for c in gw.seen
             if "=== CODE REVIEW REQUEST" in c["messages"][1]["content"]
         ]
         assert len(review_calls) == 2, f"expected 2 review calls, got {len(review_calls)}"
@@ -1429,50 +1089,6 @@ def test_missing_verdict_retry_recovers_approval(tmp_path, monkeypatch, legacy_r
         assert "## Retry after missing verdict" in (current["ai_review"] or "")
 
 
-def test_worktree_inside_project_root_and_trusted(tmp_path):
-    """AC1+AC2 (fubala-prompts/003): the worktree lives inside the project
-    root, .fubala-worktrees is locally excluded from git status, and the
-    coder sandbox (ask mode) writes into the worktree without a permission
-    prompt — while writes outside worktree+root stay refused (AC3)."""
-    import asyncio
-
-    from app.guardrails import GuardedExecutor, ToolPolicy
-
-    repo = init_repo(tmp_path)
-    wt, base, _ = workspaces.create(repo, "s1")
-    assert str(wt).startswith(str(repo)), "worktree must live inside the project"
-    exclude = (Path(repo) / ".git" / "info" / "exclude").read_text()
-    assert ".fubala-worktrees" in exclude
-    status = subprocess.run(
-        ["git", "-C", repo, "status", "--porcelain"], capture_output=True, text=True
-    ).stdout
-    assert ".fubala-worktrees" not in status, "worktrees must not pollute git status"
-
-    policy = ToolPolicy(write_tools_enabled=True, permission_mode="ask")
-    box = ToolBox(
-        engine=None, project_root=str(wt), workspace=str(wt),
-        allow_commands=policy.allowed_commands, extra_roots=[repo], writable=True,
-    )
-    guarded = GuardedExecutor(box, policy)
-
-    async def call(name, args):
-        return await guarded(name, json.dumps(args))
-
-    inside = asyncio.run(call("write_file", {"path": "feature.py", "content": "x = 1\n"}))
-    assert "wrote" in inside, f"worktree write refused in ask mode: {inside}"
-    assert (wt / "feature.py").read_text() == "x = 1\n"
-    diff = workspaces.diff(repo, "s1", base)
-    assert "feature.py" in diff  # non-empty worktree-vs-base diff (AC2)
-
-    outside = tmp_path / "elsewhere"
-    outside.mkdir()
-    denied = asyncio.run(call(
-        "write_file", {"path": str(outside / "evil.py"), "content": "x"}
-    ))
-    assert "denied" in denied or "escapes" in denied  # jail intact (AC3)
-    assert not (outside / "evil.py").exists()
-
-    workspaces.discard(repo, "s1")
 
 
 def test_retry_with_legacy_worktree_rebuilds_in_root(tmp_path):
@@ -1507,7 +1123,10 @@ def test_retry_with_legacy_worktree_rebuilds_in_root(tmp_path):
     # stale branch only (worktree removed, branch left behind)
     workspaces.discard(repo, "old1")
     subprocess.run(
-        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-C", repo, "branch", "fubala/old1", "HEAD"],
+        [
+            "git", "-c", "user.name=t", "-c", "user.email=t@t",
+            "-C", repo, "branch", "fubala/old1", "HEAD",
+        ],
         check=True, capture_output=True,
     )
     wt2, base2, created2 = workspaces.create(repo, "old1")
@@ -1524,36 +1143,17 @@ def test_deleting_a_story_cleans_its_worktree(tmp_path, monkeypatch):
     repo = init_repo(tmp_path)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "del.db"))
 
-    class GW:
-        def __init__(self):
-            self.calls = 0
+    gw = TakeInGW(write_path="t.py", write_content="t = 1\n")
+    log = use_script_fake(tmp_path, monkeypatch, gw)
 
-        async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
-            from app.providers import Delta as D
-            from app.providers import Usage as U
-
-            self.calls += 1
-            if self.calls == 1:
-                yield D(text=MINIMAL_SPEC)
-            elif self.calls == 2:
-                yield D(text="VERDICT: APPROVED")
-            elif self.calls == 3:
-                from app.providers import ToolCall as TC
-
-                yield TC(id="w", name="write_file",
-                         arguments=json.dumps({"path": "t.py", "content": "t = 1\n"}))
-            elif self.calls == 4:
-                yield D(text="done")
-            elif self.calls == 5:
-                yield D(text="VERDICT: APPROVED")
-            yield U(prompt_tokens=1, completion_tokens=1)
-
-    with TestClient(create_app(gateway=GW())) as client:
+    with TestClient(create_app(gateway=gw)) as client:
         client.patch("/api/v1/settings", json={
             "story_poll_interval": 0.05, "project_root": repo,
-            "write_tools_enabled": True,
+            "write_tools_enabled": True, "default_model": "echo/dev",
         })
-        story = client.post("/api/v1/stories", json={"title": "cleanup"}).json()
+        story = client.post(
+            "/api/v1/stories", json={"title": "cleanup", "execution": "headless"}
+        ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
         deadline = time.time() + 30
         while time.time() < deadline:
@@ -1574,6 +1174,7 @@ def test_deleting_a_story_cleans_its_worktree(tmp_path, monkeypatch):
         assert cur["status"] == "human_review", cur.get("error")
         wt = Path(repo) / ".fubala-worktrees" / story["id"]
         assert wt.exists()
+        assert cli_prompts(log, "code")
 
         res = client.delete(f"/api/v1/stories/{story['id']}")
         assert res.status_code == 204
@@ -1592,36 +1193,13 @@ def test_stale_base_ref_never_leaks_merged_main_into_diff(tmp_path, monkeypatch)
     repo = init_repo(tmp_path)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "stale.db"))
 
-    class GW:
-        """Marker-dispatched fake: the reply is chosen by the phase the
-        conversation is in, never by call count, so poller timing (reject →
-        retry / "no changes" requeue interleaving) cannot shift the cycle and
-        hand spec text to a coder round. Stateless per prompt: a requeue
-        re-sends `=== CODE REQUEST ===` and the coder writes feature.py again.
-        """
-
-        async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
-            from app.providers import Delta as D
-            from app.providers import ToolCall as TC
-            from app.providers import Usage as U
-
-            phase = phase_of(messages)
-            last = messages[-1].get("content") if messages else None
-            if phase == "=== SPEC REQUEST ===":
-                yield D(text=MINIMAL_SPEC)
-            elif phase in ("=== AI REVIEW REQUEST ===", "=== CODE REVIEW REQUEST ==="):
-                yield D(text="VERDICT: APPROVED")
-            elif phase == "=== CODE REQUEST ===":
-                if isinstance(last, str) and last.startswith("=== CODE REQUEST ==="):
-                    # fresh coder round: write the feature
-                    yield TC(id="w", name="write_file",
-                             arguments=json.dumps({"path": "feature.py", "content": "X = 1\n"}))
-                else:
-                    # tool-result round: wrap up the round
-                    yield D(text="done")
-            else:
-                yield D(text="done")
-            yield U(prompt_tokens=1, completion_tokens=1)
+    # RETRY_CONTENT equals WRITE_CONTENT: the rebuilt worktree's reject-retry
+    # round still produces feature.py
+    gw = TakeInGW(
+        write_path="feature.py", write_content="X = 1\n",
+        extra_env={"FAKE_CLAUDE_RETRY_CONTENT": "X = 1\n"},
+    )
+    log = use_script_fake(tmp_path, monkeypatch, gw)
 
     def wait_status(client, sid, want, timeout=30.0):
         deadline = time.time() + timeout
@@ -1631,14 +1209,18 @@ def test_stale_base_ref_never_leaks_merged_main_into_diff(tmp_path, monkeypatch)
             if cur["status"] in want:
                 return cur
             time.sleep(0.05)
-        pytest.fail(f"never reached {want}; last: {cur and cur['status']} {cur and cur.get('error')}")
+        pytest.fail(
+            f"never reached {want}; last: {cur and cur['status']} {cur and cur.get('error')}"
+        )
 
-    with TestClient(create_app(gateway=GW())) as client:
+    with TestClient(create_app(gateway=gw)) as client:
         client.patch("/api/v1/settings", json={
             "story_poll_interval": 0.05, "project_root": repo,
-            "write_tools_enabled": True,
+            "write_tools_enabled": True, "default_model": "echo/dev",
         })
-        sid = client.post("/api/v1/stories", json={"title": "feature"}).json()["id"]
+        sid = client.post(
+            "/api/v1/stories", json={"title": "feature", "execution": "headless"}
+        ).json()["id"]
         client.post(f"/api/v1/stories/{sid}/queue")
         wait_status(client, sid, ("human_review", "failed"))
         client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
@@ -1668,6 +1250,7 @@ def test_stale_base_ref_never_leaks_merged_main_into_diff(tmp_path, monkeypatch)
             "already-merged main commits leaked into the story's code_diff"
         )
         assert "feature.py" in diff, "the coder's own work must be the diff"
+        assert cli_prompts(log, "code")
 
 
 def test_project_verify_command_overrides_app_default(tmp_path, monkeypatch):
@@ -1680,33 +1263,13 @@ def test_project_verify_command_overrides_app_default(tmp_path, monkeypatch):
     repo = init_repo(tmp_path)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "pv.db"))
 
-    class GW:
-        def __init__(self):
-            self.calls = 0
+    gw = TakeInGW(write_path="m.py", write_content="m = 1\n")
+    log = use_script_fake(tmp_path, monkeypatch, gw)
 
-        async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
-            from app.providers import Delta as D
-            from app.providers import ToolCall as TC
-            from app.providers import Usage as U
-
-            self.calls += 1
-            if self.calls == 1:
-                yield D(text=MINIMAL_SPEC)
-            elif self.calls == 2:
-                yield D(text="VERDICT: APPROVED")
-            elif self.calls == 3:
-                yield TC(id="w", name="write_file",
-                         arguments=json.dumps({"path": "m.py", "content": "m = 1\n"}))
-            elif self.calls == 4:
-                yield D(text="done")
-            else:
-                yield D(text="VERDICT: APPROVED")
-            yield U(prompt_tokens=1, completion_tokens=1)
-
-    with TestClient(create_app(gateway=GW())) as client:
+    with TestClient(create_app(gateway=gw)) as client:
         client.patch("/api/v1/settings", json={
             "story_poll_interval": 0.05, "project_root": repo,
-            "write_tools_enabled": True,
+            "write_tools_enabled": True, "default_model": "echo/dev",
             # app-wide verify would never pass; the project's must be used
             "verify_command": "false",
         })
@@ -1715,7 +1278,7 @@ def test_project_verify_command_overrides_app_default(tmp_path, monkeypatch):
             "verify_command": "test -f m.py",
         }).json()
         story = client.post("/api/v1/stories", json={
-            "title": "marker", "project_id": proj["id"],
+            "title": "marker", "project_id": proj["id"], "execution": "headless",
         }).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
         deadline = time.time() + 30
@@ -1734,6 +1297,74 @@ def test_project_verify_command_overrides_app_default(tmp_path, monkeypatch):
         assert cur["status"] == "human_review", cur.get("error")
         v = cur["verify_result"]
         assert v["passed"] is True and v["command"] == "test -f m.py"
+        assert cli_prompts(log, "code")
+
+
+def _run_to_execution(client, sid):
+    client.post(f"/api/v1/stories/{sid}/queue")
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        cur = client.get(f"/api/v1/stories/{sid}").json()
+        if cur["status"] in ("human_review", "failed"):
+            break
+        time.sleep(0.05)
+    client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        cur = client.get(f"/api/v1/stories/{sid}").json()
+        if cur["status"] in ("human_review", "failed", "done"):
+            break
+        time.sleep(0.05)
+    return cur
+
+
+def test_project_story_executes_in_project_root_without_global_root(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+
+    repo = init_repo(tmp_path)
+    monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "nr.db"))
+    gw = TakeInGW(write_path="m.py", write_content="m = 1\n")
+    use_script_fake(tmp_path, monkeypatch, gw)
+
+    with TestClient(create_app(gateway=gw)) as client:
+        client.patch("/api/v1/settings", json={
+            "story_poll_interval": 0.05, "project_root": "",
+            "write_tools_enabled": True, "default_model": "echo/dev",
+        })
+        proj = client.post("/api/v1/projects", json={"name": "p", "root": repo}).json()
+        story = client.post("/api/v1/stories", json={
+            "title": "marker", "project_id": proj["id"], "execution": "headless",
+        }).json()
+        cur = _run_to_execution(client, story["id"])
+        assert cur["status"] == "human_review", cur.get("error")
+        assert "no project root configured" not in (cur.get("error") or "")
+        assert cur["base_ref"]
+
+
+def test_projectless_story_without_global_root_fails_clearly(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+
+    monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "nr2.db"))
+    gw = TakeInGW(write_path="m.py", write_content="m = 1\n")
+    use_script_fake(tmp_path, monkeypatch, gw)
+
+    with TestClient(create_app(gateway=gw)) as client:
+        client.patch("/api/v1/settings", json={
+            "story_poll_interval": 0.05, "project_root": "",
+            "write_tools_enabled": True, "default_model": "echo/dev",
+        })
+        story = client.post("/api/v1/stories", json={
+            "title": "marker", "execution": "headless",
+        }).json()
+        cur = _run_to_execution(client, story["id"])
+        assert cur["status"] == "failed"
+        assert "no project root configured — set one in Settings → Application" in (
+            json.dumps(cur, ensure_ascii=False)
+        )
 
 
 def test_commit_never_lands_in_main_checkout(tmp_path):
@@ -1762,27 +1393,14 @@ def test_commit_never_lands_in_main_checkout(tmp_path):
     assert "ghost" not in log, "no story commit may land on the main branch"
 
 
-def test_run_command_cannot_escape_with_C():
-    from app.guardrails import ToolPolicy
-    from app.agent_tools import ToolBox
-
-    policy = ToolPolicy(write_tools_enabled=True, permission_mode="strict")
-    box = ToolBox(engine=None, project_root="/tmp/zzz-not-a-real-root-x",
-                  workspace="/tmp/zzz-not-a-real-root-x",
-                  allow_commands=("git",), skip_permissions=True, writable=True)
-    denied = box.execute("run_command", json.dumps(
-        {"command": "git -C / status --short"}))
-    assert "outside the workspace" in denied
 
 
 def test_cancel_aborts_inflight_coder_run(tmp_path, monkeypatch):
-    """POST /cancel while the coder is executing must: kill the pipeline task
-    (the code-review gateway call never fires), PRESERVE the worktree and
-    branch (a cancelled story's partial work stays inspectable on
-    fubala/<story_id>), and land the story in failed with error
-    "cancelled by <by>" — after which it is editable and requeueable."""
-    import asyncio
-
+    """POST /cancel while the coder is executing must: kill the parked fake
+    CLI (its pid is gone), PRESERVE the worktree and branch (a cancelled
+    story's partial work stays inspectable on fubala/<story_id>), and land
+    the story in failed with error "cancelled by <by>" — after which it is
+    editable and requeueable."""
     from fastapi.testclient import TestClient
 
     from app.main import create_app
@@ -1790,53 +1408,12 @@ def test_cancel_aborts_inflight_coder_run(tmp_path, monkeypatch):
     repo = init_repo(tmp_path)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "cancel.db"))
 
-    class SlowGateway:
-        """Marker-dispatched like GW above (no call-count dispatch — that is
-        what made it load-sensitive), but the coder round parks until the
-        test cancels it. `parked` (a threading.Event: the app runs on the
-        TestClient's event-loop thread, the test body on the pytest thread,
-        so an asyncio.Event could never be awaited from here) is set right
-        before the park await, so the test knows the round is truly in
-        flight. The park only exits on cancellation (CancelledError) or the
-        30 s runaway cap — never on a timing guess. `calls` is still counted
-        only for the "code review never fired" assertion."""
-
-        def __init__(self):
-            self.calls = 0
-            self.parked = threading.Event()
-
-        async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
-            from app.providers import Delta as D
-            from app.providers import ToolCall as TC
-            from app.providers import Usage as U
-
-            self.calls += 1
-            phase = phase_of(messages)
-            last = messages[-1].get("content") if messages else None
-            if phase == "=== SPEC REQUEST ===":
-                yield D(text=MINIMAL_SPEC)
-            elif phase == "=== AI REVIEW REQUEST ===":
-                yield D(text="fine\n\nVERDICT: APPROVED")
-            elif phase == "=== CODE REVIEW REQUEST ===":
-                yield D(text="good\n\nVERDICT: APPROVED")  # must never be reached
-            elif phase == "=== CODE REQUEST ===":
-                if isinstance(last, str) and last.startswith("=== CODE REQUEST ==="):
-                    # park mid-flight so we can cancel; signal *before*
-                    # awaiting so the cancel can never race ahead of the park
-                    self.parked.set()
-                    await asyncio.sleep(30)
-                    yield TC(
-                        id="w1",
-                        name="write_file",
-                        arguments=json.dumps({"path": "slow.py", "content": "X = 1\n"}),
-                    )
-                else:
-                    self.parked.set()
-                    await asyncio.sleep(30)
-                    yield D(text="wrote slow.py")
-            yield U(prompt_tokens=1, completion_tokens=1)
-
-    gateway = SlowGateway()
+    marker = tmp_path / "parked.pid"
+    gateway = TakeInGW(
+        write_path="",
+        extra_env={"FAKE_CLAUDE_PARK_ON": "code", "FAKE_CLAUDE_PARK_MARKER": str(marker)},
+    )
+    log = use_script_fake(tmp_path, monkeypatch, gateway)
     with TestClient(create_app(gateway=gateway)) as client:
         client.patch(
             "/api/v1/settings",
@@ -1845,9 +1422,12 @@ def test_cancel_aborts_inflight_coder_run(tmp_path, monkeypatch):
                 "project_root": repo,
                 "write_tools_enabled": True,
                 "max_tool_calls": 8,
+                "default_model": "echo/dev",
             },
         )
-        story = client.post("/api/v1/stories", json={"title": "slow"}).json()
+        story = client.post(
+            "/api/v1/stories", json={"title": "slow", "execution": "headless"}
+        ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
 
         deadline = time.time() + 30
@@ -1857,21 +1437,11 @@ def test_cancel_aborts_inflight_coder_run(tmp_path, monkeypatch):
                 break
             time.sleep(0.05)
         assert current["status"] == "human_review", current.get("error")
-
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
-        # wait for the coder to actually be in flight (worktree created)
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            current = client.get(f"/api/v1/stories/{story['id']}").json()
-            wt = Path(repo) / ".fubala-worktrees" / story["id"]
-            if current["status"] == "executing" and wt.exists():
-                break
-            time.sleep(0.05)
-        assert current["status"] == "executing", current.get("error")
 
-        # the coder round is genuinely parked inside the gateway call now —
-        # cancel before this and the pipeline may still be between rounds.
-        assert gateway.parked.wait(timeout=30), "coder round never parked"
+        # the fake CLI is genuinely parked now (it wrote its pid) — cancel
+        # before this and the pipeline may still be between rounds.
+        pid = wait_for_park(marker)
 
         res = client.post(f"/api/v1/stories/{story['id']}/cancel", json={"by": "t"})
         assert res.status_code == 200, res.text
@@ -1880,6 +1450,9 @@ def test_cancel_aborts_inflight_coder_run(tmp_path, monkeypatch):
         assert cancelled["error"] == "cancelled by t"
         # the response names the branch the work survives on
         assert cancelled["branch"] == f"fubala/{story['id']}"
+
+        # the parked fake dies with the story
+        wait_pid_gone(pid)
 
         # the worktree is PRESERVED (nothing was written yet, so the wip
         # commit is skipped — but the worktree and branch must survive)
@@ -1903,15 +1476,15 @@ def test_cancel_aborts_inflight_coder_run(tmp_path, monkeypatch):
         )
 
         # the dying task cannot resurrect the story
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            time.sleep(0.1)
         current = client.get(f"/api/v1/stories/{story['id']}").json()
         assert current["status"] == "failed"
         assert current["error"] == "cancelled by t"
 
         # code review never fired: the pipeline died at the coder stage
-        assert gateway.calls <= 4, gateway.calls
+        assert not any(
+            p.startswith("=== CODE REVIEW REQUEST") for p in gateway.prompts
+        ), gateway.prompts
+        assert len(cli_calls(log, "code")) == 1
 
         # a cancelled story is editable again...
         assert (
@@ -1933,20 +1506,6 @@ from fastapi.testclient import TestClient  # noqa: E402
 from app.main import create_app  # noqa: E402
 
 
-def _takein_wait_status(client, sid, want, timeout=30.0):  # noqa: ANN001
-    """Poll GET /stories/{id} until it reaches one of `want` statuses."""
-    deadline = time.time() + timeout
-    cur = None
-    while time.time() < deadline:
-        cur = client.get(f"/api/v1/stories/{sid}").json()
-        if cur["status"] in want:
-            return cur
-        time.sleep(0.05)
-    pytest.fail(
-        f"never reached {want}; last: {cur and cur['status']} {cur and cur.get('error')}"
-    )
-
-
 def _takein_commit(repo: str, msg: str) -> None:
     subprocess.run(["git", "-C", repo, "add", "-A"], check=True, capture_output=True)
     subprocess.run(
@@ -1954,90 +1513,6 @@ def _takein_commit(repo: str, msg: str) -> None:
          "commit", "-qm", msg],
         check=True, capture_output=True,
     )
-
-
-class TakeInGW:
-    """Fake gateway for the stale-base (take-in-main) scenarios.
-
-    Routes by prompt marker (spec / ai review / coder / merge-conflict
-    resolution / fix / code review) instead of a call counter, because a
-    rejected story's rerun interleaves those phases unpredictably. Every user
-    prompt is recorded in `self.prompts` so tests can assert exactly what the
-    coder was asked to resolve, and every coder round writes the same file —
-    which is what a retried story whose work is already committed does.
-    """
-
-    def __init__(
-        self,
-        write_path: str = "feature.py",
-        write_content: str = "X = 1\n",
-        rewrite_content: str | None = None,
-    ):
-        self.write_path = write_path
-        self.write_content = write_content
-        # what a RERUN's coder round writes into the same file: None keeps
-        # every round byte-identical (the trivial case); a different string
-        # is what a real retried story does — the worktree then holds an
-        # uncommitted change over a file main also touched
-        self.rewrite_content = rewrite_content
-        self.calls = 0
-        self.prompts: list[str] = []
-
-    async def stream_chat(
-        self, *, model, messages, tools=None, max_output_tokens=None
-    ):
-        from app.providers import Delta as D
-        from app.providers import ToolCall as TC
-        from app.providers import Usage as U
-
-        self.calls += 1
-        self.prompts.append(prompt := (messages[-1].get("content") or ""))
-        if prompt.startswith("=== CODE REQUEST ==="):
-            seen = sum(1 for p in self.prompts if p.startswith("=== CODE REQUEST ==="))
-            content = (
-                self.write_content
-                if seen == 1 or self.rewrite_content is None
-                else self.rewrite_content
-            )
-            yield TC(
-                id="w",
-                name="write_file",
-                arguments=json.dumps(
-                    {"path": self.write_path, "content": content}
-                ),
-            )
-        elif prompt.startswith("=== MERGE CONFLICT RESOLUTION REQUEST ==="):
-            # a "resolution" that resolves nothing: markers stay in place
-            yield D(text="I could not resolve these conflicts")
-        elif prompt.startswith("=== FIX REQUEST ==="):
-            yield D(text="cannot fix it")
-        elif prompt.startswith(("=== CODE REVIEW REQUEST", "=== AI REVIEW REQUEST")):
-            yield D(text="VERDICT: APPROVED")
-        elif prompt.startswith("=== SPEC REQUEST"):
-            yield D(text=MINIMAL_SPEC)
-        else:
-            yield D(text="ack")
-        yield U(prompt_tokens=1, completion_tokens=1)
-
-
-def _takein_story_to_review_gate(client, repo, title, verify_command):  # noqa: ANN001
-    """Queue → spec → human review → approve → first coder round → human
-    review. The story returns with its worktree based on the repo's current
-    HEAD and its work committed on the story branch."""
-    client.patch("/api/v1/settings", json={
-        "story_poll_interval": 0.05,
-        "project_root": repo,
-        "write_tools_enabled": True,
-        "verify_command": verify_command,
-    })
-    sid = client.post("/api/v1/stories", json={"title": title}).json()["id"]
-    client.post(f"/api/v1/stories/{sid}/queue")
-    cur = _takein_wait_status(client, sid, ("human_review", "failed"))
-    assert cur["status"] == "human_review", cur.get("error")
-    client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
-    cur = _takein_wait_status(client, sid, ("human_review", "failed", "done"))
-    assert cur["status"] == "human_review", cur.get("error")
-    return sid
 
 
 def test_take_in_main_verify_sees_merged_main_breaking_change(tmp_path, monkeypatch):
@@ -2058,11 +1533,13 @@ def test_take_in_main_verify_sees_merged_main_breaking_change(tmp_path, monkeypa
         # story before verify ever runs — that is not what this test probes
         rewrite_content="from calc import add\n\nTOTAL = add(1, 2)  # rerun\n",
     )
+    log = use_script_fake(tmp_path, monkeypatch, gw)
     with TestClient(create_app(gateway=gw)) as client:
         # verify runs the story's own code, which calls calc.add
         sid = _takein_story_to_review_gate(
             client, repo, "stale base", verify_command="python3 caller.py"
         )
+        assert cli_prompts(log, "code"), "no code round reached the fake CLI"
 
         # main@B renames the function the story's code calls
         (Path(repo) / "calc.py").write_text("def sum_up(a, b):\n    return a + b\n")
@@ -2095,10 +1572,12 @@ def test_take_in_main_identical_rerun_parks_before_verify(tmp_path, monkeypatch)
         write_content="from calc import add\n\nTOTAL = add(1, 2)\n",
         rewrite_content=None,
     )
+    log = use_script_fake(tmp_path, monkeypatch, gw)
     with TestClient(create_app(gateway=gw)) as client:
         sid = _takein_story_to_review_gate(
             client, repo, "identical rerun", verify_command="python3 caller.py"
         )
+        assert cli_prompts(log, "code"), "no code round reached the fake CLI"
 
         (Path(repo) / "calc.py").write_text("def sum_up(a, b):\n    return a + b\n")
         _takein_commit(repo, "rename add -> sum_up")
@@ -2133,6 +1612,7 @@ def test_take_in_main_unrelated_main_file_is_present_and_diff_stays_clean(
         # before verify ever runs (that is AC1's behaviour, not this test's)
         rewrite_content="X = 2  # rerun\n",
     )
+    log = use_script_fake(tmp_path, monkeypatch, gw)
     with TestClient(create_app(gateway=gw)) as client:
         sid = _takein_story_to_review_gate(
             client,
@@ -2140,6 +1620,7 @@ def test_take_in_main_unrelated_main_file_is_present_and_diff_stays_clean(
             "stale base",
             verify_command="test -f unrelated_from_main.txt",
         )
+        assert cli_prompts(log, "code"), "no code round reached the fake CLI"
 
         (Path(repo) / "unrelated_from_main.txt").write_text("main moved on\n")
         _takein_commit(repo, "unrelated main progress")
@@ -2162,62 +1643,6 @@ def test_take_in_main_unrelated_main_file_is_present_and_diff_stays_clean(
         assert "unrelated_from_main" not in diff, (
             "main's own progress leaked into the story's code_diff"
         )
-
-
-class NoOpRetryGW(TakeInGW):
-    """Every coder round writes byte-identical content, so a post-reject
-    rerun commits nothing: the definition of a silently-ignored no-op."""
-
-    def __init__(self):
-        super().__init__(write_path="feature.py", write_content="X = 1\n")
-
-
-class RecoveringRetryGW(TakeInGW):
-    """The first coder round writes the file; the post-reject retry is the
-    ONLY round that writes new content, so the rerun lands exactly one new
-    commit."""
-
-    def __init__(self):
-        super().__init__(
-            write_path="feature.py",
-            write_content="X = 1\n",
-            rewrite_content="X = 2  # addressed the reject\n",
-        )
-
-
-class ReasonedRetryGW(TakeInGW):
-    """A retry round that reacts to the human's reasons with real code."""
-
-    def __init__(self):
-        super().__init__(write_path="feature.py", write_content="X = 1\n")
-        self.retry_writes = 0
-
-    async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
-        from app.providers import Delta as D
-        from app.providers import ToolCall as TC
-        from app.providers import Usage as U
-
-        prompt = (messages[-1].get("content") or "")
-        if prompt.startswith("=== CODE REJECT RETRY ==="):
-            self.calls += 1
-            self.prompts.append(prompt)
-            self.retry_writes += 1
-            yield TC(
-                id="rw",
-                name="write_file",
-                arguments=json.dumps(
-                    {"path": self.write_path, "content": "X = 3  # retry\n"}
-                ),
-            )
-            yield U(prompt_tokens=1, completion_tokens=1)
-            return
-        async for event in super().stream_chat(
-            model=model,
-            messages=messages,
-            tools=tools,
-            max_output_tokens=max_output_tokens,
-        ):
-            yield event
 
 
 def _code_reject_notes(client, sid):
@@ -2256,6 +1681,7 @@ def test_code_reject_noop_round_is_never_reviewed(tmp_path, monkeypatch):
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "crnoop1.db"))
 
     gw = NoOpRetryGW()
+    log = use_script_fake(tmp_path, monkeypatch, gw)
     with TestClient(create_app(gateway=gw)) as client:
         sid = _takein_story_to_review_gate(
             client, repo, "no-op reject", verify_command=""
@@ -2263,6 +1689,8 @@ def test_code_reject_noop_round_is_never_reviewed(tmp_path, monkeypatch):
         # snapshot what the FIRST (pre-reject) round produced: only work
         # after the reject may be judged
         pre_prompts = len(gw.prompts)
+        pre_cli = len(cli_prompts(log))
+        assert cli_prompts(log, "code"), "no code round reached the fake CLI"
         pre_events = len(client.get(f"/api/v1/stories/{sid}").json()["events"])
         client.post(
             f"/api/v1/stories/{sid}/reject", json={"reason": "needs more logging"}
@@ -2275,12 +1703,12 @@ def test_code_reject_noop_round_is_never_reviewed(tmp_path, monkeypatch):
         )
 
         retries = [
-            p for p in gw.prompts[pre_prompts:]
+            p for p in cli_prompts(log)[pre_cli:]
             if p.startswith("=== CODE REJECT RETRY ===")
         ]
         assert len(retries) == 1, (
             f"expected exactly one stronger retry, saw {len(retries)}; "
-            f"prompts seen: {[p.splitlines()[0] for p in gw.prompts[pre_prompts:]]}"
+            f"prompts seen: {[p.splitlines()[0] for p in cli_prompts(log)[pre_cli:]]}"
         )
         assert "1. needs more logging" in retries[0], (
             f"the retry prompt must carry the numbered human reason: {retries[0]}"
@@ -2309,11 +1737,13 @@ def test_code_reject_retry_that_commits_is_reviewed_normally(tmp_path, monkeypat
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "crnoop2.db"))
 
     gw = RecoveringRetryGW()
+    log = use_script_fake(tmp_path, monkeypatch, gw)
     with TestClient(create_app(gateway=gw)) as client:
         sid = _takein_story_to_review_gate(
             client, repo, "reacting reject", verify_command="test -f feature.py"
         )
         pre_prompts = len(gw.prompts)
+        assert cli_prompts(log, "code"), "no code round reached the fake CLI"
         pre_events = len(client.get(f"/api/v1/stories/{sid}").json()["events"])
         client.post(
             f"/api/v1/stories/{sid}/reject", json={"reason": "needs more logging"}
@@ -2332,9 +1762,9 @@ def test_code_reject_retry_that_commits_is_reviewed_normally(tmp_path, monkeypat
         ]
         assert review_prompts, "code review never ran for a committed round"
         # no retry round fired: the first coder round already committed
-        assert not any(
-            p.startswith("=== CODE REJECT RETRY ===") for p in gw.prompts
-        ), "a retry fired although the rerun already committed"
+        assert not cli_prompts(log, "reject_retry"), (
+            "a retry fired although the rerun already committed"
+        )
 
 
 def test_code_review_must_address_each_human_reject_reason(tmp_path, monkeypatch, legacy_review):
@@ -2391,11 +1821,13 @@ def test_code_review_must_address_each_human_reject_reason(tmp_path, monkeypatch
                 yield event
 
     gw = ReviewGW()
+    log = use_script_fake(tmp_path, monkeypatch, gw)
     with TestClient(create_app(gateway=gw)) as client:
         sid = _takein_story_to_review_gate(
             client, repo, "review reasons", verify_command=""
         )
         pre_prompts = len(gw.prompts)
+        assert cli_prompts(log, "code"), "no code round reached the fake CLI"
         pre_events = len(client.get(f"/api/v1/stories/{sid}").json()["events"])
         client.post(
             f"/api/v1/stories/{sid}/reject",
@@ -2449,10 +1881,12 @@ def test_respec_clears_the_code_reject_marker(tmp_path, monkeypatch):
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "crnoop5.db"))
 
     gw = NoOpRetryGW()
+    log = use_script_fake(tmp_path, monkeypatch, gw)
     with TestClient(create_app(gateway=gw)) as client:
         sid = _takein_story_to_review_gate(
             client, repo, "re-spec marker", verify_command=""
         )
+        assert cli_prompts(log, "code"), "no code round reached the fake CLI"
         client.post(
             f"/api/v1/stories/{sid}/reject", json={"reason": "needs more logging"}
         )
@@ -2508,10 +1942,12 @@ def test_code_reject_noop_when_only_the_takein_merge_landed(tmp_path, monkeypatc
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "crnoop4.db"))
 
     gw = NoOpRetryGW()
+    log = use_script_fake(tmp_path, monkeypatch, gw)
     with TestClient(create_app(gateway=gw)) as client:
         sid = _takein_story_to_review_gate(
             client, repo, "merge only", verify_command=""
         )
+        assert cli_prompts(log, "code"), "no code round reached the fake CLI"
         # main moves AFTER the reject pinned the branch head
         (Path(repo) / "main_moved.txt").write_text("moved\n")
         _takein_commit(repo, "main advances")
@@ -2543,6 +1979,7 @@ def test_take_in_main_conflict_gets_one_resolution_round_then_marked(
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "takein3.db"))
 
     gw = TakeInGW(write_path="feature.py", write_content="X = 1\n")
+    log = use_script_fake(tmp_path, monkeypatch, gw)
     with TestClient(create_app(gateway=gw)) as client:
         sid = _takein_story_to_review_gate(client, repo, "stale base", verify_command="")
 
@@ -2557,14 +1994,11 @@ def test_take_in_main_conflict_gets_one_resolution_round_then_marked(
             final.get("error")
         )
 
-        resolutions = [
-            p
-            for p in gw.prompts
-            if p.startswith("=== MERGE CONFLICT RESOLUTION REQUEST ===")
-        ]
+        resolutions = cli_prompts(log, "conflict")
+        assert cli_prompts(log, "code"), "no code round reached the fake CLI"
         assert len(resolutions) == 1, (
             f"expected exactly one coder resolution round, saw {len(resolutions)}; "
-            f"prompts seen: {[p.splitlines()[0] for p in gw.prompts]}"
+            f"prompts seen: {[p.splitlines()[0] for p in cli_prompts(log)]}"
         )
         assert "feature.py" in resolutions[0]
 
@@ -2591,6 +2025,7 @@ def test_take_in_main_commits_coder_output_before_merging(tmp_path, monkeypatch)
         # the worktree holds a real uncommitted change over feature.py
         rewrite_content="X = 2  # second attempt\n",
     )
+    log = use_script_fake(tmp_path, monkeypatch, gw)
     with TestClient(create_app(gateway=gw)) as client:
         sid = _takein_story_to_review_gate(client, repo, "stale base", verify_command="")
 
@@ -2610,14 +2045,11 @@ def test_take_in_main_commits_coder_output_before_merging(tmp_path, monkeypatch)
             "git refused the merge over uncommitted coder output — the coder "
             f"commit must run before the take-in: {final.get('error')}"
         )
-        resolutions = [
-            p
-            for p in gw.prompts
-            if p.startswith("=== MERGE CONFLICT RESOLUTION REQUEST ===")
-        ]
+        resolutions = cli_prompts(log, "conflict")
+        assert cli_prompts(log, "code"), "no code round reached the fake CLI"
         assert len(resolutions) == 1, (
             f"expected exactly one coder resolution round, saw {len(resolutions)}; "
-            f"prompts seen: {[p.splitlines()[0] for p in gw.prompts]}"
+            f"prompts seen: {[p.splitlines()[0] for p in cli_prompts(log)]}"
         )
         assert "feature.py" in resolutions[0]
 
@@ -2714,7 +2146,12 @@ def test_markers_in_story_touched_file_block_merge(tmp_path):
             # markers committed onto the story branch BEFORE any take-in must
             # still block: the touched set is computed vs the merge-base, not
             # the worktree HEAD
-            workspaces.commit(repo, "cm2", "story cm2: markers committed")
+            # (commit() now refuses markers, so commit with raw git)
+            for args in (["add", "-A"], ["commit", "-qm", "story cm2: markers committed"]):
+                subprocess.run(
+                    ["git", "-C", str(wt), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                    check=True, capture_output=True,
+                )
         with pytest.raises(workspaces.WorkspaceError, match="merge with main has conflicts") as ei:
             workspaces.merge(repo, "cm2")
         assert "story.py" in str(ei.value), (
@@ -2731,36 +2168,20 @@ def test_cancel_during_slow_take_in_main(tmp_path, monkeypatch):
     resurrect the story's scratch checkout."""
 
     real = workspaces.take_in_main
+    in_take_in = threading.Event()
 
     def slow(project_root, story_id):
+        in_take_in.set()  # the coder round is over: the merge thread runs
         time.sleep(1.5)  # a slow merge / loaded machine
         return real(project_root, story_id)
 
     monkeypatch.setattr(workspaces, "take_in_main", slow)
 
-    class SlowGateway:
-        def __init__(self):
-            self.calls = 0
-
-        async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
-            from app.providers import Delta as D, ToolCall as TC, Usage as U
-
-            self.calls += 1
-            if self.calls == 1:
-                yield D(text=MINIMAL_SPEC)
-            elif self.calls == 2:
-                yield D(text="fine\n\nVERDICT: APPROVED")
-            elif self.calls == 3:
-                yield TC(
-                    id="w1",
-                    name="write_file",
-                    arguments=json.dumps({"path": "slow.py", "content": "X = 1\n"}),
-                )
-            yield U(prompt_tokens=1, completion_tokens=1)
-
     repo = init_repo(tmp_path)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "cancel2.db"))
-    with TestClient(create_app(gateway=SlowGateway())) as client:
+    gateway = TakeInGW(write_path="slow.py", write_content="X = 1\n")
+    log = use_script_fake(tmp_path, monkeypatch, gateway)
+    with TestClient(create_app(gateway=gateway)) as client:
         client.patch(
             "/api/v1/settings",
             json={
@@ -2768,9 +2189,12 @@ def test_cancel_during_slow_take_in_main(tmp_path, monkeypatch):
                 "project_root": repo,
                 "write_tools_enabled": True,
                 "max_tool_calls": 8,
+                "default_model": "echo/dev",
             },
         )
-        story = client.post("/api/v1/stories", json={"title": "slow"}).json()
+        story = client.post(
+            "/api/v1/stories", json={"title": "slow", "execution": "headless"}
+        ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
 
         deadline = time.time() + 30
@@ -2780,20 +2204,11 @@ def test_cancel_during_slow_take_in_main(tmp_path, monkeypatch):
                 break
             time.sleep(0.05)
         assert current["status"] == "human_review", current.get("error")
-
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            current = client.get(f"/api/v1/stories/{story['id']}").json()
-            wt = Path(repo) / ".fubala-worktrees" / story["id"]
-            if current["status"] == "executing" and wt.exists():
-                break
-            time.sleep(0.05)
-        assert current["status"] == "executing", current.get("error")
 
-        # let the coder round finish so the pipeline enters the slow
-        # take_in_main thread, then cancel
-        time.sleep(0.6)
+        # the pipeline is inside the slow take_in_main thread: cancel now
+        assert in_take_in.wait(timeout=30), "take_in_main never started"
+        assert cli_calls(log, "code"), "the fake CLI never ran a code round"
         res = client.post(f"/api/v1/stories/{story['id']}/cancel", json={"by": "t"})
         assert res.status_code == 200, res.text
         assert res.json()["status"] == "failed"
@@ -2825,54 +2240,19 @@ def test_cancel_commits_wip_and_names_branch(tmp_path, monkeypatch):
     its changes are committed as 'wip: cancelled' on fubala/<id>, the story
     lands failed with error 'cancelled by t', and the cancel response carries
     branch='fubala/<id>' so an operator can push/fetch the partial work."""
-    import asyncio
-
     from app.main import create_app
 
     repo = init_repo(tmp_path)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "wip.db"))
 
-    class ParkedCoderGateway:
-        """Spec+AI-review approved fast; the coder round parks until the test
-        cancels, having already written an untracked file into the worktree
-        (the uncommitted state a real cancel would interrupt mid-write)."""
-
-        def __init__(self):
-            self.parked = threading.Event()
-            self.code_rounds = 0
-
-        async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
-            from app.providers import Delta as D
-            from app.providers import ToolCall as TC
-            from app.providers import Usage as U
-
-            phase = phase_of(messages)
-            if phase == "=== SPEC REQUEST ===":
-                yield D(text=MINIMAL_SPEC)
-            elif phase == "=== AI REVIEW REQUEST ===":
-                yield D(text="fine\n\nVERDICT: APPROVED")
-            elif phase == "=== CODE REQUEST ===":
-                self.code_rounds += 1
-                if self.code_rounds == 1:
-                    # round 1 ends with the tool call; run_agent executes it
-                    # BETWEEN rounds, so partial.py exists on disk by the time
-                    # round 2 starts
-                    yield TC(
-                        id="w1",
-                        name="write_file",
-                        arguments=json.dumps(
-                            {"path": "partial.py", "content": "PARTIAL = 1\n"}
-                        ),
-                    )
-                else:
-                    # round 2: the work is on disk and uncommitted — park
-                    # mid-run so the test can cancel the executing story
-                    self.parked.set()
-                    await asyncio.sleep(30)
-                    yield D(text="done")
-            yield U(prompt_tokens=1, completion_tokens=1)
-
-    gateway = ParkedCoderGateway()
+    # the fake writes partial.py (uncommitted) and then parks
+    marker = tmp_path / "parked.pid"
+    gateway = TakeInGW(
+        write_path="partial.py",
+        write_content="PARTIAL = 1\n",
+        extra_env={"FAKE_CLAUDE_PARK_ON": "code", "FAKE_CLAUDE_PARK_MARKER": str(marker)},
+    )
+    log = use_script_fake(tmp_path, monkeypatch, gateway)
     with TestClient(create_app(gateway=gateway)) as client:
         client.patch(
             "/api/v1/settings",
@@ -2881,10 +2261,14 @@ def test_cancel_commits_wip_and_names_branch(tmp_path, monkeypatch):
                 "project_root": repo,
                 "write_tools_enabled": True,
                 "max_tool_calls": 8,
+                "default_model": "echo/dev",
             },
         )
-        story = client.post("/api/v1/stories", json={"title": "wip"}).json()
+        story = client.post(
+            "/api/v1/stories", json={"title": "wip", "execution": "headless"}
+        ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
+
         deadline = time.time() + 30
         while time.time() < deadline:
             current = client.get(f"/api/v1/stories/{story['id']}").json()
@@ -2895,25 +2279,11 @@ def test_cancel_commits_wip_and_names_branch(tmp_path, monkeypatch):
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
 
         wt = Path(repo) / ".fubala-worktrees" / story["id"]
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            current = client.get(f"/api/v1/stories/{story['id']}").json()
-            if current["status"] == "executing" and wt.exists():
-                break
-            time.sleep(0.05)
-        assert current["status"] == "executing", current.get("error")
-
-        # the coder round is parked AFTER the write_file tool call landed, so
-        # the worktree provably holds the uncommitted change we cancel on
-        assert gateway.parked.wait(timeout=30), "coder round never parked"
-        # parked.set() fires when the gateway YIELDS the tool call — the
-        # runner may still be a tick behind executing it. Cancel only once
-        # the file is really on disk or the wip commit races an empty tree.
-        partial = wt / "partial.py"
-        deadline = time.time() + 30
-        while not partial.exists() and time.time() < deadline:
-            time.sleep(0.05)
-        assert partial.exists(), "write_file never landed in the worktree"
+        # the fake writes partial.py BEFORE it parks, so the worktree provably
+        # holds the uncommitted change we cancel on
+        pid = wait_for_park(marker)
+        assert (wt / "partial.py").exists()
+        assert len(cli_calls(log, "code")) == 1
 
         res = client.post(f"/api/v1/stories/{story['id']}/cancel", json={"by": "t"})
         assert res.status_code == 200, res.text
@@ -2921,6 +2291,7 @@ def test_cancel_commits_wip_and_names_branch(tmp_path, monkeypatch):
         assert cancelled["status"] == "failed"
         assert cancelled["error"] == "cancelled by t"
         assert cancelled["branch"] == f"fubala/{story['id']}"
+        wait_pid_gone(pid)
 
         # worktree + branch survive, and the branch head IS the wip commit
         assert wt.exists(), "cancel must keep the worktree"
@@ -2965,59 +2336,22 @@ def test_cancel_with_unresolved_conflicts_skips_wip_and_notes(tmp_path, monkeypa
     """A conflicted worktree must never get a wip commit: `git add -A` would
     stage the markers as if they were a resolution. Cancel instead records a
     note event naming the conflicted paths, and keeps everything else."""
-    import asyncio
-
     from app.main import create_app
 
     repo = init_repo(tmp_path)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "conflict.db"))
 
-    class ParkedCoderGateway:
-        """Writes a file that carries conflict markers (what a half-done
-        resolution round leaves behind) and parks so the test can cancel."""
-
-        def __init__(self):
-            self.parked = threading.Event()
-            self.code_rounds = 0
-
-        async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
-            from app.providers import Delta as D
-            from app.providers import ToolCall as TC
-            from app.providers import Usage as U
-
-            phase = phase_of(messages)
-            if phase == "=== SPEC REQUEST ===":
-                yield D(text=MINIMAL_SPEC)
-            elif phase == "=== AI REVIEW REQUEST ===":
-                yield D(text="fine\n\nVERDICT: APPROVED")
-            elif phase == "=== CODE REQUEST ===":
-                self.code_rounds += 1
-                if self.code_rounds == 1:
-                    # round 1 ends with the tool call; run_agent executes it
-                    # BETWEEN rounds, so story.py exists on disk before the
-                    # round that parks
-                    yield TC(
-                        id="w1",
-                        name="write_file",
-                        arguments=json.dumps(
-                            {
-                                "path": "story.py",
-                                "content": (
-                                    "<<<<<<< HEAD\nVALUE = 1\n"
-                                    "=======\nVALUE = 2\n>>>>>>> main\n"
-                                ),
-                            }
-                        ),
-                    )
-                else:
-                    # round 2: the markered file is on disk and uncommitted —
-                    # park mid-run so the test can cancel the executing story
-                    self.parked.set()
-                    await asyncio.sleep(30)
-                    yield D(text="done")
-            yield U(prompt_tokens=1, completion_tokens=1)
-
-    gateway = ParkedCoderGateway()
+    # the fake writes a file that carries conflict markers (what a half-done
+    # resolution round leaves behind) and parks so the test can cancel
+    marker = tmp_path / "parked.pid"
+    gateway = TakeInGW(
+        write_path="story.py",
+        write_content=(
+            "<<<<<<< HEAD\nVALUE = 1\n=======\nVALUE = 2\n>>>>>>> main\n"
+        ),
+        extra_env={"FAKE_CLAUDE_PARK_ON": "code", "FAKE_CLAUDE_PARK_MARKER": str(marker)},
+    )
+    log = use_script_fake(tmp_path, monkeypatch, gateway)
     with TestClient(create_app(gateway=gateway)) as client:
         client.patch(
             "/api/v1/settings",
@@ -3026,10 +2360,14 @@ def test_cancel_with_unresolved_conflicts_skips_wip_and_notes(tmp_path, monkeypa
                 "project_root": repo,
                 "write_tools_enabled": True,
                 "max_tool_calls": 8,
+                "default_model": "echo/dev",
             },
         )
-        story = client.post("/api/v1/stories", json={"title": "conflicted"}).json()
+        story = client.post(
+            "/api/v1/stories", json={"title": "conflicted", "execution": "headless"}
+        ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
+
         deadline = time.time() + 30
         while time.time() < deadline:
             current = client.get(f"/api/v1/stories/{story['id']}").json()
@@ -3040,27 +2378,17 @@ def test_cancel_with_unresolved_conflicts_skips_wip_and_notes(tmp_path, monkeypa
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
 
         wt = Path(repo) / ".fubala-worktrees" / story["id"]
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            current = client.get(f"/api/v1/stories/{story['id']}").json()
-            if current["status"] == "executing" and wt.exists():
-                break
-            time.sleep(0.05)
-        # the coder round parks after writing the conflict-marker file;
         # the markered file is a story-touched path carrying markers, so
-        # unmerged() will report it and NO commit may be created. Wait for
-        # the file to really be on disk (parked.set() fires at yield time)
-        # or cancel races ahead of the write.
-        assert gateway.parked.wait(timeout=30), "coder round never parked"
-        story_file = wt / "story.py"
-        deadline = time.time() + 30
-        while not story_file.exists() and time.time() < deadline:
-            time.sleep(0.05)
-        assert story_file.exists(), "write_file never landed in the worktree"
+        # unmerged() will report it and NO commit may be created; the fake
+        # writes it before it parks
+        pid = wait_for_park(marker)
+        assert (wt / "story.py").exists()
+        assert len(cli_calls(log, "code")) == 1
 
         res = client.post(f"/api/v1/stories/{story['id']}/cancel", json={"by": "t"})
         assert res.status_code == 200, res.text
         assert res.json()["status"] == "failed"
+        wait_pid_gone(pid)
 
         # the markered file is a story-touched path carrying markers, so
         # unmerged() reports it and NO commit may be created
@@ -3103,42 +2431,21 @@ def test_discard_from_human_review_unchanged(tmp_path, monkeypatch):
     repo = init_repo(tmp_path)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "hr.db"))
 
-    class GW:
-        def __init__(self):
-            self.calls = 0
-
-        async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
-            from app.providers import Delta as D
-            from app.providers import ToolCall as TC
-            from app.providers import Usage as U
-
-            self.calls += 1
-            if self.calls == 1:
-                yield D(text=MINIMAL_SPEC)
-            elif self.calls == 2:
-                yield D(text="fine\n\nVERDICT: APPROVED")
-            elif self.calls == 3:
-                yield TC(
-                    id="w1",
-                    name="write_file",
-                    arguments=json.dumps({"path": "m.py", "content": "m = 1\n"}),
-                )
-            elif self.calls == 4:
-                yield D(text="done")
-            else:
-                yield D(text="fine\n\nVERDICT: APPROVED")
-            yield U(prompt_tokens=1, completion_tokens=1)
-
-    with TestClient(create_app(gateway=GW())) as client:
+    gateway = TakeInGW(write_path="m.py", write_content="m = 1\n")
+    log = use_script_fake(tmp_path, monkeypatch, gateway)
+    with TestClient(create_app(gateway=gateway)) as client:
         client.patch(
             "/api/v1/settings",
             json={
                 "story_poll_interval": 0.05,
                 "project_root": repo,
                 "write_tools_enabled": True,
+                "default_model": "echo/dev",
             },
         )
-        sid = client.post("/api/v1/stories", json={"title": "gate"}).json()["id"]
+        sid = client.post(
+            "/api/v1/stories", json={"title": "gate", "execution": "headless"}
+        ).json()["id"]
         client.post(f"/api/v1/stories/{sid}/queue")
         # first the SPEC gate: base_ref is still None here
         deadline = time.time() + 30
@@ -3150,7 +2457,7 @@ def test_discard_from_human_review_unchanged(tmp_path, monkeypatch):
         assert current["status"] == "human_review", current.get("error")
         assert current["base_ref"] is None, "no coder work yet — nothing pinned"
 
-        # drive the coder round: write m.py, done, code review approved ->
+        # drive the coder round: the fake writes m.py, code review approved ->
         # the story re-enters human_review WITH executed work pinned
         client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
         wt = Path(repo) / ".fubala-worktrees" / sid
@@ -3161,6 +2468,7 @@ def test_discard_from_human_review_unchanged(tmp_path, monkeypatch):
                 break
             time.sleep(0.05)
         assert current["status"] == "human_review", current.get("error")
+        assert cli_calls(log, "code"), "the fake CLI never ran a code round"
         assert current["base_ref"], "coder work must pin base_ref at the gate"
         assert wt.exists(), "executed work must have a worktree"
         assert current["branch"] == f"fubala/{sid}", (
@@ -3196,3 +2504,134 @@ def test_discard_from_human_review_unchanged(tmp_path, monkeypatch):
         other = client.post("/api/v1/stories", json={"title": "fresh"}).json()
         guard = client.post(f"/api/v1/stories/{other['id']}/discard")
         assert guard.status_code == 409, guard.text
+
+
+def _main_tip(repo: str) -> str:
+    return subprocess.run(
+        ["git", "-C", repo, "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def _branch_has(repo: str, sid: str, sha: str) -> bool:
+    return (
+        subprocess.run(
+            ["git", "-C", repo, "merge-base", "--is-ancestor", sha, f"fubala/{sid}"],
+            capture_output=True,
+        ).returncode
+        == 0
+    )
+
+
+def _spy_take_in(monkeypatch, log, tip):  # noqa: ANN001
+    """Record, at the moment of each take-in, whether the branch already had
+    the main commit and how many CLI rounds had run so far."""
+    seen: dict[str, object] = {}
+    real = workspaces.take_in_main
+
+    def spy(project_root, story_id):  # noqa: ANN001
+        if "rounds" not in seen:
+            seen["rounds"] = len(cli_calls(log))
+            seen["had_main"] = _branch_has(project_root, story_id, tip)
+        return real(project_root, story_id)
+
+    monkeypatch.setattr(workspaces, "take_in_main", spy)
+    return seen
+
+
+def test_reject_after_land_conflict_hands_conflict_with_both_sides_before_round(
+    tmp_path, monkeypatch
+):
+    """Land conflict on feature.py (main edited the file the story wrote), then
+    a code-gate reject: the take-in runs BEFORE any rework round and the first
+    coder round is the conflict round, carrying both sides."""
+    repo = init_repo(tmp_path)
+    monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "pre1.db"))
+    gw = TakeInGW(write_path="feature.py", write_content="X = 1\n")
+    log = use_script_fake(tmp_path, monkeypatch, gw)
+    with TestClient(create_app(gateway=gw)) as client:
+        sid = _takein_story_to_review_gate(client, repo, "behind main", verify_command="")
+        old_base = client.get(f"/api/v1/stories/{sid}").json()["base_ref"]
+        (Path(repo) / "feature.py").write_text("X = 2  # changed on main\n")
+        _takein_commit(repo, "main edits feature.py")
+        tip = _main_tip(repo)
+        seen = _spy_take_in(monkeypatch, log, tip)
+        before = len(cli_calls(log))
+        client.post(f"/api/v1/stories/{sid}/reject", json={"reason": "take in main"})
+        final = _takein_wait_status(client, sid, ("human_review", "failed"))
+        assert final["status"] == "human_review", final.get("error")
+        assert seen == {"rounds": before, "had_main": False}, seen
+        new_rows = cli_calls(log)[before:]
+        assert new_rows[0]["kind"] == "conflict", [r["kind"] for r in new_rows]
+        prompt = new_rows[0]["prompt"]
+        assert "feature.py" in prompt
+        # the markers are in the worktree file with both sides present
+        conflicted = (workspaces.worktree_path(repo, sid) / "feature.py").read_text()
+        assert "<<<<<<<" in conflicted
+        assert "X = 1" in conflicted and "X = 2  # changed on main" in conflicted
+        assert old_base
+
+
+def test_reject_after_land_conflict_takes_main_in_before_round(tmp_path, monkeypatch):
+    """Main moved past the story base (a land conflict implies it): the take-in
+    runs before the next round, the branch then contains the new main commit,
+    and base_ref advances to the main tip."""
+    repo = init_repo(tmp_path)
+    monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "pre1b.db"))
+    gw = TakeInGW(
+        write_path="feature.py",
+        write_content="X = 1\n",
+        rewrite_content="X = 2  # addressed the reject\n",
+    )
+    log = use_script_fake(tmp_path, monkeypatch, gw)
+    with TestClient(create_app(gateway=gw)) as client:
+        sid = _takein_story_to_review_gate(client, repo, "behind main", verify_command="")
+        old_base = client.get(f"/api/v1/stories/{sid}").json()["base_ref"]
+        (Path(repo) / "other.py").write_text("Y = 1\n")
+        _takein_commit(repo, "main moves on")
+        tip = _main_tip(repo)
+        seen = _spy_take_in(monkeypatch, log, tip)
+        before = len(cli_calls(log))
+        client.post(f"/api/v1/stories/{sid}/reject", json={"reason": "take in main"})
+        final = _takein_wait_status(client, sid, ("human_review", "failed"))
+        assert final["status"] == "human_review", final.get("error")
+        assert seen == {"rounds": before, "had_main": False}, seen
+        assert _branch_has(repo, sid, tip)
+        assert final["base_ref"] == tip != old_base
+
+
+def test_retry_at_executing_takes_main_in_before_first_tool_call(tmp_path, monkeypatch):
+    """A failed story whose base is behind main is retried at stage executing:
+    the take-in runs before the first coder round, the main commit is then an
+    ancestor of HEAD and base_ref equals the main tip."""
+    repo = init_repo(tmp_path)
+    monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "pre2.db"))
+    gw = TakeInGW(
+        write_path="feature.py",
+        write_content="X = 1\n",
+        rewrite_content="X = 2  # again\n",
+    )
+    log = use_script_fake(tmp_path, monkeypatch, gw)
+    with TestClient(create_app(gateway=gw)) as client:
+        sid = _takein_story_to_review_gate(client, repo, "retry behind", verify_command="")
+        old_base = client.get(f"/api/v1/stories/{sid}").json()["base_ref"]
+        from sqlmodel import Session
+
+        from app.models import Story
+
+        with Session(client.app.state.engine) as db:
+            row = db.get(Story, sid)
+            row.status = "failed"
+            db.add(row)
+            db.commit()
+        (Path(repo) / "other2.py").write_text("Z = 1\n")
+        _takein_commit(repo, "main moves again")
+        tip = _main_tip(repo)
+        seen = _spy_take_in(monkeypatch, log, tip)
+        before = len(cli_calls(log))
+        retry = client.post(f"/api/v1/stories/{sid}/retry", json={"stage": "executing"})
+        assert retry.status_code == 200, retry.text
+        final = _takein_wait_status(client, sid, ("human_review", "failed"))
+        assert final["status"] == "human_review", final.get("error")
+        assert seen == {"rounds": before, "had_main": False}, seen
+        assert _branch_has(repo, sid, tip)
+        assert final["base_ref"] == tip != old_base

@@ -7,7 +7,7 @@ the same provider registry (base URL + stored key) that the pump uses, so
 `zai/glm-5.3` via https://api.z.ai/api/anthropic is just a registry row.
 
 Everything else in the pipeline — spec, verify, AI review, gates, landing —
-is untouched: this module only replaces the `coder_round(...)` loop.
+is untouched: this module is the CODE stage round loop.
 
 Live watch: the child runs with `--output-format stream-json --verbose` and
 each stdout line is relayed to the caller through `on_event` while the run is
@@ -44,12 +44,13 @@ import threading
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import code_graph, procs
+from .failfast import FAIL_FAST_RULES, DeliberateFail, parse_fail
 from .guardrails import redact_secrets
 
 # The CLI binary invoked in headless mode. Tests put a fake `claude` script
@@ -93,12 +94,19 @@ STDERR_TAIL_CAP = 2 * 1024
 STREAM_TEXT_CAP = 2000
 # a tool_use input summary: enough for a path/command, nothing more
 STREAM_INPUT_CAP = 160
+# the event excerpt inside an unexplained-exit reason
+CRASH_EXCERPT_CAP = 300
+# how far back the transcript fallback looks for a flagged API error
+TRANSCRIPT_TAIL_LINES = 20
 
 # the tool the child must never reach for: nobody is watching to answer
 DISALLOWED_TOOLS = ("AskUserQuestion",)
 
 # markers matched against the child's stderr to classify the failure
 RATE_LIMIT_MARKERS = ("rate_limit", "ratelimit", "rate limit", "429", "1302")
+# 17/18 Nov incident: the Max 5-hour limit sometimes surfaces only as this
+# stderr tag, for a model that ran fine minutes before
+UNRECOGNIZED_MODEL_MARKER = "claude-code:unrecognized_model"
 
 # markers matched against the TEXT of a stream event flagged
 # `isApiErrorMessage`: the 26 Oct incident shape, where the CLI exits 1 with
@@ -108,10 +116,47 @@ RATE_LIMIT_MARKERS = ("rate_limit", "ratelimit", "rate limit", "429", "1302")
 STREAM_LIMIT_MARKERS = ("rate_limit_error", "usage limit", "429", "1302", "1308")
 # "... Your limit will reset at 2026-10-26 19:29:59" — a NAIVE local
 # timestamp in the provider's own zone (z.ai states it in UTC+8), never UTC.
+# Claude subscription limit: "You've hit your 5-hour limit · resets 7pm (UTC)"
+# or a one-model limit with no reset: "You've reached your Fable limit."
+CLAUDE_LIMIT_RE = re.compile(
+    r"you['\u2019]ve hit your\b.*?\blimit|limit\s*\u00b7\s*resets|limit reached"
+    r"|you['\u2019]ve reached your\s+\S[^\n]*?\s+limit\b",
+    re.IGNORECASE | re.DOTALL,
+)
+# the one-model limit: holds only that model (the runner), never the provider
+MODEL_LIMIT_RE = re.compile(
+    r"you['\u2019]ve reached your\s+(\S[^\n]*?)\s+limit\b", re.IGNORECASE
+)
+CLAUDE_RESET_RE = re.compile(
+    r"resets\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*\(([^)]+)\)", re.IGNORECASE
+)
+CLAUDE_LIMIT_DEFAULT_WAIT = timedelta(hours=1)
 STREAM_RESET_AT_RE = re.compile(r"reset at (\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})")
 # the human limit name inside the provider's bracketed "[1308][Usage limit
 # reached for 5 hour. ...]" message
 STREAM_LIMIT_NAME_RE = re.compile(r"\[\d{3,4}\]\[([^\].]+)")
+
+# transport drops and provider 5xx: matched (lowercased) against stderr, the
+# text of CLI-generated events (isApiErrorMessage or synthetic) and an
+# is_error result. Never plain model text.
+TRANSIENT_CLI_MARKERS = (
+    "econnrefused",
+    "econnreset",
+    "etimedout",
+    "socket hang up",
+    "connection error",
+    "connection refused",
+    "connection reset",
+    "fetch failed",
+    "overloaded_error",
+    "internal server error",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+)
+TRANSIENT_CLI_RE = re.compile(r"api error: 5\d\d")
+AUTH_CLI_MARKERS = ("authentication_error", "invalid credentials")
+AUTH_CLI_RE = re.compile(r"api error: 40[13]")
 
 
 @dataclass
@@ -131,13 +176,20 @@ class HeadlessOutcome:
                  suite run outside the session. `session_id` resumes the CLI
                  session; `config_dir` is the kept CLAUDE_CONFIG_DIR (the
                  caller removes it).
+      fail     — exit 0 and the final text ends with a FUBALA_FAIL block: the
+                 session ended the run on purpose (`fail` carries it). No fix
+                 round, no retry.
       transient — 429/rate-limit: a usage-limit answer in the stream
                  (isApiErrorMessage + marker; `limit_note`/`limit_reset_at`
                  carry the stated limit and reset time) or 429/rate-limit
-                 stderr. Requeue with backoff, do NOT burn a fix round.
+                 stderr, or a connection drop / provider 5xx (`transient_kind`
+                 "server_error"). Requeue with backoff, do NOT burn a fix round.
+      infra    — non-zero exit with an authentication failure (API Error
+                 401/403, authentication_error, invalid credentials): not
+                 coder feedback; the runner fails the story as infrastructure.
     """
 
-    outcome: str  # "ok" | "fix" | "transient" | "run_tests"
+    outcome: str  # "ok" | "fix" | "transient" | "run_tests" | "fail" | "infra"
     reason: str | None = None
     num_turns: int | None = None
     duration_ms: int | None = None
@@ -152,6 +204,10 @@ class HeadlessOutcome:
     # time converted to UTC. Both None on a plain stderr rate limit.
     limit_note: str | None = None
     limit_reset_at: datetime | None = None
+    # transient-only: "rate_limit" (429/usage limit), "server_error"
+    # (connection drop, provider 5xx) or "unrecognized_model" (probable Max
+    # limit; the runner decides between a probe hold and a failure)
+    transient_kind: str | None = None
     # A/B counter: mcp__code-review-graph__* tool uses in the session
     graph_tool_calls: int = 0
     # the CLI session id (init/result event) and, on a run_tests outcome, the
@@ -160,6 +216,15 @@ class HeadlessOutcome:
     config_dir: str | None = None
     # targeted test runs the CLI cut at the short timeout
     targeted_cuts: int = 0
+    # fail outcome only: the parsed FUBALA_FAIL block
+    fail: DeliberateFail | None = None
+    # the raw stdout lines (redacted, capped, last 5) of the CLI-generated
+    # `<synthetic>` assistant events of the run
+    synthetic_raw: list[str] = field(default_factory=list)
+    # "headless_crash" on an unexplained non-zero exit; else None
+    fail_kind: str | None = None
+    # fix outcome only: the run stopped on the --max-turns cap
+    turn_cap: bool = False
 
 
 @dataclass
@@ -190,6 +255,8 @@ class HeadlessConfig:
     # inline JSON for --mcp-config (the code-review-graph server, see
     # code_graph.mcp_config_json); None = no MCP flags at all
     mcp_config: str | None = None
+    # extra directories the session may read (--add-dir): staged story refs
+    add_dirs: tuple[str, ...] = ()
 
 
 def strip_provider_prefix(canonical: str) -> str:
@@ -263,6 +330,61 @@ def _claude_env(config: HeadlessConfig) -> dict[str, str]:
     return env
 
 
+# usage keys that count as tokens spent by a deliberate-fail run
+TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_creation_input_tokens")
+
+
+class TokenCeilingHit(Exception):
+    """A CLI session was killed for passing its token ceiling. Not a
+    GatewayError: nothing retries it."""
+
+    def __init__(self, tokens: int) -> None:
+        super().__init__(f"token ceiling hit at {tokens} tokens")
+        self.tokens = tokens
+
+
+class UsageTally:
+    """Running token total of a stream-json session. The CLI repeats a
+    message's usage on every content block, so each `message.id` counts once
+    with its latest usage. Also keeps the last `result` event line."""
+
+    def __init__(self) -> None:
+        self._by_id: dict[str, int] = {}
+        self.result_line: str | None = None
+
+    @property
+    def tokens(self) -> int:
+        return sum(self._by_id.values())
+
+    def feed(self, line: str) -> int:
+        """Take one stream line; returns the total so far."""
+        try:
+            event = json.loads(line)
+        except ValueError:
+            return self.tokens
+        if not isinstance(event, dict):
+            return self.tokens
+        if event.get("type") == "result":
+            self.result_line = line.strip()
+        elif event.get("type") == "assistant":
+            msg = event.get("message")
+            if isinstance(msg, dict) and isinstance(msg.get("usage"), dict):
+                usage = msg["usage"]
+                key = str(msg.get("id") or f"anon-{len(self._by_id)}")
+                self._by_id[key] = sum(int(usage.get(k) or 0) for k in TOKEN_KEYS)
+        return self.tokens
+
+SCOPE_RULES = (
+    "Change only what the spec names.",
+    "Prefer the smallest diff that meets the acceptance checks.",
+    "No new abstractions, files or dependencies unless the spec asks for them.",
+    "No drive-by refactors or reformatting of code the spec does not touch.",
+    "When the spec asks you to measure or run something, do it and put the numbers in the summary.",
+    "When the repo settles a question, decide and write the assumption into the "
+    "completion summary; otherwise fail fast.",
+)
+
+
 def tool_neutral_rules() -> list[str]:
     """The rules appended to every headless prompt, verbatim.
 
@@ -276,8 +398,10 @@ def tool_neutral_rules() -> list[str]:
         "Run the full verify command before you finish.",
         "Do not commit; the pipeline commits for you.",
         "Leave no scratch files behind — only changes the spec requires.",
-        "Never ask questions; decide, and state your assumptions in the "
-        "final text.",
+        "Never ask questions: decide what the repo settles and state your "
+        "assumptions in the final text; for anything else, fail fast.",
+        *SCOPE_RULES,
+        FAIL_FAST_RULES,
     ]
 
 
@@ -299,7 +423,7 @@ def with_rules(
     Idempotent by marker: a prompt that already carries the rules section is
     returned unchanged (a retried round must not grow a second copy).
     """
-    if "## Rules" in prompt:
+    if FAIL_FAST_RULES in prompt:
         return prompt
     # the pump's TESTS block names run_tests/run_verify tools the CLI does
     # not have; drop it so only tool-neutral rules remain. Exact three-line
@@ -332,10 +456,12 @@ def with_rules(
         lines.append("Run the full verify command before you finish.")
     lines.append("Do not commit; the pipeline commits for you.")
     lines.append("Leave no scratch files behind — only changes the spec requires.")
+    lines.extend(SCOPE_RULES)
     lines.append(
-        "Never ask questions; decide, and state your assumptions in the "
-        "final text."
+        "Never ask questions: decide what the repo settles and state your "
+        "assumptions in the final text; for anything else, fail fast."
     )
+    lines.append(FAIL_FAST_RULES)
     return prompt + "\n\n" + "\n".join(lines)
 
 
@@ -396,6 +522,8 @@ def child_argv(
         argv += ["--effort", config.effort]
     if config.mcp_config:
         argv += ["--mcp-config", config.mcp_config, "--strict-mcp-config"]
+    for add_dir in config.add_dirs:
+        argv += ["--add-dir", add_dir]
     return argv
 
 
@@ -430,6 +558,13 @@ def _clip(text: str, cap: int) -> str:
     if len(text) <= cap:
         return text
     return text[: cap - 1] + "…"
+
+
+def _int_or_none(value: Any) -> int | None:
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
 
 
 def _usage_from(result: dict[str, Any]) -> dict[str, Any]:
@@ -572,11 +707,84 @@ def _parse_limit_reset(text: str, zone_name: str) -> datetime | None:
     return naive.replace(tzinfo=zone).astimezone(UTC)
 
 
+def parse_claude_reset(text: str, now: datetime) -> datetime | None:
+    """The next occurrence after `now` of "resets 7pm (Europe/Amsterdam)",
+    as UTC, or None for no match or an unknown zone."""
+    match = CLAUDE_RESET_RE.search(text)
+    if not match:
+        return None
+    hour, minute, meridiem, zone_name = match.groups()
+    hour_n = int(hour)
+    minute_n = int(minute or 0)
+    if not (1 <= hour_n <= 12 and minute_n < 60):
+        return None
+    try:
+        zone = ZoneInfo(zone_name.strip())
+    except (ZoneInfoNotFoundError, ValueError):
+        return None
+    hour_n = hour_n % 12 + (12 if meridiem.lower() == "pm" else 0)
+    local_now = now.astimezone(zone)
+    candidate = local_now.replace(hour=hour_n, minute=minute_n, second=0, microsecond=0)
+    if candidate.astimezone(UTC) <= now:
+        candidate = (candidate.replace(tzinfo=None) + timedelta(days=1)).replace(tzinfo=zone)
+    return candidate.astimezone(UTC)
+
+
+def _event_now(event: dict[str, Any]) -> datetime:
+    stamp = event.get("timestamp")
+    if isinstance(stamp, str):
+        try:
+            parsed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+            return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+        except ValueError:
+            pass
+    return datetime.now(UTC)
+
+
+def _structured_reset(event: dict[str, Any]) -> tuple[datetime | None, str | None]:
+    """resetsAt (epoch seconds UTC) and rateLimitType from the event."""
+    info = event.get("apiErrorParams")
+    info = info.get("rate_limit_info") if isinstance(info, dict) else None
+    for source in (info, event.get("quotaLimits")):
+        if not isinstance(source, dict):
+            continue
+        stamp = source.get("resetsAt")
+        kind = source.get("rateLimitType")
+        kind = kind if isinstance(kind, str) and kind else None
+        if isinstance(stamp, (int, float)) and not isinstance(stamp, bool):
+            try:
+                return datetime.fromtimestamp(stamp, UTC), kind
+            except (OverflowError, OSError, ValueError):
+                pass
+        if kind:
+            return None, kind
+    return None, None
+
+
+def _is_synthetic(event: dict[str, Any]) -> bool:
+    """An assistant event the CLI wrote itself, not the model: model
+    `<synthetic>` and no (or all-zero) token usage."""
+    if event.get("type") != "assistant":
+        return False
+    message = event.get("message")
+    if not isinstance(message, dict) or message.get("model") != "<synthetic>":
+        return False
+    usage = message.get("usage")
+    if usage is None:
+        return True
+    return isinstance(usage, dict) and not any(usage.get(key) for key in TOKEN_KEYS)
+
+
+def _is_cli_generated(event: dict[str, Any]) -> bool:
+    return bool(event.get("isApiErrorMessage")) or _is_synthetic(event)
+
+
 def stream_rate_limit(
     events: Iterable[dict[str, Any]], *, tz: str = "UTC"
 ) -> tuple[str, datetime | None] | None:
-    """Find a usage-limit answer in the stream: an event flagged
-    `isApiErrorMessage` whose text carries a limit marker.
+    """Find a usage-limit answer in the stream: a CLI-generated event
+    (flagged `isApiErrorMessage`, or synthetic) whose text carries a limit
+    marker.
 
     Returns `(limit_name, reset_at_utc)` for the first match — reset may be
     None when the provider stated no time — or None when the stream carries
@@ -584,11 +792,15 @@ def stream_rate_limit(
     assistant text merely quoting "API Error" must never requeue a story.
     """
     for event in events:
-        if not event.get("isApiErrorMessage"):
+        if not _is_cli_generated(event):
             continue
         message = event.get("message")
         if not isinstance(message, dict):
             continue
+        structured = (
+            event.get("apiError") == "usage_limit_reached"
+            or (event.get("apiErrorStatus") == 429 and event.get("error") == "rate_limit")
+        )
         for block in _content_blocks(message):
             if block.get("type") != "text":
                 continue
@@ -596,16 +808,33 @@ def stream_rate_limit(
             if not isinstance(text, str):
                 continue
             lowered = text.lower()
-            if not any(marker in lowered for marker in STREAM_LIMIT_MARKERS):
+            claude = CLAUDE_LIMIT_RE.search(text) is not None
+            if not (
+                claude
+                or structured
+                or any(marker in lowered for marker in STREAM_LIMIT_MARKERS)
+            ):
                 continue
-            name_match = STREAM_LIMIT_NAME_RE.search(text)
-            if name_match:
-                name = name_match.group(1).strip()
-            elif "usage limit" in lowered:
-                name = "usage limit"
+            reset_at, limit_type = _structured_reset(event)
+            if reset_at is None:
+                reset_at = parse_claude_reset(text, _event_now(event))
+            if reset_at is None:
+                reset_at = _parse_limit_reset(text, tz)
+            if reset_at is None and claude:
+                reset_at = _event_now(event) + CLAUDE_LIMIT_DEFAULT_WAIT
+            if limit_type:
+                name = limit_type
             else:
-                name = "rate limit"
-            return name, _parse_limit_reset(text, tz)
+                name_match = STREAM_LIMIT_NAME_RE.search(text)
+                if name_match:
+                    name = name_match.group(1).strip()
+                elif "usage limit" in lowered:
+                    name = "usage limit"
+                elif claude:
+                    name = text.strip()
+                else:
+                    name = "rate limit"
+            return name, reset_at
     return None
 
 
@@ -675,6 +904,7 @@ class StreamReader:
         self.result_event: dict[str, Any] | None = None
         self.session_id: str | None = None
         self.targeted_cuts = 0
+        self.synthetic_raw: list[str] = []
 
     def _note_session(self, event: dict[str, Any]) -> None:
         value = event.get("session_id")
@@ -686,6 +916,12 @@ class StreamReader:
         if parsed is None:
             return
         self.events.append(parsed)
+        if _is_synthetic(parsed):
+            # keep the raw line: the next incident shows the real shape
+            self.synthetic_raw.append(
+                _clip(_redact(line.strip(), self.secrets), STDERR_TAIL_CAP)
+            )
+            del self.synthetic_raw[:-5]
         kind = parsed.get("type")
         if kind == "system" and parsed.get("subtype") == "init":
             self._note_session(parsed)
@@ -738,6 +974,136 @@ def _last_line(text: str) -> str:
     return ""
 
 
+def _is_transient_text(text: str) -> bool:
+    lowered = text.lower()
+    return any(m in lowered for m in TRANSIENT_CLI_MARKERS) or bool(
+        TRANSIENT_CLI_RE.search(lowered)
+    )
+
+
+def _is_auth_text(text: str) -> bool:
+    lowered = text.lower()
+    return any(m in lowered for m in AUTH_CLI_MARKERS) or bool(
+        AUTH_CLI_RE.search(lowered)
+    )
+
+
+def _cli_evidence(
+    stderr: str, stream: StreamReader, matches: Callable[[str], bool]
+) -> str | None:
+    """The first text that `matches` accepts: stderr, a CLI-generated event
+    (isApiErrorMessage or synthetic, per `_is_cli_generated`), or an is_error
+    result. None when there is none."""
+    if matches(stderr):
+        return stderr
+    for event in stream.events:
+        if not _is_cli_generated(event):
+            continue
+        message = event.get("message")
+        if not isinstance(message, dict):
+            continue
+        for block in _content_blocks(message):
+            text = block.get("text")
+            if block.get("type") == "text" and isinstance(text, str):
+                if matches(text):
+                    return text
+    result_event = stream.result_event
+    if result_event and result_event.get("is_error"):
+        text = result_event.get("result")
+        if isinstance(text, str) and matches(text):
+            return text
+    return None
+
+
+def _event_excerpt(event: dict[str, Any], secrets: tuple[str, ...]) -> str:
+    """The redacted text of one stream event, clipped for a failure reason."""
+    text = event.get("result") if event.get("type") == "result" else None
+    if not isinstance(text, str):
+        message = event.get("message")
+        text = "\n".join(
+            block["text"]
+            for block in (_content_blocks(message) if isinstance(message, dict) else [])
+            if block.get("type") == "text" and isinstance(block.get("text"), str)
+        )
+    if not text.strip():
+        text = json.dumps(event, default=str)
+    return _clip(_redact(text, secrets).strip(), CRASH_EXCERPT_CAP)
+
+
+def _crash_reason(
+    exit_code: int | None, stderr_tail: str, stream: StreamReader, duration_ms: int
+) -> str:
+    """What Fubala knows about an unexplained non-zero exit."""
+    head = f"headless exit {exit_code}"
+    if exit_code is not None and exit_code < 0:
+        try:
+            head += f" ({signal.Signals(-exit_code).name})"
+        except ValueError:
+            pass
+    result_event = stream.result_event
+    parts = [
+        "no result event"
+        if result_event is None
+        else f"result subtype={result_event.get('subtype')}",
+        f"ran {duration_ms / 1000:.1f}s",
+        f"exited {datetime.now(UTC).strftime('%Y-%m-%dT%H:%M:%SZ')}",
+        f"tool calls {sum(len(tool_use_summaries(e)) for e in stream.events)}",
+    ]
+    error_event = next(
+        (e for e in reversed(stream.events) if _is_synthetic(e) or e.get("is_error")),
+        None,
+    )
+    if error_event is not None:
+        parts.append(f"last error event: {_event_excerpt(error_event, stream.secrets)}")
+    elif stream.events:
+        last = stream.events[-1]
+        parts.append(
+            f"last event {last.get('type')}: {_event_excerpt(last, stream.secrets)}"
+        )
+    else:
+        parts.append("no stream events")
+    parts.append(f"stderr: {stderr_tail}" if stderr_tail else "stderr empty")
+    return f"{head}: " + "; ".join(parts)
+
+
+def _transcript_outcome(
+    *,
+    exit_code: int | None,
+    config: HeadlessConfig,
+    duration_ms: int,
+    transcript_path: Path,
+    secrets: tuple[str, ...],
+) -> HeadlessOutcome | None:
+    """Classify from the flagged events in the kept transcript's tail (the
+    tail only: an old error in a resumed session must not match). None when
+    it holds no evidence or cannot be read."""
+    try:
+        lines = transcript_path.read_text(errors="replace").splitlines()
+    except OSError:
+        return None
+    tail = StreamReader(secrets, lambda _payload: None)
+    for line in lines[-TRANSCRIPT_TAIL_LINES:]:
+        event = parse_stream_line(line)
+        if event is not None and event.get("isApiErrorMessage"):
+            tail.events.append(event)
+    if not tail.events:
+        return None
+    # the same order as the stream path; no stderr, so only events can match
+    outcome = _map_outcome(
+        exit_code=exit_code,
+        stderr="",
+        stream=tail,
+        config=config,
+        duration_ms=duration_ms,
+        transcript_path=None,
+    )
+    if outcome.outcome not in ("transient", "infra"):
+        return None
+    outcome.reason = f"{outcome.reason} (from transcript)"
+    outcome.transcript_path = str(transcript_path)
+    return outcome
+
+
 def map_outcome(
     *,
     exit_code: int | None,
@@ -758,6 +1124,7 @@ def map_outcome(
         transcript_path=transcript_path,
     )
     outcome.session_id = stream.session_id
+    outcome.synthetic_raw = list(stream.synthetic_raw)
     outcome.targeted_cuts = stream.targeted_cuts
     return outcome
 
@@ -796,6 +1163,22 @@ def _map_outcome(
                 transcript_path=str(transcript_path) if transcript_path else None,
                 limit_note=note,
                 limit_reset_at=reset_at,
+                transient_kind="rate_limit",
+            )
+        if CLAUDE_LIMIT_RE.search(stderr):
+            now = datetime.now(UTC)
+            reset_at = parse_claude_reset(stderr, now) or now + CLAUDE_LIMIT_DEFAULT_WAIT
+            note = _clip(_redact(stderr, secrets).strip(), STDERR_TAIL_CAP)
+            return HeadlessOutcome(
+                outcome="transient",
+                reason=f"rate limit (headless): {note}; resets at {reset_at.isoformat()}",
+                duration_ms=duration_ms,
+                exit_code=exit_code,
+                usage={},
+                transcript_path=str(transcript_path) if transcript_path else None,
+                limit_note=note,
+                limit_reset_at=reset_at,
+                transient_kind="rate_limit",
             )
         lowered = stderr.lower()
         if any(marker in lowered for marker in RATE_LIMIT_MARKERS):
@@ -806,14 +1189,60 @@ def _map_outcome(
                 exit_code=exit_code,
                 usage={},
                 transcript_path=str(transcript_path) if transcript_path else None,
+                transient_kind="rate_limit",
+            )
+        auth = _cli_evidence(stderr, stream, _is_auth_text)
+        if auth is not None:
+            return HeadlessOutcome(
+                outcome="infra",
+                reason="auth failure (headless): "
+                + _clip(_redact(auth, secrets).strip(), STDERR_TAIL_CAP),
+                duration_ms=duration_ms,
+                exit_code=exit_code,
+                transcript_path=str(transcript_path) if transcript_path else None,
+            )
+        evidence = _cli_evidence(stderr, stream, _is_transient_text)
+        if evidence is not None:
+            return HeadlessOutcome(
+                outcome="transient",
+                reason="transient provider error (headless): "
+                + _clip(_redact(evidence, secrets).strip(), STDERR_TAIL_CAP),
+                duration_ms=duration_ms,
+                exit_code=exit_code,
+                usage={},
+                transcript_path=str(transcript_path) if transcript_path else None,
+                transient_kind="server_error",
             )
         tail = _clip(_redact(stderr, secrets).strip(), STDERR_TAIL_CAP)
+        if UNRECOGNIZED_MODEL_MARKER in lowered:
+            return HeadlessOutcome(
+                outcome="transient",
+                reason=f"headless exit {exit_code}: {tail}",
+                duration_ms=duration_ms,
+                exit_code=exit_code,
+                usage={},
+                transcript_path=str(transcript_path) if transcript_path else None,
+                transient_kind="unrecognized_model",
+            )
+        if transcript_path:
+            # the stdout stream explained nothing: the kept session
+            # transcript may still hold the flagged API error
+            from_transcript = _transcript_outcome(
+                exit_code=exit_code,
+                config=config,
+                duration_ms=duration_ms,
+                transcript_path=transcript_path,
+                secrets=secrets,
+            )
+            if from_transcript is not None:
+                return from_transcript
         return HeadlessOutcome(
             outcome="fix",
-            reason=f"headless exit {exit_code}: {tail or '(no stderr)'}",
+            reason=_crash_reason(exit_code, tail, stream, duration_ms),
             duration_ms=duration_ms,
             exit_code=exit_code,
             transcript_path=str(transcript_path) if transcript_path else None,
+            fail_kind="headless_crash",
         )
 
     if result_event is None:
@@ -825,6 +1254,25 @@ def _map_outcome(
             duration_ms=duration_ms,
             exit_code=exit_code,
             transcript_path=str(transcript_path) if transcript_path else None,
+        )
+
+    final_text = result_event.get("result")
+    fail = parse_fail(final_text if isinstance(final_text, str) else "")
+    if fail is not None:
+        # checked before the turn cap: a run that failed on purpose is not a
+        # coder error to fix
+        return HeadlessOutcome(
+            outcome="fail",
+            reason=_clip(_redact(fail.summary(), secrets), FINAL_TEXT_CAP),
+            num_turns=_int_or_none(result_event.get("num_turns")),
+            duration_ms=duration_ms,
+            usage=_usage_from(result_event),
+            summary=_clip(_redact(final_text, secrets), FINAL_TEXT_CAP),
+            exit_code=exit_code,
+            transcript_path=str(transcript_path) if transcript_path else None,
+            fail=DeliberateFail(
+                *(_redact(v, secrets) for v in (fail.reason, fail.missing, fail.unblock))
+            ),
         )
 
     num_turns_raw = result_event.get("num_turns")
@@ -839,6 +1287,7 @@ def _map_outcome(
             outcome="fix",
             reason=f"headless hit the --max-turns cap ({num_turns})",
             num_turns=num_turns,
+            turn_cap=True,
             duration_ms=duration_ms,
             exit_code=exit_code,
             transcript_path=str(transcript_path) if transcript_path else None,

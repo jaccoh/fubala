@@ -26,17 +26,24 @@ import functools
 import json
 import logging
 from pathlib import Path
+from typing import Annotated, Literal
+from urllib.parse import quote, urlencode
 
 import httpx
 from fastapi.routing import APIRoute, iter_route_contexts
 from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
+from pydantic import Field
 
 from .brief import approx_tokens, extract_section
+from .workspaces import diff_file_stats
 
 log = logging.getLogger(__name__)
 
 API_PREFIX = "/api/v1"
+# longest wait one tool call may block (wait_for_story, wait_for_events)
+WAIT_MAX_S = 1500
 
 _APP = None
 _CURRENT_TOOL: contextvars.ContextVar[str] = contextvars.ContextVar(
@@ -53,11 +60,19 @@ def bind_app(app) -> None:
     _APP = app
 
 
+# schema property names that are Python keywords: the SDK hands them over under
+# the alias, the function takes the trailing-underscore parameter
+_RESERVED_ARGS = {"as": "as_"}
+
+
 def _tool(fn):
     """Register `fn` as an MCP tool; record its name for the call log."""
 
     @functools.wraps(fn)
     async def wrapper(*args, **kwargs):
+        for word, param in _RESERVED_ARGS.items():
+            if word in kwargs:
+                kwargs[param] = kwargs.pop(word)
         token = _CURRENT_TOOL.set(fn.__name__)
         try:
             return await fn(*args, **kwargs)
@@ -148,14 +163,6 @@ async def _get_text(path: str) -> str:
         return res.text
 
 
-async def _post_text(path: str, body: dict | None = None) -> str:
-    """POST that returns the response body as text, read to the end (SSE)."""
-    async with _client(600) as client:
-        res = await client.post(path, json=body or {})
-        _check("POST", path, res)
-        return res.text
-
-
 def _raw(data) -> str:
     return json.dumps(data)
 
@@ -179,6 +186,13 @@ def _by_refused(tool: str, by: str, target: str) -> str | None:
     return None
 
 
+def _scope_verdict_text(story: dict) -> str:
+    return (
+        f"scope verdict: {story['scope_verdict']} ({story.get('scope_verdict_reason') or '-'})"
+        f" at {story.get('scope_verdict_at') or '-'}"
+    )
+
+
 def _story_summary(story: dict) -> str:
     deps = story.get("depends_on") or []
     lines = [
@@ -197,6 +211,13 @@ def _story_summary(story: dict) -> str:
         + (f" (claimed by {story['claimed_by']})" if story.get("claimed_by") else ""),
         f"- depends_on: {', '.join(deps) if deps else '-'}",
     ]
+    if story.get("filed_by"):
+        lines.append(f"- filed_by: {story['filed_by']}")
+    if story.get("wait_until"):
+        lines.append(
+            f"- waiting until {story['wait_until']} (then {story.get('wait_then')}): "
+            f"{story.get('wait_reason')}"
+        )
     if story.get("priority") == "urgent":
         lines.append("- priority: urgent")
     lines += [
@@ -206,8 +227,14 @@ def _story_summary(story: dict) -> str:
         f", code={story.get('gate_code') or 'human'}"
         + (" — human-rejected (auto gates permanently off)" if story.get("human_rejected") else ""),
     ]
+    if story.get("scope_verdict"):
+        lines.append(f"- {_scope_verdict_text(story)}")
     if story.get("error"):
         lines.append(f"- error: {story['error']}")
+    if story.get("fail_kind") == "deliberate":
+        reason = (story.get("error") or "").removeprefix("deliberate: ")
+        reason = reason.split(" | missing: ", 1)[0]
+        lines.append(f"- deliberate fail: {reason}")
     if story.get("branch"):
         # the fubala/<id> branch carrying the story's work — survives a
         # cancel (wip commit), so an MCP operator can push/fetch/inspect it
@@ -264,30 +291,6 @@ def _verify_block(verify: dict, *, external: bool = False) -> str:
     return "\n".join(lines)
 
 
-def _diff_file_stats(diff: str) -> list[tuple[str, int, int]]:
-    """Per-file added/removed line counts parsed from a unified diff
-    (`diff --git a/… b/…` sections; +/- lines, excluding +++/---). Renames
-    and binary entries yield approximate counts — review aid only."""
-    files: list[tuple[str, int, int]] = []
-    path: str | None = None
-    added = removed = 0
-    for line in diff.splitlines():
-        if line.startswith("diff --git "):
-            if path is not None:
-                files.append((path, added, removed))
-            _, _, rest = line.partition(" b/")
-            path = rest or line[len("diff --git "):]
-            added = removed = 0
-        elif path is not None:
-            if line.startswith("+") and not line.startswith("+++"):
-                added += 1
-            elif line.startswith("-") and not line.startswith("---"):
-                removed += 1
-    if path is not None:
-        files.append((path, added, removed))
-    return files
-
-
 @_tool
 async def list_models(raw: bool = False) -> str:
     """List configured models (ready for use) with skill and cost tiers."""
@@ -313,21 +316,73 @@ async def list_projects(raw: bool = False) -> str:
         return "no projects configured (stories use the global project root)"
     return "\n".join(
         f"- {p['id'][:8]}: {p['name']} → {p['root']} ({p['story_count']} stories,"
-        f" {'git' if p['root_is_repo'] else 'no git'})"
+        f" {'git' if p['root_is_repo'] else 'no git'}"
+        + (f", coordinator: {p['coordinator']}" if p.get("coordinator") else "")
+        + ")"
         for p in projects
     )
 
 
+def _render_my_work(data: dict) -> str:
+    items = data.get("items") or []
+    if not items:
+        return f"nothing waits on {data.get('as')}"
+    return "\n".join(
+        f"- [{i.get('kind')}] {i.get('age_h')}h{' STALE' if i.get('stale') else ''}"
+        f"{' OVERDUE' if i.get('overdue') else ''}"
+        f" · {i.get('project') or '-'} · {i.get('title')} · {i.get('action')}"
+        + (
+            f" · due {i.get('due') or '-'} for {i.get('assignee')}"
+            if i.get("kind") == "coordinator_task"
+            else ""
+        )
+        + f" ({i.get('story_id')})"
+        + (
+            f"\n    {i['hint']}" + "".join(f"\n    {line}" for line in i["coordinator_lines"])
+            if i.get("coordinator_lines")
+            else ""
+        )
+        for i in items
+    )
+
+
+@_tool
+async def my_work(
+    as_: Annotated[str, Field(alias="as")] = "",
+    raw: bool = False,
+    ctx: Context | None = None,
+) -> str:
+    """What waits on a coordinator or the owner (`as` is the name): gates,
+    deliberate fails, intake, stories ready to queue and owner waits, ordered
+    by kind and oldest first. An unknown name lists the known names. An empty
+    `as` defaults to the label of the calling human token; without one it is
+    refused."""
+    if not as_:
+        request = ctx.request_context.request if ctx is not None else None
+        as_ = getattr(getattr(request, "state", None), "caller_name", None) or ""
+        if not as_:
+            raise ToolError(
+                "my_work: no human token on this call, so pass as=<name>"
+            )
+    try:
+        data = await _get(f"/my_work?{urlencode({'as': as_})}")
+    except RuntimeError as e:
+        return f"my_work failed: {e}"
+    return _out(raw, data, _render_my_work)
+
+
 @_tool
 async def list_epics(raw: bool = False) -> str:
-    """List epics with progress (done/total stories)."""
+    """List epics with progress (done/total stories, plus N waiting)."""
     epics = await _get("/epics")
     if raw:
         return _raw(epics)
     if not epics:
         return "no epics"
     return "\n".join(
-        f"- {e['id'][:8]}: {e['title']} ({e['done_count']}/{e['story_count']} done)"
+        f"- {e['id'][:8]}: {e['title']} ({e['done_count']}/{e['story_count']} done"
+        f"{_waiting_suffix(e)})"
+        + (f" [target {e['target_branch']}]" if e.get("target_branch") else "")
         for e in epics
     )
 
@@ -429,7 +484,6 @@ async def create_story(
     description: str = "",
     acceptance: str = "",
     model: str | None = None,
-    skill: str | None = None,
     execution: str | None = None,
     kind: str | None = None,
     depends_on: list[str] | None = None,
@@ -438,13 +492,23 @@ async def create_story(
     gate_spec: str | None = None,
     gate_code: str | None = None,
     priority: str | None = None,
+    change_type: str | None = None,
+    refs: list[str] | None = None,
+    filed_by: str | None = None,
+    status: str | None = None,
+    tier: int | None = None,
+    tier_reason: str | None = None,
+    proposal_grows: str | None = None,
+    proposal_why: str | None = None,
+    proposal_unlocks: list[str] | None = None,
+    asked_by: str | None = None,
+    asked_at: str | None = None,
+    asked_words: str | None = None,
+    done_when: str | None = None,
     raw: bool = False,
 ) -> str:
-    """File a new story on the board (lands in backlog). Provide EITHER a
-    canonical model id (e.g. "zai/glm-4.7" — see list_models) OR a skill tier
-    ("low" | "medium" | "high") for cost-aware routing; neither = server default.
-    execution="external" creates a story your own agent claims and completes
-    (see claim_story) instead of the built-in spec/coder pipeline.
+    """File a new story on the board (lands in backlog or unrefined). Optionally pass a
+    canonical model id (e.g. "zai/glm-4.7" — see list_models); omitted = server default.
     kind is "code" (default: full worktree pipeline) | "info" (the document is
     the deliverable; approval finishes it) | "prep" (the deliverable is child
     stories that depend on this one). depends_on links story ids this one waits
@@ -458,22 +522,58 @@ async def create_story(
     project's default_gate_spec / default_gate_code, else "human".
     priority is "normal" (default) or "urgent": queued urgent stories are
     picked up ahead of all normal ones, first-in first-out among themselves.
+    change_type is "normal" (default), "move_only" or "refactor".
     project chooses the workspace the story runs in: a project id, an id
     prefix of >=8 characters, or a project name exactly as list_projects
     shows it (case-insensitive when unambiguous). Omitting project keeps the
     global root when no project exists and reuses the single project when
     exactly one does; with two or more projects the call is refused and lists
     them — pass project explicitly rather than filing the story somewhere
-    arbitrary. raw=True returns the created story as JSON."""
+    arbitrary. refs names read-only references the spec and code sessions can
+    read (copied outside the repo, never part of a diff): "<project name or
+    id>:<relative path>" for a file in another project, or "story:<id>" for
+    another story's approved spec (422 for an unknown project, the story's own
+    project, an absolute or '..' path, or an unknown story).
+    filed_by names who files the story; status is "backlog" or "unrefined".
+    A project without a coordinator always gives backlog. With a coordinator
+    the story lands unrefined when status="unrefined" or when filed_by differs
+    from the coordinator (trimmed, case-insensitive), even if backlog was
+    requested; otherwise backlog.
+    tier routes new work: 1 = inside a subject the owner discussed (project
+    scope, an epic, a design or brief the owner wrote): free, created as above.
+    2 = a new idea that fits the project's goal but no discussed subject: the
+    project coordinator decides (lands unrefined; a project without a
+    coordinator treats it as tier 3; the owner can veto it later). 3 = a new
+    direction: a proposal only, lands proposed whatever status is passed.
+    Omitted = tier 1. tier_reason says why (max 2000 chars; "not stated" if
+    missing). A broad mission or a brief instruction never widens the scope.
+    Scope growth (a new epic, a changed epic scope, reopening a closed epic) is
+    human-only; file it as a proposal instead: proposal_grows (what grows) and
+    proposal_why (why), both required together and max 2000 chars, plus
+    proposal_unlocks (story ids it unlocks; an unknown id is refused). A
+    proposal is always tier 3 and lands proposed; a human releases or declines.
+    raw=True returns the created story as JSON."""
     body: dict = {"title": title}
+    if proposal_grows is not None or proposal_why is not None or proposal_unlocks:
+        body["proposal"] = {
+            "grows": proposal_grows or "",
+            "why": proposal_why or "",
+            "unlocks": list(proposal_unlocks or []),
+        }
+    if tier is not None:
+        body["tier"] = tier
+    if tier_reason is not None:
+        body["tier_reason"] = tier_reason
+    if filed_by is not None:
+        body["filed_by"] = filed_by
+    if status is not None:
+        body["status"] = status
     if description:
         body["description"] = description
     if acceptance:
         body["acceptance"] = acceptance
     if model:
         body["model"] = model
-    if skill:
-        body["skill"] = skill
     if execution:
         body["execution"] = execution
     if kind:
@@ -488,6 +588,18 @@ async def create_story(
         body["gate_code"] = gate_code
     if priority:
         body["priority"] = priority
+    if change_type:
+        body["change_type"] = change_type
+    if refs:
+        body["refs"] = list(refs)
+    body.update(
+        _drop_none(
+            asked_by=asked_by or None,
+            asked_at=asked_at or None,
+            asked_words=asked_words or None,
+            done_when=done_when or None,
+        )
+    )
     try:
         resolved = await _resolve_project(project)
     except (RuntimeError, ValueError) as e:
@@ -500,7 +612,74 @@ async def create_story(
         story = await _post("/stories", body)
     except RuntimeError as e:
         return f"failed to create story: {e}"
-    return _out(raw, story, lambda s: "created in backlog\n" + _story_summary(s))
+    return _out(
+        raw,
+        story,
+        lambda s: f"created in {s['status']}\n"
+        + _story_summary(s)
+        + (
+            f"\nepic: {s.get('epic_title')} ({s['epic_id']})"
+            + (" (default: maintenance)" if s.get("epic_defaulted") else "")
+            if s.get("epic_id")
+            else ""
+        )
+        + "".join(f"\nwarning: {w}" for w in s.get("warnings") or []),
+    )
+
+
+@_tool
+async def create_task(
+    title: str,
+    description: str = "",
+    parent_story: str | None = None,
+    due: str | None = None,
+    assignee: str | None = None,
+    epic: str | None = None,
+    project: str | None = None,
+    raw: bool = False,
+) -> str:
+    """File coordinator-only work (deploy, hardware measurement, live run,
+    config flip) as a task: a story of kind task in backlog. The runner and
+    the gates never touch it; close it with complete_story and a note.
+    parent_story (optional, must exist) supplies the project and, when epic
+    is omitted, the epic. Without a parent, project and epic are required
+    (422). due is a UTC date (YYYY-MM-DD). assignee defaults to the project's
+    coordinator, else "owner"."""
+    body: dict = {"title": title, "description": description}
+    for key, value in (
+        ("parent_story", parent_story),
+        ("due", due),
+        ("assignee", assignee),
+        ("epic", epic),
+        ("project", project),
+    ):
+        if value is not None:
+            body[key] = value
+    try:
+        task = await _post("/stories/tasks", body)
+    except RuntimeError as e:
+        return f"failed to create task: {e}"
+    return _out(
+        raw,
+        task,
+        lambda t: "task created\n"
+        + _story_summary(t)
+        + f"\nassignee: {t.get('assignee')}"
+        + (f" · due: {t['due']}" if t.get("due") else ""),
+    )
+
+
+@_tool
+async def complete_story(story_id: str, note: str, raw: bool = False) -> str:
+    """Close an open task (status backlog) as done. The note is required: it
+    is stored as a story note and is the closing evidence. Refused with 409
+    for a story that is not a task or a task that is not open, and 422 for an
+    empty or whitespace-only note."""
+    try:
+        story = await _post(f"/stories/{story_id}/complete", {"note": note})
+    except RuntimeError as e:
+        return f"failed to complete story: {e}"
+    return _out(raw, story, lambda s: "completed\n" + _story_summary(s))
 
 
 @_tool
@@ -512,6 +691,11 @@ async def update_story(
     gate_spec: str | None = None,
     gate_code: str | None = None,
     priority: str | None = None,
+    change_type: str | None = None,
+    asked_by: str | None = None,
+    asked_at: str | None = None,
+    asked_words: str | None = None,
+    done_when: str | None = None,
     raw: bool = False,
 ) -> str:
     """Edit a story's editable fields. Mirrors the REST PATCH: only
@@ -520,7 +704,10 @@ async def update_story(
     None sends no key at all, so untouched fields keep their stored value.
     The gate fields can never clear `human_rejected`: a story a human
     rejected is parked at the human gate for good. priority ("normal" |
-    "urgent") may be changed alone in any status except done."""
+    "urgent") may be changed alone in any status except done. change_type
+    is "normal" | "move_only" | "refactor" (422 on any other value).
+    The ask fields (asked_by, asked_at as YYYY-MM-DD, asked_words <= 500, done_when
+    one line <= 300; "" clears) are settable in any status, alone in their PATCH."""
     body: dict = {}
     if title is not None:
         body["title"] = title
@@ -534,6 +721,13 @@ async def update_story(
         body["gate_code"] = gate_code
     if priority is not None:
         body["priority"] = priority
+    if change_type is not None:
+        body["change_type"] = change_type
+    body.update(
+        _drop_none(
+            asked_by=asked_by, asked_at=asked_at, asked_words=asked_words, done_when=done_when
+        )
+    )
     if not body:
         return "nothing to update — pass at least one field"
     try:
@@ -544,10 +738,47 @@ async def update_story(
 
 
 @_tool
-async def list_stories(status: str | None = None, raw: bool = False) -> str:
-    """List stories, optionally filtered by status
-    (backlog|queued|in_progress|ai_review|human_review|done|failed)."""
-    path = f"/stories?status_filter={status}" if status else "/stories"
+async def set_waiting(
+    story: str, on: str = "", question: str = "", raw: bool = False
+) -> str:
+    """Record who a story waits on and the question. `on` must be "owner", the
+    owner_name setting or a project coordinator (400 lists the valid names);
+    `question` is required with `on`: one line, 1 to 300 characters. An empty
+    `on` clears the waiting fields. Works in any status; any status change
+    clears them again."""
+    body = (
+        {"waiting_on": None}
+        if not on
+        else {"waiting_on": on, "waiting_question": question}
+    )
+    try:
+        data = await _patch(f"/stories/{story}", body)
+    except RuntimeError as e:
+        return f"set_waiting failed: {e}"
+    return _out(raw, data, _story_summary)
+
+
+@_tool
+async def list_stories(
+    status: str | None = None,
+    project: str | None = None,
+    updated_since: str | None = None,
+    raw: bool = False,
+) -> str:
+    """List stories, filtered by status
+    (unrefined|backlog|queued|in_progress|ai_review|executing|human_review|landing|done|failed|blocked|superseded|proposed|waiting),
+    project
+    (a project id) and updated_since (ISO-8601). status=waiting is sorted by
+    wait_until, earliest first. An unfiltered call returns
+    every story with its full text: always filter, or use get_story for one id."""
+    params = {
+        k: v
+        for k, v in (
+            ("status", status), ("project", project), ("updated_since", updated_since)
+        )
+        if v
+    }
+    path = "/stories" + (f"?{urlencode(params)}" if params else "")
     stories = await _get(path)
     if raw:
         return _raw(stories)
@@ -556,21 +787,126 @@ async def list_stories(status: str | None = None, raw: bool = False) -> str:
     return "\n\n".join(_story_summary(s) for s in stories[:25]) or "no stories"
 
 
+def _tasks_block(tasks: list[dict]) -> str:
+    return "\n".join(
+        f"- {t['id']} [{t['status']}] {t['title']} · assignee: {t.get('assignee') or '-'}"
+        f" · due: {t.get('due') or '-'}"
+        for t in tasks
+    )
+
+
+def _coordinator_lines_section(story: dict) -> str:
+    if not story.get("coordinator_lines"):
+        return ""
+    return "\n## Coordinator lines\n" + "\n".join(
+        f"- {line}" for line in story["coordinator_lines"]
+    )
+
+
+_PAST_CODING = ("ai_review", "human_review", "landing", "done")
+_NO_CODER_NOTE = "(no completion note: the coder ended without a summary)"
+
+
+def _coder_note_block(story: dict) -> str | None:
+    """The "## Coder's note" section: the note, or a marker once coding is over."""
+    note = (story.get("coder_note") or "").strip()
+    if note:
+        return "\n## Coder's note\n" + note
+    if story.get("status") in _PAST_CODING:
+        return "\n## Coder's note\n" + _NO_CODER_NOTE
+    return None
+
+
+def _compact_text(story: dict) -> str:
+    """Text render of the compact gate view (GET ?view=compact)."""
+    parts = [
+        f"{story['id']} [{story['status']}] {story['title']}",
+        f"project: {story.get('project') or story.get('project_id') or '-'}"
+        f" · stage: {story.get('stage') or '-'} · priority: {story['priority']}"
+        f" · kind: {story['kind']}",
+    ]
+    if story.get("depends_on"):
+        parts.append("depends on: " + ", ".join(story["depends_on"]))
+    for key in ("error", "fail_kind", "freeze_reason", "pr_url"):
+        if story.get(key):
+            parts.append(f"{key}: {story[key]}")
+    if story.get("tasks"):
+        parts.append("\n## Tasks\n" + _tasks_block(story["tasks"]))
+    if story.get("description"):
+        cut = " [truncated]" if story.get("description_truncated") else ""
+        parts.append(f"\n## Description{cut}\n" + story["description"])
+    if story.get("spec"):
+        cut = " [truncated]" if story.get("spec_truncated") else ""
+        parts.append(f"\n## Spec{cut}\n" + story["spec"])
+    if section := _coordinator_lines_section(story):
+        parts.append(section)
+    verify = story.get("verify")
+    if verify:
+        if not verify.get("applicable", True):
+            lines = ["not applicable (info/prep)"]
+        else:
+            state = {True: "PASSED", False: "FAILED"}.get(verify.get("passed"), "unknown")
+            lines = [
+                f"{state} · exit {verify.get('exit_code')} · passed "
+                f"{verify.get('passed_count')} · failed {verify.get('failed_count')}"
+                f" · skipped {verify.get('skipped_count')}"
+            ]
+            if verify.get("output_tail"):
+                lines.append("output (last 30 lines):")
+                lines.append(verify["output_tail"])
+        parts.append("\n## Verify\n" + "\n".join(lines))
+    if section := _coder_note_block(story):
+        parts.append(section)
+    if story.get("ai_review"):
+        cut = " [truncated]" if story.get("ai_review_truncated") else ""
+        parts.append(
+            f"\n## Review ({story.get('ai_verdict') or '-'}){cut}\n" + story["ai_review"]
+        )
+    if story.get("diffstat"):
+        parts.append(
+            "\n## Diffstat\n"
+            + "\n".join(
+                f"- {d['path']} (+{d['added']}/-{d['removed']})" for d in story["diffstat"]
+            )
+        )
+    if story.get("events"):
+        parts.append(
+            "\n## Events (last 10)\n"
+            + "\n".join(
+                f"- {e['created_at']} {e['kind']}: {e['summary']}" for e in story["events"]
+            )
+        )
+    return "\n".join(parts)
+
+
 @_tool
-async def get_story(story_id: str, raw: bool = False) -> str:
-    """Full story detail: description, spec, verify output, AI/code review,
-    and event history. Review the verify output and get_story_diff before
-    approving."""
+async def get_story(
+    story_id: str, view: Literal["compact", "full"] = "compact", raw: bool = False
+) -> str:
+    """Story detail. view="compact" (default) is the gate view: summary,
+    verify counts and output tail, the first 1500 characters of the review,
+    the diffstat (no patch), the last 10 events, and spec/description cut to
+    4000 characters. view="full" is the whole detail with every event.
+    Read the patch with get_story_diff before approving."""
+    if view == "compact":
+        story = await _get(f"/stories/{story_id}?view=compact")
+        return _raw(story) if raw else _compact_text(story)
     story = await _get(f"/stories/{story_id}")
     if raw:
         return _raw(story)
     parts = [_story_summary(story)]
+    if story.get("freeze_reason"):
+        parts.append(f"freeze_reason: {story['freeze_reason']}")
+    if story.get("tasks"):
+        parts.append("\n## Tasks\n" + _tasks_block(story["tasks"]))
     if story.get("description"):
         parts.append("\n## Description\n" + story["description"])
     if story.get("acceptance"):
         parts.append("\n## Acceptance criteria\n" + story["acceptance"])
     if story.get("spec"):
         parts.append(f"\n## Spec (v{story['spec_version']})\n" + story["spec"])
+    if section := _coordinator_lines_section(story):
+        parts.append(section)
     verify_result = story.get("verify_result")
     evidence = story.get("evidence")
     if verify_result:
@@ -580,6 +916,8 @@ async def get_story(story_id: str, raw: bool = False) -> str:
             "\n## Verify\n"
             + _verify_block(evidence["verify"], external=True)
         )
+    if section := _coder_note_block(story):
+        parts.append(section)
     if story.get("ai_review"):
         # Both review stages write the same ai_review column (code review
         # overwrites the spec review), so the stage is inferred: verify runs
@@ -625,7 +963,7 @@ async def get_story_diff(
         return _raw({"diff": diff})
     if len(diff) <= max_chars:
         return diff
-    files = _diff_file_stats(diff)
+    files = diff_file_stats(diff)
     out = [
         f"[diff truncated: {len(diff)} chars total, showing first {max_chars}"
         " — changed files with +/- line counts:]",
@@ -638,13 +976,22 @@ async def get_story_diff(
 
 @_tool
 async def add_story_note(
-    story_id: str, body: str, author: str = "mcp", raw: bool = False
+    story_id: str,
+    body: str,
+    author: str = "mcp",
+    as_feedback: bool = False,
+    raw: bool = False,
 ) -> str:
     """Append a work-log note to a story (append-only, secret-redacted, max
     8192 bytes). Use for resumable STATE/VERIFIED/NEXT/BLOCKERS updates while
-    working a story, from any client."""
+    working a story, from any client. With as_feedback=true the note is a
+    binding coordinator decision: the next coder run and code review get it,
+    and it overrides the spec where they differ."""
     try:
-        note = await _post(f"/stories/{story_id}/notes", {"body": body, "author": author})
+        note = await _post(
+            f"/stories/{story_id}/notes",
+            {"body": body, "author": author, "as_feedback": as_feedback},
+        )
     except RuntimeError as e:
         return f"failed to add note: {e}"
     return _out(raw, note, lambda n: f"note {n['id']} added by {n['author']}")
@@ -659,6 +1006,8 @@ async def story_action(
     justification: str = "",
     model: str = "",
     max_tool_calls: int = 0,
+    consumer_story_id: str = "",
+    no_consumer_reason: str = "",
     raw: bool = False,
 ) -> str:
     """Act on a story: "queue" (backlog/failed -> queued; starts the pipeline),
@@ -683,6 +1032,9 @@ async def story_action(
     record; review the diff and verify output first — see get_story_diff);
     without it the approve 409s.
 
+    An `unrefined` story (made by intake) is not actionable: queue and approve
+    on it 409 until the project coordinator accepts it.
+
     `model` (approve only) switches the coder model at the SPEC gate — human
     review with no executed work (base_ref) and no external execution; at the
     code gate the approve 409s. An unknown model surfaces as "action failed"
@@ -692,7 +1044,11 @@ async def story_action(
     `max_tool_calls` (approve only, 0 = omit) raises this story's per-run
     coder tool budget at the SPEC gate (1..160; the app default stays in
     effect when omitted — None inherits). The coder reads it at execute
-    time; at the code gate the approve 409s."""
+    time; at the code gate the approve 409s.
+
+    `consumer_story_id` / `no_consumer_reason` (approve only, code gate): a
+    story whose spec has `provides:` lines needs a consumer story (any
+    project) or a recorded reason, else the approve 409s."""
     if action not in ("queue", "unqueue", "approve", "reject", "cancel", "retry"):
         return "action must be queue | unqueue | approve | reject | cancel | retry"
     if action == "queue":
@@ -706,6 +1062,8 @@ async def story_action(
             justification=justification,
             model=model,
             max_tool_calls=max_tool_calls,
+            consumer_story_id=consumer_story_id,
+            no_consumer_reason=no_consumer_reason,
             raw=raw,
         )
     if action == "reject":
@@ -734,9 +1092,42 @@ async def queue_story(story_id: str, raw: bool = False) -> str:
 
 
 @_tool
-async def unqueue_story(story_id: str, raw: bool = False) -> str:
-    """Take a queued story back to the backlog."""
-    return await _story_post(story_id, "unqueue", {}, raw)
+async def park_story(
+    story: str, until: str, reason: str, then: str = "queued", raw: bool = False
+) -> str:
+    """Park a failed, backlog or queued story in the waiting queue until `until`
+    (ISO-8601, UTC, in the future) with a one-line `reason`. On that date the
+    scheduler moves it to `then` (queued or backlog). Its dependents stay
+    blocked. Unpark early with unpark_story."""
+    body = {"wait_until": until, "wait_reason": reason, "wait_then": then}
+    try:
+        data = await _patch(f"/stories/{story}", body)
+    except RuntimeError as e:
+        return f"park_story failed: {e}"
+    return _out(raw, data, _story_summary)
+
+
+@_tool
+async def unpark_story(story: str, raw: bool = False) -> str:
+    """Take a waiting story back to its wait_then status at once."""
+    return await _story_post(story, "unpark", {}, raw, failed="unpark_story failed")
+
+
+@_tool
+async def unqueue_story(
+    story_id: str, reason: str = "", by: str = "", raw: bool = False
+) -> str:
+    """Take a queued story back to the backlog. Also parks a story waiting at
+    the SPEC gate (human_review, never executed) in the backlog: `reason` is
+    then required and stored as a note; spec and notes are kept. Resume with
+    queue_story (re-specs) or retry_story with stage=human_review (back to the
+    gate, spec kept). The code gate (executed work) is refused."""
+    body: dict = {}
+    if reason:
+        body["reason"] = reason
+    if by:
+        body["by"] = by
+    return await _story_post(story_id, "unqueue", body, raw)
 
 
 @_tool
@@ -746,6 +1137,8 @@ async def approve_story(
     justification: str = "",
     model: str = "",
     max_tool_calls: int = 0,
+    consumer_story_id: str = "",
+    no_consumer_reason: str = "",
     raw: bool = False,
 ) -> str:
     """Approve a story at the human gate (human_review -> done/merged, or
@@ -754,7 +1147,9 @@ async def approve_story(
     override_verify=True (plus a justification) accepts a failed verify on
     record. `model` switches the coder model at the SPEC gate only;
     `max_tool_calls` (0 = omit, else 1..160) raises the per-run tool budget at
-    the SPEC gate. See story_action for the full semantics."""
+    the SPEC gate. `consumer_story_id` / `no_consumer_reason` answer the code
+    gate's "provides: consumer story?" question. See story_action for the full
+    semantics."""
     body: dict = {}
     if override_verify:
         if not justification.strip():
@@ -772,6 +1167,10 @@ async def approve_story(
         # the default 0 means "no key" (the API would 422 on a 0 anyway —
         # 0 is never "unlimited"). API validates 1..160.
         body = {**body, "max_tool_calls": max_tool_calls}
+    if consumer_story_id.strip():
+        body = {**body, "consumer_story_id": consumer_story_id.strip()}
+    if no_consumer_reason.strip():
+        body = {**body, "no_consumer_reason": no_consumer_reason.strip()}
     return await _story_post(story_id, "approve", body, raw)
 
 
@@ -802,21 +1201,131 @@ async def retry_land(story_id: str, by: str = "", raw: bool = False) -> str:
 
 @_tool
 async def unland_story(story_id: str, by: str = "", raw: bool = False) -> str:
-    """Take a story out of `landing` again (the REST /unland guard decides
-    which statuses are allowed; 409 otherwise)."""
+    """Take a story out of `landing` again (409 unless it is landing).
+
+    Merge-train project: the story leaves its unmerged batch (an open batch is
+    cancelled as a whole). Per-PR project: the story goes back to human_review
+    and its PR stays open (close it with discard_story); if the PR already
+    merged, 409 "already merged" and the story goes done."""
     return await _story_post(
         story_id, "unland", {"by": by} if by.strip() else {}, raw, failed="unland failed"
     )
 
 
 @_tool
+async def accept_story(
+    story_id: str,
+    by: str,
+    title: str = "",
+    description: str = "",
+    acceptance: str = "",
+    raw: bool = False,
+) -> str:
+    """Coordinator triage: accept an unrefined story into the backlog,
+    optionally replacing its title, description and acceptance. `by` must be
+    the project coordinator (403 otherwise); 409 if the story is not unrefined."""
+    if refused := _by_refused("accept_story", by, story_id):
+        return refused
+    body = _drop_none(
+        by=by,
+        title=title if title.strip() else None,
+        description=description if description.strip() else None,
+        acceptance=acceptance if acceptance.strip() else None,
+    )
+    return await _story_post(story_id, "accept", body, raw, failed="accept failed")
+
+
+@_tool
+async def decline_story(story_id: str, by: str, reason: str, raw: bool = False) -> str:
+    """Coordinator triage: decline an unrefined story (it becomes superseded).
+    The required `reason` is stored as a note the filer sees in get_story."""
+    if refused := _by_refused("decline_story", by, story_id):
+        return refused
+    return await _story_post(
+        story_id, "decline", {"by": by, "reason": reason}, raw, failed="decline failed"
+    )
+
+
+@_tool
+async def confirm_landed(
+    story_id: str, merge_sha: str, by: str, note: str = "", raw: bool = False
+) -> str:
+    """Coordinator closes a land-failed story (human_review) whose approved
+    files are verifiably on the target branch: `merge_sha` must be on it and
+    its diff must overlap the approved files. The story becomes done."""
+    if refused := _by_refused("confirm_landed", by, story_id):
+        return refused
+    return await _story_post(
+        story_id,
+        "confirm-landed",
+        {"merge_sha": merge_sha, "by": by, "note": note or None},
+        raw,
+        failed="confirm_landed failed",
+    )
+
+
+@_tool
+async def release_proposal(
+    story_id: str, reason: str | None = None, raw: bool = False
+) -> str:
+    """Owner releases a parked `proposed` story to the backlog. Human callers
+    only (403 for agents); 409 if the story is not proposed. The optional
+    `reason` is stored in the audit event ("not stated" if missing)."""
+    return await _story_post(
+        story_id, "proposal/release", _drop_none(reason=reason), raw,
+        failed="release failed",
+    )
+
+
+@_tool
+async def decline_proposal(story_id: str, reason: str, raw: bool = False) -> str:
+    """Owner declines a parked `proposed` story (it becomes superseded). The
+    required `reason` is stored as a note. Human callers only (403 for agents)."""
+    return await _story_post(
+        story_id, "proposal/decline", {"reason": reason}, raw, failed="decline failed"
+    )
+
+
+@_tool
+async def veto_story(story_id: str, reason: str, raw: bool = False) -> str:
+    """Owner vetoes a tier-2 story that is not done: it moves to `proposed` as
+    tier 3 and the required `reason` is stored as a note. Human callers only
+    (403 for agents)."""
+    return await _story_post(
+        story_id, "veto", {"reason": reason}, raw, failed="veto failed"
+    )
+
+
+@_tool
+async def merge_into(story_id: str, target: str, by: str, raw: bool = False) -> str:
+    """Coordinator triage: fold an unrefined story into an existing target story.
+    Its title, description, acceptance and filed_by become a note on the target
+    and it becomes superseded. Refused when `by` is blank or not the project
+    coordinator, the story is not unrefined, the target is missing, is this
+    story, or is unrefined, done or superseded."""
+    if refused := _by_refused("merge_into", by, story_id):
+        return refused
+    return await _story_post(
+        story_id, "merge_into", {"by": by, "target": target}, raw, failed="merge_into failed"
+    )
+
+
+@_tool
 async def supersede_story(
-    story_id: str, superseded_by: str = "", by: str = "", raw: bool = False
+    story_id: str, reason: str, superseded_by: str = "", by: str = "", raw: bool = False
 ) -> str:
     """Close a story whose work was made irrelevant by another story (a
-    duplicate, a hand-landed fix, an abandoned direction). `superseded_by`
-    names the superseding story id or a free-text note."""
+    duplicate, a hand-landed fix, an abandoned direction). Allowed from
+    failed, human_review, backlog, queued and unrefined; done, superseded and
+    running statuses are refused (409; cancel is only for in-flight runs).
+    Also refused with 409 listing the ids while live stories (not done or
+    superseded) still depend on this one: re-point their depends_on or
+    supersede them first. `superseded_by` names the superseding story id or a
+    free-text note; both it and `by` land in the event trail. `reason` is
+    required (blank is refused with 422) and is stored as a story note and on
+    the status and note events."""
     body = _drop_none(
+        reason=reason,
         by=by if by.strip() else None,
         superseded_by=superseded_by if superseded_by.strip() else None,
     )
@@ -826,7 +1335,11 @@ async def supersede_story(
 @_tool
 async def discard_story(story_id: str, by: str, raw: bool = False) -> str:
     """DESTRUCTIVE: discard a story's kept worktree and branch for good (the
-    work is lost). Requires `by`, the actor asking for it."""
+    work is lost). Requires `by`, the actor asking for it.
+
+    An open PR is first closed (Gitea) or abandoned (Azure DevOps) with one
+    comment; a merged or closed PR is not touched. A forge error gives 502 and
+    the story is not discarded. Refused from landing (unland_story first)."""
     if refused := _by_refused("discard_story", by, story_id):
         return refused
     return await _story_post(story_id, "discard", {}, raw, failed="discard failed")
@@ -834,8 +1347,8 @@ async def discard_story(story_id: str, by: str, raw: bool = False) -> str:
 
 @_tool
 async def delete_story(story_id: str, by: str, raw: bool = False) -> str:
-    """DESTRUCTIVE: delete a story and its history. Requires `by`, the actor
-    asking for it."""
+    """DESTRUCTIVE: delete a story and its history; refused (409) while another
+    live story depends on it. Requires `by`, the actor asking for it."""
     if refused := _by_refused("delete_story", by, story_id):
         return refused
     try:
@@ -843,27 +1356,6 @@ async def delete_story(story_id: str, by: str, raw: bool = False) -> str:
     except RuntimeError as e:
         return f"delete failed: {e}"
     return _out(raw, data, lambda _: f"deleted story {story_id}")
-
-
-@_tool
-async def attach_story_evidence(
-    story_id: str,
-    code_diff: str = "",
-    summary: str | None = None,
-    verify: dict | None = None,
-    raw: bool = False,
-) -> str:
-    """Attach evidence to an externally executed story: the code diff, an
-    optional summary and an optional verify result
-    ({"command": str, "passed": bool, "output": str})."""
-    body = _drop_none(code_diff=code_diff, summary=summary, verify=verify)
-    try:
-        data = await _post(f"/stories/{story_id}/evidence", body)
-    except RuntimeError as e:
-        return f"evidence failed: {e}"
-    return _out(
-        raw, data, lambda d: f"evidence attached ({len(d.get('code_diff') or '')} diff chars)"
-    )
 
 
 @_tool
@@ -879,7 +1371,11 @@ async def get_headless_transcript(story_id: str, raw: bool = False) -> str:
 
 @_tool
 async def retry_story(
-    story_id: str, stage: str, by: str = "", raw: bool = False
+    story_id: str,
+    stage: str,
+    by: str = "",
+    fresh_branch: bool = False,
+    raw: bool = False,
 ) -> str:
     """Resume a failed/backlog/queued story at a chosen pipeline stage:
     "ai_review" (code review only — the coder's worktree is reused),
@@ -887,12 +1383,25 @@ async def retry_story(
     the merge — see story_action override_verify), "executing" (coder re-run
     in the existing worktree, partial work preserved) or "queued" (re-route
     per base_ref). Spec and base_ref are kept; the run is recorded as an
-    operator retry. 409s from any other status, 400 on an unknown stage."""
+    operator retry. 409s from any other status, 400 on an unknown stage.
+    To discard the spec, use respec_story (REST: POST /stories/{id}/re-spec).
+    After a deliberate code-stage fail, post the decision with
+    add_story_note(as_feedback=true), then retry to "queued" or "executing":
+    both keep spec, base_ref and the branch. A description edit alone does
+    not reach the coder.
+    fresh_branch=true (stage queued or executing only; 400 otherwise, 409 for
+    an externally executed story) rebuilds the story from the current tip of
+    its target branch: its PR is closed, its worktree and its local and remote
+    branch fubala/<id> are deleted, and base_ref is set to the new target tip.
+    Id, history and gate record are kept; a branch_reset event records the old
+    and new base_ref."""
     if not stage.strip():
         return "stage must be ai_review | human_review | executing | queued"
-    body = {"stage": stage}
+    body: dict = {"stage": stage}
     if by.strip():
         body["by"] = by
+    if fresh_branch:
+        body["fresh_branch"] = True
     try:
         story = await _post(f"/stories/{story_id}/retry", body)
     except RuntimeError as e:
@@ -915,51 +1424,6 @@ async def respec_story(story_id: str, by: str = "", raw: bool = False) -> str:
 
 
 @_tool
-async def claim_story(story_id: str, claimed_by: str, raw: bool = False) -> str:
-    """Claim a queued external story (execution="external") for your agent:
-    it becomes in_progress and yours to work. 409s when the story is
-    internal, not queued, has unfinished dependencies, or the per-project
-    external WIP limit is reached. You land the code yourself (e.g. a Gitea
-    PR + CI), then call complete_story."""
-    try:
-        story = await _post(f"/stories/{story_id}/claim", {"claimed_by": claimed_by})
-    except RuntimeError as e:
-        return f"claim failed: {e}"
-    return _out(
-        raw, story, lambda s: f"claimed by {s['claimed_by']}\n" + _story_summary(s)
-    )
-
-
-@_tool
-async def complete_story(story_id: str, note: str = "", raw: bool = False) -> str:
-    """Report a claimed external story as finished: it moves to human_review
-    where the operator approves or rejects it. Optional note (e.g. PR link)
-    is recorded on the story."""
-    try:
-        story = await _post(f"/stories/{story_id}/complete", {"note": note})
-    except RuntimeError as e:
-        return f"complete failed: {e}"
-    return _out(raw, story, _story_summary)
-
-
-@_tool
-async def release_story(
-    story_id: str, released_by: str = "", raw: bool = False
-) -> str:
-    """Give up a claim on an external story: back to queued, claim cleared,
-    and the per-project WIP slot frees. The escape hatch for stale claims
-    (agent crashed, context lost) — anyone may release, not just the claimer
-    (claimed_by is self-declared with no auth). Optional `released_by` name
-    is recorded on the event as who released it."""
-    body = {"by": released_by} if released_by.strip() else {}
-    try:
-        story = await _post(f"/stories/{story_id}/release", body)
-    except RuntimeError as e:
-        return f"release failed: {e}"
-    return _out(raw, story, _story_summary)
-
-
-@_tool
 async def wait_for_story(
     story_id: str,
     until: str = "human_review,done,failed",
@@ -967,12 +1431,14 @@ async def wait_for_story(
     raw: bool = False,
     ctx: Context | None = None,
 ) -> str:
-    """Block until the story reaches one of the comma-separated target statuses
-    (default "human_review,done,failed") or the timeout hits. Returns the story
-    summary; poll cadence ~1s. MCP clients get a progress notification each
+    """The default way to wait for one story: block until it reaches one of
+    the comma-separated target statuses (default "human_review,done,failed")
+    or the timeout hits (maximum 1500 s; larger values are clamped). Returns
+    the story summary; poll cadence ~1s. MCP clients get a progress notification each
     poll and an info log line whenever the observed status changes. This tool
     stands in for GET /stories/events: an endless SSE stream cannot be a
     single tool call."""
+    timeout_seconds = min(timeout_seconds, WAIT_MAX_S)
     wanted = {s.strip() for s in until.split(",") if s.strip()}
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_seconds
@@ -1011,6 +1477,45 @@ async def wait_for_story(
                 last_status = status
         await asyncio.sleep(1)
 
+
+@_tool
+async def wait_for_events(
+    project: str | None = None,
+    kinds: str | None = None,
+    since_cursor: int | None = None,
+    timeout_s: int = WAIT_MAX_S,
+    raw: bool = False,
+) -> str:
+    """THE way to wait for anything that needs you: long-polls and returns as
+    soon as a story reaches a gate (human_review spec/code), fails (deliberately
+    or not), lands, is done, its train batch turns red, a post-merge check on the default branch
+    turns red or a story is filed as unrefined;
+    an empty list at the timeout (0..1500 s). kinds: comma-separated subset of
+    gate,failed_deliberate,failed,landing,done,train_red,intake,post_merge_red
+    (default all). Pass the
+    returned cursor as since_cursor on the next call so nothing is missed."""
+    params: dict = {"timeout_s": timeout_s}
+    if project:
+        params["project"] = project
+    if kinds:
+        params["kinds"] = kinds
+    if since_cursor is not None:
+        params["since_cursor"] = since_cursor
+    data = await _request(
+        "GET", f"/stories/wait-for-events?{urlencode(params)}", timeout=timeout_s + 30
+    )
+    if raw:
+        return _raw(data)
+    lines = [
+        f"{e['id']} {e['kind']}{'/' + e['stage'] if e.get('stage') else ''}"
+        f" {e['story_id']} [{e.get('project_id') or '-'}] {e['title']}"
+        + (f" filed_by: {e['filed_by']}" if e.get("filed_by") else "")
+        + (f" review_cycle: {e['review_cycle']}" if e.get("review_cycle") else "")
+        + (f" — {e['reason']}" if e.get("reason") else "")
+        for e in data["events"]
+    ]
+    return "\n".join(lines or ["no events"]) + f"\ncursor: {data['cursor']}"
+
 # ---- compact renderers for the non-story tools -------------------------------
 
 
@@ -1030,6 +1535,22 @@ def _fmt(data) -> str:
     return "\n".join(f"- {k}: {_short(v)}" for k, v in data.items()) or "(empty)"
 
 
+def _scope_text(scope: dict | None) -> str:
+    if not scope or not scope.get("version"):
+        return "scope: not set"
+    return (
+        f"scope v{scope['version']} by {scope.get('author') or '-'}\n"
+        f"in scope: {scope.get('in_scope') or '-'}\n"
+        f"out of scope: {scope.get('out_of_scope') or '-'}\n"
+        f"boundaries: {scope.get('boundaries') or '-'}"
+    )
+
+
+def _project_text(p: dict) -> str:
+    rest = {k: v for k, v in p.items() if k != "scope"}
+    return _fmt(rest) + "\n" + _scope_text(p.get("scope"))
+
+
 def _fmt_list(items: list, line) -> str:
     return "\n".join(line(i) for i in items) if items else "(none)"
 
@@ -1037,14 +1558,19 @@ def _fmt_list(items: list, line) -> str:
 def _project_line(p: dict) -> str:
     return (
         f"- {p['id'][:8]}: {p['name']} → {p['root']} ({p.get('story_count', 0)} stories,"
-        f" {p.get('executor')}, {p.get('delivery')})"
+        f" {p.get('executor')}, {p.get('delivery')}, {p.get('forge')})"
     )
+
+
+def _waiting_suffix(e: dict) -> str:
+    return f", {e['waiting_count']} waiting" if e.get("waiting_count") else ""
 
 
 def _epic_line(e: dict) -> str:
     return (
-        f"- {e['id'][:8]}: {e['title']} [{e.get('status')}]"
-        f" ({e.get('done_count', 0)}/{e.get('story_count', 0)} done)"
+        f"- {e['id'][:8]}: {e['title']} [{e.get('status')}/{e.get('state')}]"
+        f" ({e.get('done_count', 0)}/{e.get('story_count', 0)} done{_waiting_suffix(e)})"
+        + (f" [target {e['target_branch']}]" if e.get("target_branch") else "")
     )
 
 
@@ -1056,10 +1582,6 @@ def _provider_line(p: dict) -> str:
         f" {'enabled' if p.get('enabled') else 'disabled'}, {key},"
         f" {len(p.get('models') or [])} models)"
     )
-
-
-def _session_line(s: dict) -> str:
-    return f"- {s['id'][:8]}: {s['title']} ({s['model']})"
 
 
 async def _call(method: str, path: str, body: dict | None, failed: str):
@@ -1085,7 +1607,7 @@ async def get_project(project: str, raw: bool = False) -> str:
     found = next((p for p in await _get("/projects") if p["id"] == project_id), None)
     if found is None:
         return f"project {project_id} not found"
-    return _out(raw, found, _fmt)
+    return _out(raw, found, _project_text)
 
 
 @_tool
@@ -1093,8 +1615,12 @@ async def create_project(
     name: str,
     root: str,
     extra_paths: list[str] | None = None,
+    live_namespaces: list[str] | None = None,
+    live_grace_h: int | None = None,
     verify_command: str | None = None,
     test_command: str | None = None,
+    post_merge_command: str | None = None,
+    post_merge_on_red: str | None = None,
     executor: str | None = None,
     delivery: str | None = None,
     pr_api_base: str | None = None,
@@ -1102,17 +1628,43 @@ async def create_project(
     pr_repo: str | None = None,
     pr_base_branch: str | None = None,
     pr_token_file: str | None = None,
+    forge: str | None = None,
+    extra_repo_ids: list[str] | None = None,
+    repo_id: str | None = None,
+    clone_url: str | None = None,
+    active_limit: int | None = None,
+    maintenance_rank: int | None = None,
     raw: bool = False,
 ) -> str:
-    """Create a project (workspace). executor "internal" | "external";
+    """Create a project (workspace). executor "internal" | "headless";
     delivery "merge" | "push" (push opens a PR through pr_api_base/pr_repo; pr_web_base is the
-    optional public Gitea URL used for stored PR links)."""
+    optional public Gitea URL used for stored PR links). forge "gitea" (default) |
+    "azure_devops" | "github" | "bitbucket" (github refuses the merge train); azure_devops needs delivery=push, pr_api_base, pr_repo as
+    "<project>/<repo>", pr_base_branch and pr_token_file, and no merge train; bitbucket
+    needs the same, with pr_repo as "<workspace>/<repo>" and pr_api_base e.g.
+    https://api.bitbucket.org. extra_repo_ids: \
+Repo ids
+    staged read-only (repo:<name>) for every story of the project.
+    repo_id or clone_url (not both): the project's primary repo; clone_url registers a
+    new Repo when no repo has that URL. When root does not exist it is cloned from the
+    repo's mirror (default branch) and the result carries checkout_sha; an existing
+    root is never touched.
+    post_merge_command: the post-merge check command (blank = off; inert while
+    merge_train is on); post_merge_on_red "alert" (default) | "pause_landing".
+    live_namespaces: namespaces read (read-only) for the running images.
+    live_grace_h (>= 0, default 24): hours after done before a story not yet live is reported.
+    active_limit (>= 1, default 2) and maintenance_rank (>= 0, default 0) are
+    human-only: an agent that sends either gets 403."""
     body = _drop_none(
         name=name,
         root=root,
         extra_paths=extra_paths,
+        live_namespaces=live_namespaces,
+        live_grace_h=live_grace_h,
         verify_command=verify_command,
         test_command=test_command,
+        post_merge_command=post_merge_command,
+        post_merge_on_red=post_merge_on_red,
         executor=executor,
         delivery=delivery,
         pr_api_base=pr_api_base,
@@ -1120,6 +1672,12 @@ async def create_project(
         pr_repo=pr_repo,
         pr_base_branch=pr_base_branch,
         pr_token_file=pr_token_file,
+        forge=forge,
+        extra_repo_ids=extra_repo_ids,
+        repo_id=repo_id,
+        clone_url=clone_url,
+        active_limit=active_limit,
+        maintenance_rank=maintenance_rank,
     )
     data, err = await _call("POST", "/projects", body, "create project failed")
     return err or _out(raw, data, lambda d: "created\n" + _project_line(d))
@@ -1128,19 +1686,116 @@ async def create_project(
 @_tool
 async def update_project(project_id: str, fields: dict, raw: bool = False) -> str:
     """Edit a project. `fields` is the PATCH body: any of name, root,
-    extra_paths, verify_command, test_command, enabled, executor, delivery,
-    pr_api_base, pr_web_base, pr_repo, pr_base_branch, pr_token_file,
-    ab_headless_share,
+    extra_paths, live_namespaces (namespaces read for running images), live_grace_h (int >= 0),
+    verify_command,
+    test_command, post_merge_command (the
+    post-merge check command; null or blank = off; stored but inert while
+    merge_train is on), post_merge_on_red ("alert" | "pause_landing"; null
+    reads as "alert"), enabled, executor, delivery,
+    pr_api_base, pr_web_base, pr_repo, pr_base_branch, pr_token_file, forge
+    ("gitea" | "azure_devops" | "github" | "bitbucket"; null or "" = gitea; github refuses the merge train),
     default_gate_spec, default_gate_code, protected_globs, frozen_globs,
-    auto_max_diff_lines, merge_train, train_window_s, train_max,
+    regenerate_on_conflict (list of {glob, command}; null or [] clears it),
+    auto_max_diff_lines, merge_train, land_job (false = this repo has no CI
+    land job; Fubala merges a green, up-to-date PR at once. Gitea only; ignored
+    for Azure DevOps (async merge completion) and Bitbucket), train_window_s, train_max,
+    weight (>= 1, null = 1), max_slots (>= 1, null = no cap),
+    active_limit (>= 1, null = 2) and maintenance_rank (>= 0, null = 0),
+    both human-only (an agent gets 403),
     brief_token_budget (>= 1), brief_in_spec_prompt (send only the brief's
     Owner rules and Non-goals, plus the epic description, to the spec
     writer), code_graph_enabled (code-review-graph: an MCP server for CLI
-    sessions plus an impact report at every code review)."""
+    sessions plus an impact report at every code review), require_epic
+    (deprecated and ignored: every story gets an epic; the response carries
+    a deprecations entry), coordinator (free
+    text naming the agent or session that coordinates the project, never a
+    token; null or "" clears it), extra_repo_ids (list of Repo ids staged
+    read-only for every story; null or [] clears it), review_every (landed
+    commits between reviews; an agent may only lower it to 1 or more, 0 = off
+    and raising it are human-only), review_methods (object merged per method:
+    {"move_check": {"enabled": bool, "min_block_lines": int >= 1}, "static":
+    {"enabled": bool}, "complexity": {"enabled": bool, "max_cc_growth": int
+    >= 0, "min_confidence": int 0-100}, "security": {"enabled": bool,
+    "min_severity": "low" | "medium" | "high"}, "diff_coverage": {"enabled":
+    bool, "min_percent": number 0-100}}: the mechanical move check for
+    move_only and refactor stories, ruff and mypy findings on the changed
+    lines of the code review (default off; a missing tool makes the review
+    incomplete), dead code (vulture, at min_confidence) on the changed
+    lines plus each changed function whose cyclomatic complexity grew by
+    more than max_cc_growth, base against head (radon for Python, lizard for
+    other languages; default off; a missing, failed or timed-out tool makes
+    the review incomplete), bandit and semgrep findings on the changed
+    lines at or above min_severity (default off; a missing tool makes the
+    review incomplete), and coverage of the changed non-test Python
+    lines during the changed-test run (default off; below min_percent the
+    review requests changes and lists the uncovered lines, no coverage
+    result makes it incomplete); loosening is human-only: an agent that sets
+    enabled to false, lowers min_block_lines, min_severity or min_percent or
+    raises max_cc_growth or min_confidence gets 403, an agent may turn a
+    method on, raise min_block_lines, min_severity or min_percent or lower
+    max_cc_growth or
+    min_confidence)."""
     if not fields:
         return "nothing to update — pass at least one field"
     data, err = await _call("PATCH", f"/projects/{project_id}", fields, "update project failed")
     return err or _out(raw, data, _project_line)
+
+
+@_tool
+async def get_project_review_status(project_id: str, raw: bool = False) -> str:
+    """The project's review cadence: review_every, status (ok | off |
+    unavailable), commits landed since the baseline, commits until the next
+    review triggers, the last completed cycle, the open cycle and open_cycle_holders (id, title,
+    status of each story that still holds the open cycle). Read-only."""
+    data, err = await _call(
+        "GET", f"/projects/{project_id}/review-status", None, "review status failed"
+    )
+    return err or _out(raw, data, _raw)
+
+
+@_tool
+async def list_project_review_cycles(project_id: str, raw: bool = False) -> str:
+    """The project's review cycle history, newest first: range, review story,
+    status (open | done | abandoned), opened_at and completed_at. Read-only."""
+    data, err = await _call(
+        "GET", f"/projects/{project_id}/review-cycles", None, "review cycles failed"
+    )
+    return err or _out(raw, data, lambda d: _raw(d))
+
+
+@_tool
+async def postpone_review_cycle(
+    project_id: str, cycle_id: str, reason: str, by: str = "local", raw: bool = False
+) -> str:
+    """Human-only: postpone the project's open review cycle, once, with a
+    written reason. The review story moves to backlog and the soft freeze
+    lifts; at 2 x review_every commits the review comes back urgent. An agent
+    token gets 403; a second postponement gets 409."""
+    data, err = await _call(
+        "POST",
+        f"/projects/{project_id}/review-cycles/{cycle_id}/postpone",
+        {"reason": reason, "by": by},
+        "postpone failed",
+    )
+    return err or _out(raw, data, lambda d: _raw(d))
+
+
+@_tool
+async def abandon_review_cycle(
+    project_id: str, cycle_id: str, reason: str, by: str = "local", raw: bool = False
+) -> str:
+    """Human-only: abandon the project's open review cycle, with a written
+    reason. The cycle becomes abandoned (not done), its review story and
+    every live story in its dependent tree are superseded, and the next cycle
+    starts again from this cycle's from_sha. An agent token gets 403; a cycle
+    that is not open or has a mid-run story gets 409."""
+    data, err = await _call(
+        "POST",
+        f"/projects/{project_id}/review-cycles/{cycle_id}/abandon",
+        {"reason": reason, "by": by},
+        "abandon failed",
+    )
+    return err or _out(raw, data, lambda d: _raw(d))
 
 
 @_tool
@@ -1181,7 +1836,7 @@ async def get_project_train(
             f"{project.get('train_pause_reason')}"
             f" (since {project.get('train_paused_at')})\n"
         )
-    return head + _fmt(data)
+    return head + ("\n".join(_train_batch_lines(b) for b in data) or "(empty)")
 
 
 async def _train_post(
@@ -1198,10 +1853,37 @@ def _train_batch_line(b: dict) -> str:
     )
 
 
+def _train_round_line(r: dict) -> str:
+    line = (
+        f"  round {r.get('round')}/{r.get('max_rounds')}: "
+        f"{', '.join(r.get('files') or []) or '-'} ({r.get('mode') or '?'}) -> {r.get('outcome')}"
+    )
+    return line + (f": {r['park_reason']}" if r.get("park_reason") else "")
+
+
+def _train_batch_lines(b: dict) -> str:
+    line = _train_batch_line(b)
+    if b.get("ci_contexts"):
+        line += f", contexts {_short(b['ci_contexts'], 300)}"
+    line += (
+        f", red_runs {b.get('red_runs')}, infra_retries {b.get('infra_retries')}"
+        f", age {b.get('age_s')}s"
+    )
+    lines = [line]
+    for m in b["members"]:
+        if m.get("conflict_rounds"):
+            lines.append(f" {m['id']}:")
+            lines.extend(_train_round_line(r) for r in m["conflict_rounds"])
+    return "\n".join(lines)
+
+
 def _train_pause_line(p: dict) -> str:
     if not p.get("train_paused"):
         return f"train of {p['name']} runs"
-    return f"train of {p['name']} paused by {p.get('train_paused_by')}: {p.get('train_pause_reason')}"
+    return (
+        f"train of {p['name']} paused by {p.get('train_paused_by')}: "
+        f"{p.get('train_pause_reason')}"
+    )
 
 
 @_tool
@@ -1228,6 +1910,20 @@ async def resume_project_train(
         project_id, "resume", _drop_none(by=by, reason=reason.strip() or None), raw,
         "resume failed", _train_pause_line,
     )
+
+
+@_tool
+async def resume_project_landing(project_id: str, by: str, reason: str, raw: bool = False) -> str:
+    """Clear a post-merge landing pause so waiting green stories land again.
+    Requires `by` and a `reason`. No story's post_merge_state changes and no
+    green run is faked: the next red run pauses landing again."""
+    if refused := _by_refused("resume_project_landing", by, project_id):
+        return refused
+    data, err = await _call(
+        "POST", f"/projects/{project_id}/landing/resume",
+        {"by": by, "reason": reason}, "landing resume failed",
+    )
+    return err or _out(raw, data, _train_pause_line)
 
 
 @_tool
@@ -1264,7 +1960,7 @@ async def land_train_batch_now(
 ) -> str:
     """DESTRUCTIVE: merge an OPEN batch PR now. 409 unless the batch CI is
     green (required checks, else every context) and the PR does not touch
-    .gitea/ (use force_merge_train_batch). Requires `by`."""
+    the forge's CI paths (.gitea/ on Gitea) (use force_merge_train_batch). Requires `by`."""
     if refused := _by_refused("land_train_batch_now", by, batch_id):
         return refused
     return await _train_post(
@@ -1277,8 +1973,8 @@ async def land_train_batch_now(
 async def force_merge_train_batch(
     project_id: str, batch_id: str, by: str, reason: str, raw: bool = False
 ) -> str:
-    """DESTRUCTIVE: merge a green OPEN batch PR even when it touches .gitea/
-    (land-now refuses those). Requires `by` and a `reason`; the PR, sha and
+    """DESTRUCTIVE: merge a green OPEN batch PR even when it touches the forge's CI
+    paths, .gitea/ on Gitea (land-now refuses those). Requires `by` and a `reason`; the PR, sha and
     reason are recorded on every member."""
     if refused := _by_refused("force_merge_train_batch", by, batch_id):
         return refused
@@ -1289,19 +1985,8 @@ async def force_merge_train_batch(
 
 
 @_tool
-async def get_executor_report(project_id: str, raw: bool = False) -> str:
-    """Read-only A/B comparison between the CODE executors (internal pump vs
-    headless) over the project's stories."""
-    data, err = await _call(
-        "GET", f"/projects/{project_id}/executor-report", None, "executor report failed"
-    )
-    return err or _out(raw, data, _fmt)
-
-
-@_tool
 async def browse_fs(path: str | None = None, raw: bool = False) -> str:
     """List the subdirectories of a server-side path (home when omitted)."""
-    from urllib.parse import quote
 
     url = "/projects/fs/browse" + (f"?path={quote(path, safe='')}" if path else "")
     data, err = await _call("GET", url, None, "browse failed")
@@ -1313,38 +1998,6 @@ async def browse_fs(path: str | None = None, raw: bool = False) -> str:
         lambda d: f"{d['path']} (parent: {d['parent']})\n"
         + _fmt_list(d["dirs"], lambda x: f"- {x['name']}"),
     )
-
-
-# ---- permissions -------------------------------------------------------------
-
-
-@_tool
-async def list_pending_permissions(raw: bool = False) -> str:
-    """Path-permission requests a story or chat run is waiting on."""
-    data, err = await _call("GET", "/permissions/pending", None, "permissions failed")
-    return err or _out(
-        raw,
-        data,
-        lambda d: _fmt_list(
-            d, lambda r: f"- {r['id']}: {r['kind']} {r['value']} ({r.get('reason') or ''})"
-        ),
-    )
-
-
-@_tool
-async def decide_permission(
-    request_id: str, decision: str, remember: bool = True, raw: bool = False
-) -> str:
-    """Approve or deny a pending permission request (decision "approve" |
-    "deny"). remember=True also adds an approved path to the project's
-    allowed roots."""
-    data, err = await _call(
-        "POST",
-        f"/permissions/{request_id}/decide",
-        {"decision": decision, "remember": remember},
-        "decide failed",
-    )
-    return err or _out(raw, data, lambda d: f"permission {d['id']}: {d['status']}")
 
 
 # ---- epics -------------------------------------------------------------------
@@ -1363,11 +2016,41 @@ async def get_epic(epic_id: str, raw: bool = False) -> str:
 
 
 @_tool
-async def create_epic(title: str, description: str = "", raw: bool = False) -> str:
-    """Create an epic (a grouping of stories)."""
-    data, err = await _call(
-        "POST", "/epics", {"title": title, "description": description}, "create epic failed"
+async def create_epic(
+    title: str,
+    description: str = "",
+    goal: str | None = None,
+    in_scope: str | None = None,
+    out_of_scope: str | None = None,
+    done_criterion: str | None = None,
+    target_branch: str | None = None,
+    projects: list[str] | None = None,
+    asked_by: str | None = None,
+    asked_at: str | None = None,
+    asked_words: str | None = None,
+    done_when: str | None = None,
+    raw: bool = False,
+) -> str:
+    """Create an epic (a grouping of stories) with an optional scope. projects
+    is a list of project ids or names (at least one; omitted is allowed only
+    when exactly one project exists). The epic starts planned. Human
+    callers only: an agent gets 403 and files a proposal instead (create_story
+    with proposal_grows, proposal_why, proposal_unlocks)."""
+    body = _drop_none(
+        title=title,
+        description=description,
+        goal=goal,
+        in_scope=in_scope,
+        out_of_scope=out_of_scope,
+        done_criterion=done_criterion,
+        target_branch=target_branch,
+        projects=projects,
+        asked_by=asked_by,
+        asked_at=asked_at,
+        asked_words=asked_words,
+        done_when=done_when,
     )
+    data, err = await _call("POST", "/epics", body, "create epic failed")
     return err or _out(raw, data, lambda d: "created\n" + _epic_line(d))
 
 
@@ -1377,14 +2060,197 @@ async def update_epic(
     title: str | None = None,
     description: str | None = None,
     status: str | None = None,
+    goal: str | None = None,
+    in_scope: str | None = None,
+    out_of_scope: str | None = None,
+    done_criterion: str | None = None,
+    target_branch: str | None = None,
+    projects: list[str] | None = None,
+    asked_by: str | None = None,
+    asked_at: str | None = None,
+    asked_words: str | None = None,
+    done_when: str | None = None,
     raw: bool = False,
 ) -> str:
-    """Edit an epic; status is "open" | "done" | "archived"."""
-    body = _drop_none(title=title, description=description, status=status)
+    """Edit an epic; status is "open" | "done" | "archived". projects replaces
+    the linked projects (ids or names; removing one that still has stories in
+    the epic is a 409). Agents may change
+    title and description and close an epic; changing a scope field (goal,
+    in_scope, out_of_scope, done_criterion) or reopening a done or archived
+    epic is human-only (403): file a proposal instead (create_story with
+    proposal_grows, proposal_why, proposal_unlocks). target_branch is a
+    "proto/..." name; it is locked (409) once a story of the epic has started.
+    Clearing it needs the REST API (explicit null)."""
+    body = _drop_none(
+        title=title,
+        description=description,
+        status=status,
+        goal=goal,
+        in_scope=in_scope,
+        out_of_scope=out_of_scope,
+        done_criterion=done_criterion,
+        target_branch=target_branch,
+        projects=projects,
+        asked_by=asked_by,
+        asked_at=asked_at,
+        asked_words=asked_words,
+        done_when=done_when,
+    )
     if not body:
         return "nothing to update — pass at least one field"
     data, err = await _call("PATCH", f"/epics/{epic_id}", body, "update epic failed")
     return err or _out(raw, data, _epic_line)
+
+
+@_tool
+async def fulfil_ask(
+    note: str, story_id: str = "", epic_id: str = "", raw: bool = False
+) -> str:
+    """Mark an ask fulfilled once its done_when is met (the pipeline status is not
+    checked). Pass exactly one of story_id or epic_id; note is one line, <= 300
+    characters. 400 without an ask, 409 when already fulfilled."""
+    if bool(story_id) == bool(epic_id):
+        return "pass exactly one of story_id or epic_id"
+    path = f"/stories/{story_id}/fulfil_ask" if story_id else f"/epics/{epic_id}/fulfil_ask"
+    data, err = await _call("POST", path, {"note": note}, "fulfil_ask failed")
+    if err:
+        return err
+    return _out(raw, data, lambda d: f"fulfilled {d['id']}: {d.get('fulfilled_note')}")
+
+
+def _project_epics_text(d: dict) -> str:
+    lines = [f"active {d['active_count']}/{d['active_limit']}"]
+    for e in d["epics"]:
+        c = e["counts"]
+        lines.append(
+            f"- #{e['rank']} [{e.get('state') or e['status']}] {e['title']} ({e['id'][:8]})"
+            f" total {c['total']}, done {c['done']}, in_flight {c['in_flight']},"
+            f" backlog {c['backlog']}, failed {c['failed']}"
+            + (" READY TO CLOSE" if e.get("ready_to_close") else "")
+        )
+    np = d.get("next_planned")
+    if np:
+        lines.append(f"next planned: {np['title']} ({np['id'][:8]}), offer for activation")
+    return "\n".join(lines)
+
+
+@_tool
+async def list_project_epics(project_id: str, raw: bool = False) -> str:
+    """A project's epics in rank order (open first, then done and archived) with
+    story counts per epic: total, done, in_flight, backlog, failed. An active
+    epic whose counted stories (in every linked project) are all done, with at
+    least one, is marked READY TO CLOSE. A final line `next planned: ...` names
+    the lowest-ranked planned epic when one is ready to close or a slot is
+    free; offer it for activation. Nothing is activated or closed automatically."""
+    data, err = await _call("GET", f"/projects/{project_id}/epics", None, "list epics failed")
+    return err or _out(raw, data, _project_epics_text)
+
+
+@_tool
+async def rank_epic(
+    project_id: str, epic_id: str, rank: int, by: str = "", raw: bool = False
+) -> str:
+    """Move an open, non-maintenance epic to 1-based position rank among the
+    project's open epics (clamped to last); human or the project's coordinator
+    (pass `by`), else 403; 409 for a maintenance or closed epic, 404 when not
+    linked to the project."""
+    body = {"rank": rank, **({"by": by} if by else {})}
+    data, err = await _call(
+        "PUT", f"/projects/{project_id}/epics/{epic_id}/rank", body, "rank epic failed"
+    )
+    return err or _out(raw, data, _project_epics_text)
+
+
+@_tool
+async def activate_epic(epic_id: str, by: str = "", raw: bool = False) -> str:
+    """Make an open epic active; human or the project's coordinator (pass `by`),
+    else 403. Refused with 409
+    when a linked project is at its active-epic limit; the reason names the
+    project and the active epics. Closing is update_epic status done."""
+    data, err = await _call(
+        "POST", f"/epics/{epic_id}/activate", {"by": by} if by else None, "activate epic failed"
+    )
+    return err or _out(raw, data, lambda d: "activated\n" + _epic_line(d))
+
+
+@_tool
+async def sync_epic_main(
+    epic_id: str,
+    project: str | None = None,
+    on_conflict: str = "fail",
+    by: str = "",
+    raw: bool = False,
+) -> str:
+    """Merge the default-branch tip into the epic's prototype branch on demand;
+    human-only (403 for agents). Returns 409 on a conflict (the files are
+    listed, the branch stays unchanged) or a missing target branch. With
+    `on_conflict="story"` a conflict instead files one code story in the epic
+    that merges the default branch into the target branch and resolves the
+    conflicts (filed_by `by`); a repeat call while it is open returns the same
+    story. `project` is required when the epic links several projects."""
+    body: dict = {}
+    if project:
+        body["project"] = project
+    if on_conflict != "fail":
+        body["on_conflict"] = on_conflict
+    if by:
+        body["by"] = by
+    data, err = await _call(
+        "POST", f"/epics/{epic_id}/sync-main", body or None, "sync epic main failed"
+    )
+    return err or _out(
+        raw,
+        data,
+        lambda d: (
+            f"conflict -> story {d['story_id']}"
+            if d.get("story_id")
+            else f"{d['status']}: {d['target_branch']} at {d['sha'][:12]}"
+        ),
+    )
+
+
+@_tool
+async def promote_epic(
+    epic_id: str, by: str, project: str | None = None, raw: bool = False
+) -> str:
+    """Promote a prototype epic: files ONE UNREFINED story in the project's
+    default epic (filed_by `by`) holding the branch, its head sha, the epic's
+    done stories, the diff stat, the drift and the files changed on both
+    sides, for the project coordinator to refine. No PR, no merge; when the
+    story is done the epic closes and the branch is deleted, a decline leaves
+    both. Human-only (403 for agents). 409 without a target branch or
+    coordinator, or while a promote story is open (its id is named)."""
+    body = {"by": by, **({"project": project} if project else {})}
+    data, err = await _call("POST", f"/epics/{epic_id}/promote", body, "promote epic failed")
+    return err or _out(raw, data, lambda d: f"filed {d['id']} (unrefined): {d['title']}")
+
+
+@_tool
+async def abandon_epic(epic_id: str, raw: bool = False) -> str:
+    """Abandon a prototype epic in one action; human-only (403 for agents).
+    Supersedes its open stories (in-flight ones are cancelled first), retires
+    its target batches, deletes the prototype branch, records the former tip
+    sha in an `abandoned` epic event and archives the epic. 409 without a
+    target branch or when the remote delete fails (retry finishes the job); a
+    second call is a noop."""
+    data, err = await _call("POST", f"/epics/{epic_id}/abandon", None, "abandon epic failed")
+    return err or _out(
+        raw,
+        data,
+        lambda d: d["status"]
+        if d["status"] == "noop"
+        else f"abandoned {d['target_branch']}: {len(d['stories'])} stories superseded",
+    )
+
+
+@_tool
+async def plan_epic(epic_id: str, by: str = "", raw: bool = False) -> str:
+    """Move an open epic back to planned; human or the project's coordinator
+    (pass `by`), else 403. Closing is update_epic status done."""
+    data, err = await _call(
+        "POST", f"/epics/{epic_id}/plan", {"by": by} if by else None, "plan epic failed"
+    )
+    return err or _out(raw, data, lambda d: "planned\n" + _epic_line(d))
 
 
 @_tool
@@ -1395,6 +2261,134 @@ async def delete_epic(epic_id: str, by: str, raw: bool = False) -> str:
         return refused
     data, err = await _call("DELETE", f"/epics/{epic_id}", None, "delete epic failed")
     return err or _out(raw, data, lambda _: f"deleted epic {epic_id}")
+
+
+# ---- schedules ---------------------------------------------------------------
+
+
+def _schedule_line(s: dict) -> str:
+    last = s.get("last_run")
+    return (
+        f"- {s['id'][:8]}: {s['name']} [{s['cron']} {s['timezone']}]"
+        f" next: {s.get('next_run') or 'paused'},"
+        f" last: {last['story_id'][:8] + ' ' + last['outcome'] if last else 'never'},"
+        f" skips: {s.get('skip_count', 0)}"
+    )
+
+
+@_tool
+async def list_schedules(project: str | None = None, raw: bool = False) -> str:
+    """List the schedules (cron-driven story templates) with next run, last
+    run and skip count; `project` (id, id prefix or name) filters."""
+    path = "/schedules"
+    if project:
+        try:
+            path += f"?project_id={await _resolve_project(project)}"
+        except (RuntimeError, ValueError) as e:
+            return f"project lookup failed: {e}"
+    data, err = await _call("GET", path, None, "list schedules failed")
+    return err or _out(raw, data, lambda d: _fmt_list(d, _schedule_line))
+
+
+@_tool
+async def get_schedule(schedule_id: str, raw: bool = False) -> str:
+    """One schedule by id, with its template and its newest 20 firings
+    (filed stories and skips with their reason)."""
+    data, err = await _call("GET", f"/schedules/{schedule_id}", None, "get schedule failed")
+    return err or _out(raw, data, _fmt)
+
+
+@_tool
+async def create_schedule(
+    name: str,
+    project_id: str,
+    cron: str,
+    title: str,
+    timezone: str = "UTC",
+    description: str = "",
+    acceptance: str = "",
+    kind: str = "code",
+    enabled: bool = True,
+    input_block: dict | None = None,
+    gate_spec: str = "human",
+    gate_code: str = "human",
+    raw: bool = False,
+) -> str:
+    """Create a schedule: at each match of the 5-field `cron` (in `timezone`)
+    one urgent story is filed from the template. `input_block`
+    {"kind": "open_pull_requests", "head_prefix": "renovate/"} pastes the
+    matching open pull requests into the story (no match: no story).
+    `gate_spec`/`gate_code` (human|auto) are stamped on the filed stories.
+    Human callers only: an agent gets 403."""
+    body = {
+        "name": name,
+        "project_id": project_id,
+        "cron": cron,
+        "timezone": timezone,
+        "title": title,
+        "description": description,
+        "acceptance": acceptance,
+        "kind": kind,
+        "enabled": enabled,
+        "input_block": input_block,
+        "gate_spec": gate_spec,
+        "gate_code": gate_code,
+    }
+    data, err = await _call("POST", "/schedules", body, "create schedule failed")
+    return err or _out(raw, data, lambda d: "created\n" + _schedule_line(d))
+
+
+@_tool
+async def update_schedule(
+    schedule_id: str,
+    name: str | None = None,
+    project_id: str | None = None,
+    cron: str | None = None,
+    timezone: str | None = None,
+    title: str | None = None,
+    description: str | None = None,
+    acceptance: str | None = None,
+    kind: str | None = None,
+    enabled: bool | None = None,
+    input_block: dict | None = None,
+    gate_spec: str | None = None,
+    gate_code: str | None = None,
+    raw: bool = False,
+) -> str:
+    """Edit a schedule; enabled=false pauses it. `input_block`,
+    `gate_spec` and `gate_code` as in create_schedule (an omitted
+    `input_block` is kept). Human callers only: an agent gets 403."""
+    body = _drop_none(
+        name=name,
+        project_id=project_id,
+        cron=cron,
+        timezone=timezone,
+        title=title,
+        description=description,
+        acceptance=acceptance,
+        kind=kind,
+        enabled=enabled,
+        input_block=input_block,
+        gate_spec=gate_spec,
+        gate_code=gate_code,
+    )
+    if not body:
+        return "nothing to update — pass at least one field"
+    data, err = await _call("PATCH", f"/schedules/{schedule_id}", body, "update schedule failed")
+    return err or _out(raw, data, _schedule_line)
+
+
+@_tool
+async def delete_schedule(schedule_id: str, by: str, raw: bool = False) -> str:
+    """DESTRUCTIVE: delete a schedule and its firing history (its stories are
+    kept). Requires `by`, the actor asking for it. Human callers only: an
+    agent gets 403."""
+    if refused := _by_refused("delete_schedule", by, schedule_id):
+        return refused
+    data, err = await _call(
+        "DELETE", f"/schedules/{schedule_id}", None, "delete schedule failed"
+    )
+    return err or _out(raw, data, lambda _: f"deleted schedule {schedule_id}")
 
 
 # ---- settings ----------------------------------------------------------------
@@ -1415,7 +2409,9 @@ async def patch_settings(values: dict, by: str, raw: bool = False) -> str:
     test_slots verify runs at once; max_parallel_stories is a deprecated alias
     of model_slots; worker_fallback_parallel is the max coder runs on the backend
     node at once when the dev node is full, default 2, 0 = never: stories wait
-    for the dev node, only valid with run_executor=pod); an explicit null
+    for the dev node, only valid with run_executor=pod; worker_pending_limit_s is
+    how long such a pod may stay Pending on the dev node before it requeues,
+    default 1800); an explicit null
     resets a key to its default. Requires
     `by`, the actor asking for it."""
     if refused := _by_refused("patch_settings", by, "settings"):
@@ -1430,6 +2426,24 @@ async def patch_settings(values: dict, by: str, raw: bool = False) -> str:
 async def get_prompt_defaults(raw: bool = False) -> str:
     """The built-in default prompts the prompt settings override."""
     data, err = await _call("GET", "/settings/prompt_defaults", None, "prompt defaults failed")
+    return err or _out(raw, data, _fmt)
+
+
+@_tool
+async def retention_preview(raw: bool = False) -> str:
+    """Dry run of the daily retention sweep: the worktrees, headless files, db
+    backups and cache actions that would go, with bytes. Deletes nothing."""
+    data, err = await _call(
+        "GET", "/settings/retention/preview", None, "retention preview failed"
+    )
+    return err or _out(raw, data, _fmt)
+
+
+@_tool
+async def get_disk_usage(raw: bool = False) -> str:
+    """Bytes used per area of the data volume: repos, headless transcripts,
+    home tool caches and the database with its backups."""
+    data, err = await _call("GET", "/settings/disk-usage", None, "disk usage failed")
     return err or _out(raw, data, _fmt)
 
 
@@ -1462,6 +2476,13 @@ async def list_provider_limits(raw: bool = False) -> str:
 
 
 @_tool
+async def get_capacity_status(raw: bool = False) -> str:
+    """Build bottleneck: namespace quota used/hard and live worker pods per story status."""
+    data, err = await _call("GET", "/status/capacity", None, "capacity failed")
+    return err or _out(raw, data, _fmt)
+
+
+@_tool
 async def clear_provider_limit(provider_id: str, raw: bool = False) -> str:
     """Clear a provider's recorded limit hit."""
     data, err = await _call(
@@ -1477,18 +2498,16 @@ async def create_provider(
     display_name: str | None = None,
     base_url: str | None = None,
     env_key: str | None = None,
-    api_key: str | None = None,
     raw: bool = False,
 ) -> str:
-    """Add a provider from a preset (see list_provider_presets). The api_key
-    is stored server-side and never echoed back."""
+    """Add a provider from a preset (see list_provider_presets). Provider keys
+    are set in the UI or REST only, never through MCP."""
     body = _drop_none(
         preset=preset,
         id=id,
         display_name=display_name,
         base_url=base_url,
         env_key=env_key,
-        api_key=api_key,
     )
     data, err = await _call("POST", "/providers", body, "create provider failed")
     return err or _out(raw, data, lambda d: "created\n" + _provider_line(d))
@@ -1530,15 +2549,6 @@ async def delete_provider(provider_id: str, by: str, raw: bool = False) -> str:
         return refused
     data, err = await _call("DELETE", f"/providers/{provider_id}", None, "delete provider failed")
     return err or _out(raw, data, lambda _: f"deleted provider {provider_id}")
-
-
-@_tool
-async def set_provider_key(provider_id: str, key: str, raw: bool = False) -> str:
-    """Store a provider API key ("" clears it). The key is never echoed."""
-    data, err = await _call(
-        "POST", f"/providers/{provider_id}/key", {"key": key}, "set key failed"
-    )
-    return err or _out(raw, data, lambda d: "key updated\n" + _provider_line(d))
 
 
 @_tool
@@ -1592,145 +2602,6 @@ async def delete_provider_model(
     return err or _out(raw, data, lambda _: f"deleted model {model_row_id}")
 
 
-@_tool
-async def refresh_provider_models(
-    provider_id: str, remove_missing: bool = False, raw: bool = False
-) -> str:
-    """Sync a provider's model list from its live API; remove_missing also
-    drops models the provider no longer lists."""
-    data, err = await _call(
-        "POST",
-        f"/providers/{provider_id}/refresh_models",
-        {"remove_missing": remove_missing},
-        "refresh failed",
-    )
-    return err or _out(
-        raw, data, lambda d: "refreshed\n" + _provider_line(d) + f"\nsync: {_short(d.get('sync'))}"
-    )
-
-
-@_tool
-async def list_remote_models(provider_id: str, raw: bool = False) -> str:
-    """The provider's live model list with inferred tiers (nothing is saved)."""
-    data, err = await _call(
-        "GET", f"/providers/{provider_id}/remote_models", None, "remote models failed"
-    )
-    return err or _out(
-        raw,
-        data,
-        lambda d: _fmt_list(
-            d, lambda m: f"- {m['model_id']} · skill {m['skill']} · cost {m['cost']}"
-        ),
-    )
-
-
-# ---- chat --------------------------------------------------------------------
-
-
-@_tool
-async def create_chat_session(
-    title: str | None = None,
-    project_id: str | None = None,
-    model: str | None = None,
-    raw: bool = False,
-) -> str:
-    """Start a chat session (model defaults to the server default)."""
-    body = _drop_none(title=title, project_id=project_id, model=model)
-    data, err = await _call("POST", "/chat/sessions", body, "create session failed")
-    return err or _out(raw, data, lambda d: "created\n" + _session_line(d))
-
-
-@_tool
-async def list_chat_sessions(raw: bool = False) -> str:
-    """Chat sessions, newest first."""
-    data, err = await _call("GET", "/chat/sessions", None, "sessions failed")
-    return err or _out(raw, data, lambda d: _fmt_list(d, _session_line))
-
-
-@_tool
-async def get_chat_session(session_id: str, raw: bool = False) -> str:
-    """A chat session with its messages."""
-    data, err = await _call("GET", f"/chat/sessions/{session_id}", None, "session failed")
-    if err:
-        return err
-    return _out(
-        raw,
-        data,
-        lambda d: _session_line(d)
-        + "\n"
-        + _fmt_list(d.get("messages") or [], lambda m: f"[{m['role']}] {m['content']}"),
-    )
-
-
-@_tool
-async def update_chat_session(
-    session_id: str,
-    title: str | None = None,
-    model: str | None = None,
-    project_id: str | None = None,
-    raw: bool = False,
-) -> str:
-    """Edit a chat session's title, model or project."""
-    body = _drop_none(title=title, model=model, project_id=project_id)
-    if not body:
-        return "nothing to update — pass at least one field"
-    data, err = await _call("PATCH", f"/chat/sessions/{session_id}", body, "update session failed")
-    return err or _out(raw, data, _session_line)
-
-
-@_tool
-async def delete_chat_session(session_id: str, by: str, raw: bool = False) -> str:
-    """DESTRUCTIVE: delete a chat session and its messages. Requires `by`, the
-    actor asking for it."""
-    if refused := _by_refused("delete_chat_session", by, session_id):
-        return refused
-    data, err = await _call(
-        "DELETE", f"/chat/sessions/{session_id}", None, "delete session failed"
-    )
-    return err or _out(raw, data, lambda _: f"deleted session {session_id}")
-
-
-def _sse_events(text: str) -> list[tuple[str, dict]]:
-    events: list[tuple[str, dict]] = []
-    for block in text.split("\n\n"):
-        name, data = "message", ""
-        for line in block.splitlines():
-            if line.startswith("event:"):
-                name = line[6:].strip()
-            elif line.startswith("data:"):
-                data += line[5:].strip()
-        if data:
-            try:
-                events.append((name, json.loads(data)))
-            except ValueError:
-                continue
-    return events
-
-
-@_tool
-async def send_chat_message(
-    session_id: str, content: str, model: str | None = None, raw: bool = False
-) -> str:
-    """Send a message and wait for the assistant's reply. The REST endpoint
-    streams SSE; this tool reads the stream to the end and returns the final
-    text. raw=True returns {"text", "done", "error"} instead."""
-    try:
-        text = await _post_text(
-            f"/chat/sessions/{session_id}/messages", _drop_none(content=content, model=model)
-        )
-    except RuntimeError as e:
-        return f"send failed: {e}"
-    events = _sse_events(text)
-    reply = "".join(d.get("text", "") for n, d in events if n == "delta")
-    done = next((d for n, d in events if n == "done"), None)
-    error = next((d for n, d in events if n == "error"), None)
-    if raw:
-        return _raw({"text": reply, "done": done, "error": error})
-    if error:
-        return f"chat error: {error.get('message')}" + (f"\n{reply}" if reply else "")
-    return reply
-
-
 # ---- auth --------------------------------------------------------------------
 
 
@@ -1739,6 +2610,15 @@ async def get_token_status(raw: bool = False) -> str:
     """The API token's 4-character hint (never the token itself)."""
     data, err = await _call("GET", "/auth/token", None, "token status failed")
     return err or _out(raw, data, lambda d: f"api token hint: {d.get('hint') or 'none set'}")
+
+
+@_tool
+async def whoami(raw: bool = False) -> str:
+    """The caller's role (human, legacy or agent) and whether bootstrap is open."""
+    data, err = await _call("GET", "/auth/whoami", None, "whoami failed")
+    return err or _out(
+        raw, data, lambda d: f"role: {d['role']}, bootstrap: {d['bootstrap']}"
+    )
 
 
 # ---- project brief -----------------------------------------------------------
@@ -1757,7 +2637,7 @@ def _brief_text(d: dict) -> str:
             body += "\n\ntemplate:\n" + d["template"]
     else:
         body = d["body"]
-    return head + "\n\n" + body
+    return head + "\n\n" + body + "\n\n" + _scope_text(d.get("scope"))
 
 
 async def _brief_project(project: str) -> str:
@@ -1822,6 +2702,128 @@ async def update_project_brief(
                 + (", OVER BUDGET" if d.get("over_budget") else "") + ")")
 
 
+def _digest_text(d: dict) -> str:
+    def row(s: dict) -> str:
+        return (
+            f"- {s['id']} t{s['tier'] if s.get('tier') is not None else '?'} {s['title']}"
+            f" [{s['status']}] by {s.get('creator') or '-'}"
+            f" decided by {s.get('tier_decided_by') or '-'}: {s.get('tier_reason') or '-'}"
+        )
+
+    moves = [
+        f"- {m['story_id']} {m['title']}: tier {m['from']} -> {m['to']}"
+        f" ({m.get('reason') or '-'}) at {m['at']}"
+        for m in d["tier_moves"]
+    ]
+    epic_writes = [
+        f"- {w['epic_id']} {w['title']}: {w['kind']} {', '.join(w['fields'])} at {w['at']}"
+        for w in d.get("epic_scope_writes") or []
+    ]
+    return "\n".join(
+        [f"new stories since {d['since']}:"]
+        + ([row(s) for s in d["stories"]] or ["- none"])
+        + ["tier moves:"]
+        + (moves or ["- none"])
+        + ["epic scope writes:"]
+        + (epic_writes or ["- none"])
+        + [
+            "scope verdicts: "
+            + ", ".join(f"{k} {n}" for k, n in (d.get("scope_verdicts") or {}).items())
+        ]
+        + ["proposals:"]
+        + ([row(s) for s in d["proposals"]] or ["- none"])
+    )
+
+
+@_tool
+async def get_project_digest(project: str, since: str | None = None, raw: bool = False) -> str:
+    """A project's digest: stories added and tier moves since `since` (ISO 8601,
+    default the last 24 h), plus every proposed story as one list. Release or
+    decline proposals with release_proposal / decline_proposal (humans only)."""
+    try:
+        project_id = await _brief_project(project)
+    except (RuntimeError, ValueError) as e:
+        return f"project lookup failed: {e}"
+    path = f"/projects/{project_id}/digest"
+    if since:
+        path += "?since=" + quote(since, safe="")
+    data, err = await _call("GET", path, None, "get digest failed")
+    return err or _out(raw, data, _digest_text)
+
+
+@_tool
+async def get_project_scope(
+    project: str, version: int | None = None, versions: bool = False, raw: bool = False
+) -> str:
+    """A project's scope (in scope, out of scope, boundaries): current, or an
+    old `version`; `versions` lists every version, newest first. Only a human
+    writes the scope."""
+    try:
+        project_id = await _brief_project(project)
+    except (RuntimeError, ValueError) as e:
+        return f"project lookup failed: {e}"
+    if versions:
+        data, err = await _call(
+            "GET", f"/projects/{project_id}/scope/versions", None, "list scope versions failed"
+        )
+        return err or _out(
+            raw,
+            data,
+            lambda rows: "\n".join(
+                f"- v{r['version']} by {r.get('author') or '-'} at {r['created_at']}"
+                for r in rows
+            )
+            or "scope: not set",
+        )
+    path = f"/projects/{project_id}/scope"
+    if version is not None:
+        path += f"?version={int(version)}"
+    data, err = await _call("GET", path, None, "get scope failed")
+    return err or _out(raw, data, _scope_text)
+
+
+@_tool
+async def update_project_scope(
+    project: str,
+    in_scope: str,
+    out_of_scope: str,
+    boundaries: str,
+    base_version: int,
+    by: str,
+    raw: bool = False,
+) -> str:
+    """Save a new scope version. Human-only: an MCP caller is an agent and is
+    refused with the proposal hint. `base_version` is the version you read
+    (0 when no scope is set); a stale base is refused with the current scope."""
+    try:
+        project_id = await _brief_project(project)
+    except (RuntimeError, ValueError) as e:
+        return f"project lookup failed: {e}"
+    path = f"/projects/{project_id}/scope"
+    payload = {
+        "in_scope": in_scope,
+        "out_of_scope": out_of_scope,
+        "boundaries": boundaries,
+        "base_version": base_version,
+        "author": by or "",
+    }
+    try:
+        data = await _put(path, payload)
+    except RuntimeError as e:
+        if not str(e).startswith("409"):
+            return f"update scope failed: {e}"
+        current, err = await _call("GET", path, None, "get scope failed")
+        if err:
+            return f"refused: stale base_version ({err})"
+        if raw:
+            return _raw({"refused": "stale base_version", "current": current})
+        return (
+            f"refused: stale base_version {base_version}; the current scope is "
+            f"v{current['version']}\n" + _scope_text(current)
+        )
+    return _out(raw, data, lambda d: f"saved scope v{d['version']}")
+
+
 @_tool
 async def list_project_brief_versions(project: str, raw: bool = False) -> str:
     """A project's brief versions, newest first (version, author, time,
@@ -1867,13 +2869,19 @@ async def get_workspace_brief(raw: bool = False) -> str:
         data.pop("template", None)
         briefs.append((p, data))
     if raw:
-        return _raw([{"project": p["name"], **d} for p, d in briefs])
+        return _raw(
+            [
+                {"project": p["name"], "coordinator": p.get("coordinator"), **d}
+                for p, d in briefs
+            ]
+        )
     if not briefs:
         return "no enabled projects"
     parts = []
     for p, d in briefs:
         parts.append(
             f"# {p['name']} ({p['id']})\n"
+            f"coordinator: {p.get('coordinator') or 'not set'}\n"
             f"version {d['version']} / tokens {d['tokens']} / budget {d['budget']}\n\n"
             + (d["body"].strip() or "(no brief)")
         )
@@ -1883,7 +2891,7 @@ async def get_workspace_brief(raw: bool = False) -> str:
 # ---- working rules -----------------------------------------------------------
 
 INSTRUCTIONS_PATH = Path(__file__).resolve().parents[2] / "docs" / "mcp-instructions.md"
-INSTRUCTIONS_TOKEN_BUDGET = 1500
+INSTRUCTIONS_TOKEN_BUDGET = 2500
 _ADDENDUM_SEPARATOR = "\n\n## Project: How we work\n\n"
 _TRUNCATED = "\n[truncated: read get_project_brief]"
 
@@ -1925,6 +2933,116 @@ async def get_fubala_instructions(project: str | None = None) -> str:
 
 # ---- coverage map ------------------------------------------------------------
 
+# ---- repos -------------------------------------------------------------------
+
+
+def _repo_line(r: dict) -> str:
+    creds = r["cred_kind"] if r["has_credentials"] else "no credentials"
+    return (
+        f"- {r['id'][:8]}: {r['name']} → {r['clone_url']} ({r['default_branch']},"
+        f" {'write' if r['write_allowed'] else 'read-only'}, {creds})"
+    )
+
+
+@_tool
+async def list_repos(raw: bool = False) -> str:
+    """Registered repos; credentials show only a has-credentials flag and kind."""
+    data, err = await _call("GET", "/repos", None, "repos failed")
+    return err or _out(raw, data, lambda d: _fmt_list(d, _repo_line))
+
+
+@_tool
+async def list_builds(repo: str | None = None, limit: int = 50, raw: bool = False) -> str:
+    """Pushed images reported by build workflows, newest first; optionally for
+    one Fubala repo name. limit is 1-500 (default 50)."""
+    params = {k: v for k, v in (("repo", repo), ("limit", limit)) if v}
+    data, err = await _call(
+        "GET", "/builds?" + urlencode(params), None, "list builds failed"
+    )
+    return err or _out(
+        raw,
+        data,
+        lambda d: "\n".join(
+            f"{b['repo']} {b['tag']} {b['commit_sha']} {b['image']} {b['built_at']}"
+            for b in d
+        )
+        or "no builds",
+    )
+
+
+@_tool
+async def record_build(
+    repo: str,
+    commit_sha: str,
+    image: str,
+    tag: str,
+    built_at: str,
+    raw: bool = False,
+) -> str:
+    """Record a pushed image for a Fubala repo name (idempotent per repo+tag;
+    a tag moved to another commit is refused)."""
+    body = {
+        "repo": repo,
+        "commit_sha": commit_sha,
+        "image": image,
+        "tag": tag,
+        "built_at": built_at,
+    }
+    data, err = await _call("POST", "/builds", body, "record build failed")
+    return err or _out(raw, data, lambda b: f"recorded {b['repo']} {b['tag']} {b['commit_sha']}")
+
+
+@_tool
+async def get_repo(repo_id: str, raw: bool = False) -> str:
+    """One repo by id."""
+    data, err = await _call("GET", f"/repos/{repo_id}", None, "get repo failed")
+    return err or _out(raw, data, _fmt)
+
+
+@_tool
+async def create_repo(
+    name: str,
+    clone_url: str,
+    default_branch: str | None = None,
+    write_allowed: bool | None = None,
+    path_filter: list[str] | None = None,
+    raw: bool = False,
+) -> str:
+    """Register a repo (https://, ssh:// or git@host:path). Credentials are
+    set through the REST API only."""
+    body = _drop_none(
+        name=name,
+        clone_url=clone_url,
+        default_branch=default_branch,
+        write_allowed=write_allowed,
+        path_filter=path_filter,
+    )
+    data, err = await _call("POST", "/repos", body, "create repo failed")
+    return err or _out(raw, data, lambda d: "created\n" + _repo_line(d))
+
+
+@_tool
+async def update_repo(repo_id: str, fields: dict, raw: bool = False) -> str:
+    """Edit a repo; `fields` may hold name, clone_url, default_branch,
+    write_allowed, path_filter."""
+    allowed = {"name", "clone_url", "default_branch", "write_allowed", "path_filter"}
+    body = {k: v for k, v in (fields or {}).items() if k in allowed}
+    if not body:
+        return f"nothing to update — pass at least one of: {', '.join(sorted(allowed))}"
+    data, err = await _call("PATCH", f"/repos/{repo_id}", body, "update repo failed")
+    return err or _out(raw, data, _repo_line)
+
+
+@_tool
+async def delete_repo(repo_id: str, by: str, raw: bool = False) -> str:
+    """DESTRUCTIVE: delete a repo and its stored credentials. Requires `by`,
+    the actor asking for it."""
+    if refused := _by_refused("delete_repo", by, repo_id):
+        return refused
+    data, err = await _call("DELETE", f"/repos/{repo_id}", None, "delete repo failed")
+    return err or _out(raw, data, lambda _: f"deleted repo {repo_id}")
+
+
 _HEALTH = (
     "probe: liveness/readiness/version endpoints for the kubelet and humans,"
     " not board operations"
@@ -1935,13 +3053,22 @@ _CREDENTIALS = (
     " transcript (owner rule: never print secrets); operator UI/REST only"
 )
 
+_HUMAN_TOKENS = (
+    "a human credential is issued and managed only by humans, outside any LLM"
+    " context: the token value must never enter a transcript"
+)
+
 ROUTE_TOOLS: dict[str, str] = {
     # stories
     "POST /api/v1/stories": "create_story",
+    "POST /api/v1/stories/tasks": "create_task",
+    "POST /api/v1/stories/{story_id}/complete": "complete_story",
     "GET /api/v1/stories": "list_stories",
+    "GET /api/v1/my_work": "my_work",
     # an endless SSE stream cannot be one tool call; wait_for_story is the
     # bounded equivalent
     "GET /api/v1/stories/events": "wait_for_story",
+    "GET /api/v1/stories/wait-for-events": "wait_for_events",
     "POST /api/v1/stories/{story_id}/notes": "add_story_note",
     "GET /api/v1/stories/{story_id}": "get_story",
     "GET /api/v1/stories/{story_id}/diff": "get_story_diff",
@@ -1950,6 +3077,7 @@ ROUTE_TOOLS: dict[str, str] = {
     "DELETE /api/v1/stories/{story_id}": "delete_story",
     "POST /api/v1/stories/{story_id}/queue": "queue_story",
     "POST /api/v1/stories/{story_id}/unqueue": "unqueue_story",
+    "POST /api/v1/stories/{story_id}/unpark": "unpark_story",
     "POST /api/v1/stories/{story_id}/approve": "approve_story",
     "POST /api/v1/stories/{story_id}/discard": "discard_story",
     "POST /api/v1/stories/{story_id}/reject": "reject_story",
@@ -1957,63 +3085,90 @@ ROUTE_TOOLS: dict[str, str] = {
     "POST /api/v1/stories/{story_id}/retry-land": "retry_land",
     "POST /api/v1/stories/{story_id}/unland": "unland_story",
     "POST /api/v1/stories/{story_id}/supersede": "supersede_story",
+    "POST /api/v1/stories/{story_id}/accept": "accept_story",
+    "POST /api/v1/stories/{story_id}/decline": "decline_story",
+    "POST /api/v1/stories/{story_id}/confirm-landed": "confirm_landed",
+    "POST /api/v1/stories/{story_id}/merge_into": "merge_into",
+    "POST /api/v1/stories/{story_id}/proposal/release": "release_proposal",
+    "POST /api/v1/stories/{story_id}/proposal/decline": "decline_proposal",
+    "POST /api/v1/stories/{story_id}/veto": "veto_story",
     "POST /api/v1/stories/{story_id}/re-spec": "respec_story",
-    "POST /api/v1/stories/{story_id}/claim": "claim_story",
-    "POST /api/v1/stories/{story_id}/complete": "complete_story",
-    "POST /api/v1/stories/{story_id}/evidence": "attach_story_evidence",
     "POST /api/v1/stories/{story_id}/cancel": "cancel_story",
-    "POST /api/v1/stories/{story_id}/release": "release_story",
     # projects
     "GET /api/v1/projects": "list_projects",
     "GET /api/v1/projects/fs/browse": "browse_fs",
     "POST /api/v1/projects": "create_project",
     "PATCH /api/v1/projects/{project_id}": "update_project",
     "GET /api/v1/projects/{project_id}/train": "get_project_train",
+    "GET /api/v1/projects/{project_id}/epics": "list_project_epics",
+    "PUT /api/v1/projects/{project_id}/epics/{epic_id}/rank": "rank_epic",
+    "GET /api/v1/projects/{project_id}/review-status": "get_project_review_status",
+    "GET /api/v1/projects/{project_id}/review-cycles": "list_project_review_cycles",
+    "POST /api/v1/projects/{project_id}/review-cycles/{cycle_id}/postpone": "postpone_review_cycle",
+    "POST /api/v1/projects/{project_id}/review-cycles/{cycle_id}/abandon": "abandon_review_cycle",
     "POST /api/v1/projects/{project_id}/train/pause": "pause_project_train",
     "POST /api/v1/projects/{project_id}/train/resume": "resume_project_train",
+    "POST /api/v1/projects/{project_id}/landing/resume": "resume_project_landing",
     "POST /api/v1/projects/{project_id}/train/batches/{batch_id}/rerun": "rerun_train_batch",
     "POST /api/v1/projects/{project_id}/train/batches/{batch_id}/bounce": "bounce_train_member",
     "POST /api/v1/projects/{project_id}/train/batches/{batch_id}/land-now": "land_train_batch_now",
-    "POST /api/v1/projects/{project_id}/train/batches/{batch_id}/force-merge": "force_merge_train_batch",
+    "POST /api/v1/projects/{project_id}/train/batches/{batch_id}/force-merge":
+        "force_merge_train_batch",
     "DELETE /api/v1/projects/{project_id}": "delete_project",
-    "GET /api/v1/projects/{project_id}/executor-report": "get_executor_report",
     "GET /api/v1/projects/{project_id}/brief": "get_project_brief",
     "PUT /api/v1/projects/{project_id}/brief": "update_project_brief",
     "GET /api/v1/projects/{project_id}/brief/versions": "list_project_brief_versions",
-    "GET /api/v1/permissions/pending": "list_pending_permissions",
-    "POST /api/v1/permissions/{request_id}/decide": "decide_permission",
+    "GET /api/v1/projects/{project_id}/digest": "get_project_digest",
+    "GET /api/v1/projects/{project_id}/scope": "get_project_scope",
+    "PUT /api/v1/projects/{project_id}/scope": "update_project_scope",
+    "GET /api/v1/projects/{project_id}/scope/versions": "get_project_scope",
     # epics
     "GET /api/v1/epics": "list_epics",
     "POST /api/v1/epics": "create_epic",
     "PATCH /api/v1/epics/{epic_id}": "update_epic",
+    "POST /api/v1/epics/{epic_id}/fulfil_ask": "fulfil_ask",
+    "POST /api/v1/stories/{story_id}/fulfil_ask": "fulfil_ask",
+    "POST /api/v1/epics/{epic_id}/activate": "activate_epic",
+    "POST /api/v1/epics/{epic_id}/sync-main": "sync_epic_main",
+    "POST /api/v1/epics/{epic_id}/abandon": "abandon_epic",
+    "POST /api/v1/epics/{epic_id}/promote": "promote_epic",
+    "POST /api/v1/epics/{epic_id}/plan": "plan_epic",
     "DELETE /api/v1/epics/{epic_id}": "delete_epic",
+    # schedules
+    "GET /api/v1/schedules": "list_schedules",
+    "POST /api/v1/schedules": "create_schedule",
+    "GET /api/v1/schedules/{schedule_id}": "get_schedule",
+    "PATCH /api/v1/schedules/{schedule_id}": "update_schedule",
+    "DELETE /api/v1/schedules/{schedule_id}": "delete_schedule",
     # settings
     "GET /api/v1/settings": "get_settings",
     "PATCH /api/v1/settings": "patch_settings",
     "GET /api/v1/settings/prompt_defaults": "get_prompt_defaults",
+    "GET /api/v1/settings/retention/preview": "retention_preview",
+    "GET /api/v1/settings/disk-usage": "get_disk_usage",
     # providers
     "GET /api/v1/providers/presets": "list_provider_presets",
     "GET /api/v1/providers": "list_providers",
     "GET /api/v1/providers/limits": "list_provider_limits",
+    "GET /api/v1/status/capacity": "get_capacity_status",
     "POST /api/v1/providers/{provider_id}/limits/clear": "clear_provider_limit",
     "POST /api/v1/providers": "create_provider",
     "PATCH /api/v1/providers/{provider_id}": "update_provider",
     "DELETE /api/v1/providers/{provider_id}": "delete_provider",
-    "POST /api/v1/providers/{provider_id}/key": "set_provider_key",
     "POST /api/v1/providers/{provider_id}/models": "add_provider_model",
     "PATCH /api/v1/providers/{provider_id}/models/{model_row_id}": "update_provider_model",
     "DELETE /api/v1/providers/{provider_id}/models/{model_row_id}": "delete_provider_model",
-    "POST /api/v1/providers/{provider_id}/refresh_models": "refresh_provider_models",
-    "GET /api/v1/providers/{provider_id}/remote_models": "list_remote_models",
-    # chat
-    "POST /api/v1/chat/sessions": "create_chat_session",
-    "GET /api/v1/chat/sessions": "list_chat_sessions",
-    "GET /api/v1/chat/sessions/{session_id}": "get_chat_session",
-    "PATCH /api/v1/chat/sessions/{session_id}": "update_chat_session",
-    "DELETE /api/v1/chat/sessions/{session_id}": "delete_chat_session",
-    "POST /api/v1/chat/sessions/{session_id}/messages": "send_chat_message",
+    # repos
+    "POST /api/v1/repos": "create_repo",
+    "GET /api/v1/repos": "list_repos",
+    "GET /api/v1/builds": "list_builds",
+    "POST /api/v1/builds": "record_build",
+    "GET /api/v1/repos/{repo_id}": "get_repo",
+    "PATCH /api/v1/repos/{repo_id}": "update_repo",
+    "DELETE /api/v1/repos/{repo_id}": "delete_repo",
     # auth
     "GET /api/v1/auth/token": "get_token_status",
+    "GET /api/v1/auth/whoami": "whoami",
     # models
     "GET /api/v1/models": "list_models",
 }
@@ -2025,6 +3180,17 @@ EXCLUDED: dict[str, str] = {
     "GET /api/v1/ping": "probe: a liveness ping, not a board operation",
     "POST /api/v1/auth/token": _CREDENTIALS,
     "DELETE /api/v1/auth/token": _CREDENTIALS,
+    "POST /api/v1/auth/builds-token": _CREDENTIALS,
+    "POST /api/v1/providers/{provider_id}/key": _CREDENTIALS,
+    "POST /api/v1/repos/{repo_id}/credentials": _CREDENTIALS,
+    "DELETE /api/v1/repos/{repo_id}/credentials": _CREDENTIALS,
+    "POST /api/v1/auth/bootstrap": (
+        "issues the first human token from the single-use owner secret: the"
+        " secret and the token must never enter an LLM context; operator only"
+    ),
+    "POST /api/v1/auth/human-tokens": _HUMAN_TOKENS,
+    "GET /api/v1/auth/human-tokens": _HUMAN_TOKENS,
+    "DELETE /api/v1/auth/human-tokens/{token_id}": _HUMAN_TOKENS,
     "POST /api/v1/auth/session": (
         "interactive browser login: it sets an HttpOnly cookie, which an MCP"
         " client cannot use (MCP clients authenticate with the Bearer header)"

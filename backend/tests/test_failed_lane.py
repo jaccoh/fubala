@@ -10,7 +10,6 @@ Three healers, one contract:
 """
 
 import json
-import sqlite3
 import subprocess
 import threading
 import time
@@ -18,13 +17,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+from db_rows import force_row, read_rows
 from fastapi.testclient import TestClient
-
-from app import pr as pr_module
-from app import runner as runner_module
-from app import workspaces
-from app.main import create_app
-
+from headless_helpers import use_script_fake
 from test_delivery_push import (
     ScriptedGW,
     _fake_gitea,
@@ -35,6 +30,11 @@ from test_delivery_push import (
     run_to_human_review,
     wait_status,
 )
+
+from app import pr as pr_module
+from app import runner as runner_module
+from app import workspaces
+from app.main import create_app
 
 
 @pytest.fixture(autouse=True)
@@ -84,22 +84,11 @@ def _respond(handler, code: int, payload) -> None:
 def _force_story_row(db_path, *, story_id=None, **columns) -> str:
     """Mutate a story row directly while the app runs, so a test can stage
     any failure shape (the runner reads the row on every sweep)."""
-    conn = sqlite3.connect(db_path)
-    try:
-        if story_id is None:
-            story_id = conn.execute("SELECT id FROM stories").fetchall()[-1][0]
-        sets, params = [], []
-        for column, value in columns.items():
-            sets.append(f"{column}=?")
-            params.append(value)
-        if sets:
-            params.append(story_id)
-            conn.execute(
-                f"UPDATE stories SET {', '.join(sets)} WHERE id=?", params
-            )
-            conn.commit()
-    finally:
-        conn.close()
+    if story_id is None:
+        story_id = read_rows(
+            db_path, "SELECT id FROM stories ORDER BY created_at DESC LIMIT 1"
+        )[0][0]
+    force_row(db_path, "stories", story_id, **columns)
     return story_id
 
 
@@ -355,7 +344,7 @@ def test_push_retries_transient_transport_failures(tmp_path, monkeypatch):
 def _fail_landing(client, pid: str) -> str:
     """Queue → … → human_review → approve, expecting the landing to fail."""
     story = client.post(
-        "/api/v1/stories", json={"title": "feature", "project_id": pid}
+        "/api/v1/stories", json={"title": "feature", "execution": "headless", "project_id": pid}
     ).json()
     sid = story["id"]
     run_to_human_review(client, sid)
@@ -376,11 +365,13 @@ def test_transient_blip_then_success_lands_not_failed(tmp_path, monkeypatch):
     )
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "blip.db"))
     try:
+        use_script_fake(tmp_path, monkeypatch, ScriptedGW())
         with TestClient(create_app(gateway=ScriptedGW())) as client:
             client.patch(
                 "/api/v1/settings",
                 json={
                     "story_poll_interval": 0.05,
+                    "default_model": "echo/dev",
                     "project_root": repo,
                     "write_tools_enabled": True,
                 },
@@ -409,11 +400,13 @@ def test_exhausted_retries_fail_with_transient_prefix(tmp_path, monkeypatch):
     server = _fake_gitea(pr_create_failures=99)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "exhaust.db"))
     try:
+        use_script_fake(tmp_path, monkeypatch, ScriptedGW())
         with TestClient(create_app(gateway=ScriptedGW())) as client:
             client.patch(
                 "/api/v1/settings",
                 json={
                     "story_poll_interval": 0.05,
+                    "default_model": "echo/dev",
                     "project_root": repo,
                     "write_tools_enabled": True,
                 },
@@ -456,11 +449,13 @@ def test_reconcile_merged_failed_story_self_heals_to_done(tmp_path, monkeypatch)
     db_path = tmp_path / "reconcile.db"
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(db_path))
     try:
+        use_script_fake(tmp_path, monkeypatch, ScriptedGW())
         with TestClient(create_app(gateway=ScriptedGW())) as client:
             client.patch(
                 "/api/v1/settings",
                 json={
                     "story_poll_interval": 0.05,
+                    "default_model": "echo/dev",
                     "project_root": repo,
                     "write_tools_enabled": True,
                 },
@@ -499,11 +494,13 @@ def test_reconcile_not_merged_stays_failed(tmp_path, monkeypatch):
     server = _fake_gitea(pr_create_failures=99, compare_ahead=3)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "notmerged.db"))
     try:
+        use_script_fake(tmp_path, monkeypatch, ScriptedGW())
         with TestClient(create_app(gateway=ScriptedGW())) as client:
             client.patch(
                 "/api/v1/settings",
                 json={
                     "story_poll_interval": 0.05,
+                    "default_model": "echo/dev",
                     "project_root": repo,
                     "write_tools_enabled": True,
                 },
@@ -531,11 +528,13 @@ def test_reconcile_skips_no_changes_story(tmp_path, monkeypatch):
     db_path = tmp_path / "nochanges.db"
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(db_path))
     try:
+        use_script_fake(tmp_path, monkeypatch, ScriptedGW())
         with TestClient(create_app(gateway=ScriptedGW())) as client:
             client.patch(
                 "/api/v1/settings",
                 json={
                     "story_poll_interval": 0.05,
+                    "default_model": "echo/dev",
                     "project_root": repo,
                     "write_tools_enabled": True,
                 },
@@ -564,18 +563,21 @@ def test_reconcile_skips_coder_failures(tmp_path, monkeypatch):
     db_path = tmp_path / "coderfail.db"
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(db_path))
     try:
+        use_script_fake(tmp_path, monkeypatch, ScriptedGW())
         with TestClient(create_app(gateway=ScriptedGW())) as client:
             client.patch(
                 "/api/v1/settings",
                 json={
                     "story_poll_interval": 0.05,
+                    "default_model": "echo/dev",
                     "project_root": repo,
                     "write_tools_enabled": True,
                 },
             )
             pid = _push_project(client, repo, server, token_file)
             story = client.post(
-                "/api/v1/stories", json={"title": "feature", "project_id": pid}
+                "/api/v1/stories",
+                json={"title": "feature", "execution": "headless", "project_id": pid},
             ).json()
             sid = story["id"]
             run_to_human_review(client, sid)
@@ -598,7 +600,7 @@ def test_reconcile_skips_coder_failures(tmp_path, monkeypatch):
         _shutdown(server)
 
 
-def test_reconcile_skips_merge_mode_and_external_stories(tmp_path, monkeypatch):
+def test_reconcile_skips_merge_mode_stories(tmp_path, monkeypatch):
     repo = init_repo(tmp_path)
     init_remote(tmp_path, repo)
     token_file = tmp_path / "token.txt"
@@ -607,11 +609,13 @@ def test_reconcile_skips_merge_mode_and_external_stories(tmp_path, monkeypatch):
     db_path = tmp_path / "gates.db"
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(db_path))
     try:
+        use_script_fake(tmp_path, monkeypatch, ScriptedGW())
         with TestClient(create_app(gateway=ScriptedGW())) as client:
             client.patch(
                 "/api/v1/settings",
                 json={
                     "story_poll_interval": 0.05,
+                    "default_model": "echo/dev",
                     "project_root": repo,
                     "write_tools_enabled": True,
                 },
@@ -622,7 +626,11 @@ def test_reconcile_skips_merge_mode_and_external_stories(tmp_path, monkeypatch):
             ).json()
             story = client.post(
                 "/api/v1/stories",
-                json={"title": "feature", "project_id": merge_project["id"]},
+                json={
+                    "title": "feature",
+                    "execution": "headless",
+                    "project_id": merge_project["id"],
+                },
             ).json()
             sid = story["id"]
             run_to_human_review(client, sid)
@@ -639,31 +647,6 @@ def test_reconcile_skips_merge_mode_and_external_stories(tmp_path, monkeypatch):
             assert (
                 client.get(f"/api/v1/stories/{sid}").json()["status"] == "failed"
             )
-
-            # external story in a push project: owned by its claimer
-            pid = _push_project(client, repo, server, token_file)
-            external = client.post(
-                "/api/v1/stories",
-                json={
-                    "title": "ext",
-                    "project_id": pid,
-                    "execution_override": "external",
-                },
-            ).json()
-            _force_story_row(
-                db_path,
-                story_id=external["id"],
-                status="failed",
-                error="land failed: remote unreachable",
-                base_ref=_git_out(repo, "rev-parse", "main"),
-                pushed_sha="0" * 40,
-            )
-            server.branches[f"fubala/{external['id']}"] = "0" * 40
-            time.sleep(0.8)
-            assert (
-                client.get(f"/api/v1/stories/{external['id']}").json()["status"]
-                == "failed"
-            )
     finally:
         _shutdown(server)
 
@@ -677,11 +660,13 @@ def test_reconcile_skips_deleted_branch(tmp_path, monkeypatch):
     server = _fake_gitea(pr_create_failures=99, compare_ahead=None)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "deleted.db"))
     try:
+        use_script_fake(tmp_path, monkeypatch, ScriptedGW())
         with TestClient(create_app(gateway=ScriptedGW())) as client:
             client.patch(
                 "/api/v1/settings",
                 json={
                     "story_poll_interval": 0.05,
+                    "default_model": "echo/dev",
                     "project_root": repo,
                     "write_tools_enabled": True,
                 },
@@ -732,18 +717,21 @@ def test_supersede_human_review_story_cleans_up_pr_and_worktree(
     )
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "supgate.db"))
     try:
+        use_script_fake(tmp_path, monkeypatch, ScriptedGW())
         with TestClient(create_app(gateway=ScriptedGW())) as client:
             client.patch(
                 "/api/v1/settings",
                 json={
                     "story_poll_interval": 0.05,
+                    "default_model": "echo/dev",
                     "project_root": repo,
                     "write_tools_enabled": True,
                 },
             )
             pid = _push_project(client, repo, server, token_file)
             story = client.post(
-                "/api/v1/stories", json={"title": "feature", "project_id": pid}
+                "/api/v1/stories",
+                json={"title": "feature", "execution": "headless", "project_id": pid},
             ).json()
             sid = story["id"]
             gate = _gate_story_with_open_pr(client, pid, sid)
@@ -760,7 +748,7 @@ def test_supersede_human_review_story_cleans_up_pr_and_worktree(
             )
             closed = client.post(
                 f"/api/v1/stories/{sid}/supersede",
-                json={"by": "human", "superseded_by": "fubala/42"},
+                json={"reason": "r", "by": "human", "superseded_by": "fubala/42"},
             )
             assert closed.status_code == 200, closed.text
             assert closed.json()["status"] == "superseded"
@@ -802,32 +790,37 @@ def test_supersede_without_pr_config_makes_no_remote_calls(tmp_path, monkeypatch
     server = _fake_gitea()
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "supnopr.db"))
     try:
+        use_script_fake(tmp_path, monkeypatch, ScriptedGW())
         with TestClient(create_app(gateway=ScriptedGW())) as client:
             client.patch(
                 "/api/v1/settings",
                 json={
                     "story_poll_interval": 0.05,
+                    "default_model": "echo/dev",
                     "project_root": repo,
                     "write_tools_enabled": True,
                 },
             )
             pid = _push_project(client, repo, server, token_file)
             story = client.post(
-                "/api/v1/stories", json={"title": "plain", "project_id": pid}
+                "/api/v1/stories",
+                json={"title": "plain", "execution": "headless", "project_id": pid},
             ).json()
             sid = story["id"]
             gate = run_to_human_review(client, sid)
             assert gate["status"] == "human_review", gate.get("error")
 
             closed = client.post(
-                f"/api/v1/stories/{sid}/supersede", json={"by": "op"}
+                f"/api/v1/stories/{sid}/supersede", json={"reason": "r", "by": "op"}
             )
             assert closed.status_code == 200, closed.text
             assert closed.json()["status"] == "superseded"
             assert closed.json()["pr_index"] is None
 
             # push-only delivery (no pr_* config): zero remote calls
-            assert not [r for r in server.requests if r["method"] in ("POST", "PATCH")], server.requests
+            assert not [
+                r for r in server.requests if r["method"] in ("POST", "PATCH")
+            ], server.requests
             assert not (Path(repo) / ".fubala-worktrees" / sid).exists()
     finally:
         _shutdown(server)
@@ -846,18 +839,21 @@ def test_supersede_merged_pr_close_failure_never_fails_the_close(tmp_path, monke
     )
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "supdown.db"))
     try:
+        use_script_fake(tmp_path, monkeypatch, ScriptedGW())
         with TestClient(create_app(gateway=ScriptedGW())) as client:
             client.patch(
                 "/api/v1/settings",
                 json={
                     "story_poll_interval": 0.05,
+                    "default_model": "echo/dev",
                     "project_root": repo,
                     "write_tools_enabled": True,
                 },
             )
             pid = _push_project(client, repo, server, token_file)
             story = client.post(
-                "/api/v1/stories", json={"title": "feature", "project_id": pid}
+                "/api/v1/stories",
+                json={"title": "feature", "execution": "headless", "project_id": pid},
             ).json()
             sid = story["id"]
             _gate_story_with_open_pr(client, pid, sid)
@@ -877,7 +873,7 @@ def test_supersede_merged_pr_close_failure_never_fails_the_close(tmp_path, monke
 
             closed = client.post(
                 f"/api/v1/stories/{sid}/supersede",
-                json={"by": "human", "superseded_by": "hand-landed"},
+                json={"reason": "r", "by": "human", "superseded_by": "hand-landed"},
             )
             assert closed.status_code == 200, closed.text
             assert closed.json()["status"] == "superseded"
@@ -897,16 +893,20 @@ def test_supersede_running_statuses_are_refused(tmp_path, monkeypatch):
     repo = init_repo(tmp_path)
     db_path = tmp_path / "suprun.db"
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(db_path))
+    use_script_fake(tmp_path, monkeypatch, ScriptedGW())
     with TestClient(create_app(gateway=ScriptedGW())) as client:
         client.patch(
             "/api/v1/settings",
             json={
                 "story_poll_interval": 0.05,
+                "default_model": "echo/dev",
                 "project_root": repo,
                 "write_tools_enabled": True,
             },
         )
-        story = client.post("/api/v1/stories", json={"title": "wip"}).json()
+        story = client.post(
+            "/api/v1/stories", json={"title": "wip", "execution": "headless"}
+        ).json()
         sid = story["id"]
 
         # external stories are owned by whoever claimed them: the scheduler
@@ -917,7 +917,7 @@ def test_supersede_running_statuses_are_refused(tmp_path, monkeypatch):
         _force_story_row(
             db_path, story_id=sid, status="landing", execution="external"
         )
-        refused = client.post(f"/api/v1/stories/{sid}/supersede", json={"by": "t"})
+        refused = client.post(f"/api/v1/stories/{sid}/supersede", json={"reason": "r", "by": "t"})
         assert refused.status_code == 409
         assert (
             client.get(f"/api/v1/stories/{sid}").json()["status"] == "landing"
@@ -926,7 +926,7 @@ def test_supersede_running_statuses_are_refused(tmp_path, monkeypatch):
         _force_story_row(
             db_path, story_id=sid, status="in_progress", execution="external"
         )
-        refused = client.post(f"/api/v1/stories/{sid}/supersede", json={"by": "t"})
+        refused = client.post(f"/api/v1/stories/{sid}/supersede", json={"reason": "r", "by": "t"})
         assert refused.status_code == 409
         assert "cancel the story first" in refused.json()["detail"]
         assert (
@@ -944,11 +944,13 @@ def test_supersede_endpoint_and_lane_split(tmp_path, monkeypatch):
     server = _fake_gitea(pr_create_failures=99)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "supersede.db"))
     try:
+        use_script_fake(tmp_path, monkeypatch, ScriptedGW())
         with TestClient(create_app(gateway=ScriptedGW())) as client:
             client.patch(
                 "/api/v1/settings",
                 json={
                     "story_poll_interval": 0.05,
+                    "default_model": "echo/dev",
                     "project_root": repo,
                     "write_tools_enabled": True,
                 },
@@ -959,7 +961,7 @@ def test_supersede_endpoint_and_lane_split(tmp_path, monkeypatch):
 
             closed = client.post(
                 f"/api/v1/stories/{sid}/supersede",
-                json={"by": "human", "superseded_by": "landed by hand in #123"},
+                json={"reason": "r", "by": "human", "superseded_by": "landed by hand in #123"},
             )
             assert closed.status_code == 200, closed.text
             body = closed.json()
@@ -982,18 +984,24 @@ def test_supersede_endpoint_and_lane_split(tmp_path, monkeypatch):
             )
             assert (
                 client.post(
-                    f"/api/v1/stories/{sid}/supersede", json={"by": "t"}
+                    f"/api/v1/stories/{sid}/supersede", json={"reason": "r", "by": "t"}
                 ).status_code
                 == 409
             )
-            other = client.post(
-                "/api/v1/stories", json={"title": "other", "project_id": pid}
-            ).json()
+            done_sid = _force_story_row(
+                tmp_path / "supersede.db",
+                story_id=client.post(
+                    "/api/v1/stories",
+                    json={"title": "other", "execution": "headless", "project_id": pid},
+                ).json()["id"],
+                status="done",
+            )
             refused = client.post(
-                f"/api/v1/stories/{other['id']}/supersede", json={"by": "t"}
+                f"/api/v1/stories/{done_sid}/supersede", json={"reason": "r", "by": "t"}
             )
             assert refused.status_code == 409
-            assert "only failed or human-review stories" in refused.json()["detail"]
+            assert "only failed, human-review, backlog" in refused.json()["detail"]
+            assert "(story is done)" in refused.json()["detail"]
 
             # the failed lane is empty: the closed story lives apart from it
             listed = client.get("/api/v1/stories").json()
@@ -1003,20 +1011,132 @@ def test_supersede_endpoint_and_lane_split(tmp_path, monkeypatch):
         _shutdown(server)
 
 
+def _supersede_client(tmp_path, monkeypatch, name):
+    repo = init_repo(tmp_path)
+    db_path = tmp_path / f"{name}.db"
+    monkeypatch.setenv("FUBALA_DATABASE_PATH", str(db_path))
+    use_script_fake(tmp_path, monkeypatch, ScriptedGW())
+    client = TestClient(create_app(gateway=ScriptedGW()))
+    return client, repo, db_path
+
+
+def _supersede_settings(client, repo):
+    client.patch(
+        "/api/v1/settings",
+        json={
+            "story_poll_interval": 0.05,
+            "default_model": "echo/dev",
+            "project_root": repo,
+            "write_tools_enabled": True,
+        },
+    )
+
+
+def test_supersede_backlog_story_records_audit_trail(tmp_path, monkeypatch):
+    client, repo, _ = _supersede_client(tmp_path, monkeypatch, "sup_backlog")
+    with client:
+        _supersede_settings(client, repo)
+        sid = client.post(
+            "/api/v1/stories", json={"title": "absorbed", "execution": "headless"}
+        ).json()["id"]
+        assert client.get(f"/api/v1/stories/{sid}").json()["status"] == "backlog"
+        closed = client.post(
+            f"/api/v1/stories/{sid}/supersede",
+            json={"reason": "r", "by": "coordinator", "superseded_by": "absorbed into #9"},
+        )
+        assert closed.status_code == 200, closed.text
+        assert closed.json()["status"] == "superseded"
+        events = client.get(f"/api/v1/stories/{sid}").json()["events"]
+        status_evs = [
+            json.loads(e["data"])
+            for e in events
+            if e["kind"] == "status" and json.loads(e["data"]).get("superseded")
+        ]
+        assert status_evs[-1]["superseded_by"] == "absorbed into #9"
+        assert status_evs[-1]["by"] == "coordinator"
+        detail = client.get(f"/api/v1/stories/{sid}").json()
+        notes = [n for n in note_events(detail) if n.get("superseded")]
+        assert notes[-1]["superseded_by"] == "absorbed into #9"
+        assert notes[-1]["by"] == "coordinator"
+
+
+def test_supersede_queued_story_is_never_picked_up(tmp_path, monkeypatch):
+    client, repo, db_path = _supersede_client(tmp_path, monkeypatch, "sup_queued")
+    with client:
+        _supersede_settings(client, repo)
+        pid = client.post("/api/v1/projects", json={"name": "p", "root": repo}).json()["id"]
+        assert client.patch(f"/api/v1/projects/{pid}", json={"enabled": False}).status_code == 200
+        sid = client.post(
+            "/api/v1/stories",
+            json={"title": "q", "execution": "headless", "project_id": pid},
+        ).json()["id"]
+        _force_story_row(db_path, story_id=sid, status="queued")
+        assert client.get(f"/api/v1/stories/{sid}").json()["status"] == "queued"
+        closed = client.post(f"/api/v1/stories/{sid}/supersede", json={"reason": "r", "by": "t"})
+        assert closed.status_code == 200, closed.text
+        assert client.patch(f"/api/v1/projects/{pid}", json={"enabled": True}).status_code == 200
+        time.sleep(0.6)
+        current = client.get(f"/api/v1/stories/{sid}").json()
+        assert current["status"] == "superseded", current
+        assert current["spec_version"] == 0
+
+
+def test_supersede_unrefined_story(tmp_path, monkeypatch):
+    client, repo, db_path = _supersede_client(tmp_path, monkeypatch, "sup_unrefined")
+    with client:
+        _supersede_settings(client, repo)
+        sid = client.post(
+            "/api/v1/stories", json={"title": "u", "execution": "headless"}
+        ).json()["id"]
+        _force_story_row(db_path, story_id=sid, status="unrefined")
+        closed = client.post(f"/api/v1/stories/{sid}/supersede", json={"reason": "r", "by": "t"})
+        assert closed.status_code == 200, closed.text
+        assert closed.json()["status"] == "superseded"
+
+
+def test_supersede_refused_while_live_dependents_exist(tmp_path, monkeypatch):
+    client, repo, _ = _supersede_client(tmp_path, monkeypatch, "sup_deps")
+    with client:
+        _supersede_settings(client, repo)
+        parent = client.post(
+            "/api/v1/stories", json={"title": "parent", "execution": "headless"}
+        ).json()["id"]
+        child = client.post(
+            "/api/v1/stories",
+            json={"title": "child", "execution": "headless", "depends_on": [parent]},
+        ).json()["id"]
+        refused = client.post(
+            f"/api/v1/stories/{parent}/supersede", json={"reason": "r", "by": "t"}
+        )
+        assert refused.status_code == 409
+        assert child in refused.json()["detail"]
+        detail = client.get(f"/api/v1/stories/{parent}").json()
+        assert detail["status"] == "backlog"
+        assert not [n for n in note_events(detail) if n.get("superseded")]
+
+        for sid in (child, parent):
+            closed = client.post(
+                f"/api/v1/stories/{sid}/supersede", json={"reason": "r", "by": "t"}
+            )
+            assert closed.status_code == 200, closed.text
+
+
 def test_superseded_story_is_never_picked_up(tmp_path, monkeypatch):
     repo = init_repo(tmp_path)
     db_path = tmp_path / "terminal.db"
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(db_path))
+    use_script_fake(tmp_path, monkeypatch, ScriptedGW())
     with TestClient(create_app(gateway=ScriptedGW())) as client:
         client.patch(
             "/api/v1/settings",
             json={
                 "story_poll_interval": 0.05,
+                "default_model": "echo/dev",
                 "project_root": repo,
                 "write_tools_enabled": True,
             },
         )
-        story = client.post("/api/v1/stories", json={"title": "x"}).json()
+        story = client.post("/api/v1/stories", json={"title": "x", "execution": "headless"}).json()
         sid = story["id"]
         _force_story_row(db_path, story_id=sid, status="superseded")
         time.sleep(0.6)
@@ -1024,3 +1144,154 @@ def test_superseded_story_is_never_picked_up(tmp_path, monkeypatch):
         assert current["status"] == "superseded", current
         # no pipeline ran: the gateway was never called for this story
         assert client.get(f"/api/v1/stories/{sid}").json()["spec_version"] == 0
+
+
+def _mcp_via_client(monkeypatch, client):
+    """Route the MCP tools' HTTP helpers through the TestClient."""
+    from app import mcp_tools
+
+    async def fake_post(path, body=None):
+        res = client.post("/api/v1" + path, json=body)
+        if res.status_code >= 400:
+            raise RuntimeError(f"{res.status_code}: {res.text}")
+        return res.json()
+
+    async def fake_get(path):
+        return client.get("/api/v1" + path).json()
+
+    monkeypatch.setattr(mcp_tools, "_post", fake_post)
+    monkeypatch.setattr(mcp_tools, "_get", fake_get)
+    return mcp_tools
+
+
+def _failed_story(client, db_path):
+    sid = client.post(
+        "/api/v1/stories", json={"title": "s", "execution": "headless"}
+    ).json()["id"]
+    _force_story_row(db_path, story_id=sid, status="failed")
+    return sid
+
+
+def test_supersede_stores_reason_on_events_and_notes(tmp_path, monkeypatch):
+    import asyncio
+
+    client, repo, db_path = _supersede_client(tmp_path, monkeypatch, "sup_reason")
+    with client:
+        _supersede_settings(client, repo)
+        sid = _failed_story(client, db_path)
+        mcp = _mcp_via_client(monkeypatch, client)
+        out = asyncio.run(
+            mcp.supersede_story(story_id=sid, reason="duplicate of abc123", by="coord")
+        )
+        assert "supersed" in out
+        detail = client.get(f"/api/v1/stories/{sid}").json()
+        status_evs = [
+            json.loads(e["data"])
+            for e in detail["events"]
+            if e["kind"] == "status" and json.loads(e["data"]).get("superseded")
+        ]
+        assert status_evs[-1]["reason"] == "duplicate of abc123"
+        notes = [n for n in note_events(detail) if n.get("superseded")]
+        assert notes[-1]["reason"] == "duplicate of abc123"
+        assert any("duplicate of abc123" in n["body"] for n in detail["notes"])
+        full = asyncio.run(mcp.get_story(story_id=sid, view="full", raw=False))
+        assert "duplicate of abc123" in full
+
+
+def test_supersede_without_reason_is_refused_with_422(tmp_path, monkeypatch):
+    import asyncio
+
+    client, repo, db_path = _supersede_client(tmp_path, monkeypatch, "sup_noreason")
+    with client:
+        _supersede_settings(client, repo)
+        sid = _failed_story(client, db_path)
+        url = f"/api/v1/stories/{sid}/supersede"
+        assert client.post(url).status_code == 422
+        assert client.post(url, json={}).status_code == 422
+        assert client.post(url, json={"reason": "  "}).status_code == 422
+        mcp = _mcp_via_client(monkeypatch, client)
+        out = asyncio.run(mcp.supersede_story(story_id=sid, reason=""))
+        assert "422" in out
+        assert client.get(f"/api/v1/stories/{sid}").json()["status"] == "failed"
+
+
+def _dep_pair(client, root_status: str, dep_status: str, **root_cols) -> tuple[str, str]:
+    from sqlmodel import Session
+
+    from app.models import Story
+
+    with Session(client.app.state.engine) as db:
+        root = Story(title="root dep", status=root_status, model="echo/dev", **root_cols)
+        db.add(root)
+        db.commit()
+        dep = Story(
+            title="waiting dep",
+            status=dep_status,
+            model="echo/dev",
+            depends_on=json.dumps([root.id]),
+        )
+        db.add(dep)
+        db.commit()
+        return root.id, dep.id
+
+
+def _blocked_events(client, sid: str) -> list[dict]:
+    events = client.get(f"/api/v1/stories/{sid}").json()["events"]
+    return [
+        json.loads(e["data"])
+        for e in events
+        if e["kind"] == "status" and '"blocked"' in e["data"]
+    ]
+
+
+def _stays_blocked_then_retries(client, root: str, dep: str, error: str) -> None:
+    from sqlmodel import Session
+
+    from app import unblock
+    from app.models import Story, StoryStatus
+
+    with Session(client.app.state.engine) as db:
+        story = db.get(Story, root)
+        story.status = StoryStatus.DONE
+        db.add(story)
+        unblock.resume_blocked_dependents(db, story)
+        db.commit()
+    unblock.sweep_resumable(client.app.state.engine)
+    got = client.get(f"/api/v1/stories/{dep}").json()
+    assert (got["status"], got["error"]) == ("blocked", error)
+    retried = client.post(f"/api/v1/stories/{dep}/retry", json={"stage": "queued"})
+    assert retried.status_code == 200, retried.text
+    assert retried.json()["status"] == "queued"
+
+
+def test_cancel_blocks_dependents_without_auto_resume(client):
+    client.portal.call(client.app.state.story_runner.stop)
+    root, dep = _dep_pair(client, "in_progress", "backlog")
+    client.app.state.story_runner._fail(root, "cancelled by op")
+    got = client.get(f"/api/v1/stories/{dep}").json()
+    assert (got["status"], got["error"]) == ("blocked", "dependency cancelled: root dep")
+    last = _blocked_events(client, dep)[-1]
+    assert last["block_kind"] == "cancelled" and last["blocked_on"] == root
+    notes = [json.loads(e["data"]) for e in got["events"] if e["kind"] == "note"]
+    assert any(n.get("block_kind") == "cancelled" and n["feedback"] is False for n in notes)
+
+    # retrying the dependency does not restore it either
+    assert client.post(f"/api/v1/stories/{root}/retry", json={"stage": "queued"}).status_code == 200
+    got = client.get(f"/api/v1/stories/{dep}").json()
+    assert (got["status"], got["error"]) == ("blocked", "dependency cancelled: root dep")
+    _stays_blocked_then_retries(client, root, dep, "dependency cancelled: root dep")
+
+
+def test_discard_blocks_dependents_without_auto_resume(client, monkeypatch):
+    client.portal.call(client.app.state.story_runner.stop)
+    monkeypatch.setattr(workspaces, "discard", lambda *a, **k: None)
+    root, dep = _dep_pair(client, "failed", "blocked", base_ref="abc123")
+    res = client.post(f"/api/v1/stories/{root}/discard")
+    assert res.status_code == 200, res.text
+    got = client.get(f"/api/v1/stories/{dep}").json()
+    assert (got["status"], got["error"]) == ("blocked", "dependency discarded: root dep")
+    last = _blocked_events(client, dep)[-1]
+    assert last["block_kind"] == "discarded" and last["blocked_on"] == root
+    notes = [json.loads(e["data"]) for e in got["events"] if e["kind"] == "note"]
+    assert any(n.get("block_kind") == "discarded" for n in notes)
+    _stays_blocked_then_retries(client, root, dep, "dependency discarded: root dep")

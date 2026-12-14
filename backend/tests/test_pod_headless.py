@@ -12,17 +12,20 @@ import json
 import logging
 import os
 import re
-import sqlite3
+import shutil
 import subprocess
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 
 import pytest
+from db_rows import write_sql
 from test_headless import (
     SECRET_KEY,
     _events,
     _headless_client,
+    _headless_conflict_story,
     _init_repo,
     _no_key_anywhere,
     _run_headless_story,
@@ -37,6 +40,12 @@ from test_pod_spec import parse_frame
 
 from app import code_graph, pods, procs, workspaces
 from app import headless as hx
+
+needs_setsid = pytest.mark.skipif(
+    not (shutil.which("setsid") and shutil.which("timeout")),
+    reason="needs util-linux `setsid --wait` and coreutils `timeout`: the pod exec scripts in "
+    "app/pods.py exec them; production pods are Linux",
+)
 
 STORY = "abc123"
 
@@ -157,6 +166,7 @@ def refs(repo: str) -> dict[str, str]:
 # ---- the exec contract --------------------------------------------------------------
 
 
+@needs_setsid
 def test_cli_exec_carries_neither_token_nor_prompt_and_work_comes_back(tmp_path, caplog):
     caplog.set_level(logging.DEBUG)
     root, wt = story_worktree(tmp_path)
@@ -202,6 +212,7 @@ def test_cli_exec_carries_neither_token_nor_prompt_and_work_comes_back(tmp_path,
     assert changed == {f"refs/heads/fubala/{STORY}"}
 
 
+@needs_setsid
 def test_frame_survives_awkward_values(tmp_path):
     """Newlines, quotes and a trailing newline in prompt and env values reach
     the CLI byte for byte (the frame is length-prefixed, not line-based)."""
@@ -218,6 +229,7 @@ def test_frame_survives_awkward_values(tmp_path):
     assert capture.read_text() == "\n".join(hx.child_argv(prompt, make_config())[1:])
 
 
+@needs_setsid
 def test_chunked_stream_relays_match_the_local_path(tmp_path):
     config = make_config()
     local_events: list[dict] = []
@@ -237,6 +249,7 @@ def test_chunked_stream_relays_match_the_local_path(tmp_path):
         assert getattr(remote, field) == getattr(local, field), field
 
 
+@needs_setsid
 def test_unchanged_head_skips_the_pull(tmp_path):
     root, wt = story_worktree(tmp_path)
     before = refs(root)
@@ -276,6 +289,7 @@ def test_pull_bundle_refuses_when_local_head_moved(tmp_path):
     assert not [r for r in refs(root) if r.startswith(workspaces.PULL_REF_PREFIX)]
 
 
+@needs_setsid
 def test_artefact_guard_applies_to_the_pod_commit(tmp_path):
     bindir = tmp_path / "artefact-bin"
     bindir.mkdir()
@@ -297,6 +311,41 @@ def test_artefact_guard_applies_to_the_pod_commit(tmp_path):
     assert any(a[:3] == ["git", "-C", pods.REPO_DIR] for a, _ in kube.execs)
 
 
+@needs_setsid
+def test_pod_round_keeps_a_base_tracked_venv(tmp_path):
+    bindir = tmp_path / "venv-bin"
+    bindir.mkdir()
+    cli = bindir / "claude"
+    cli.write_text(
+        "#!/bin/sh\necho 'V = 1' > feature.py\n"
+        'echo \'{"type": "result", "result": "done", "num_turns": 1}\'\n'
+    )
+    cli.chmod(0o755)
+    root = _init_repo(tmp_path / "proj")
+    (Path(root) / ".gitignore").write_text(".venv/\n")
+    (Path(root) / ".venv").mkdir()
+    (Path(root) / ".venv" / "x.py").write_text("vendored = True\n")
+    git(Path(root), "add", "-A")
+    git(Path(root), "add", "-f", ".venv/x.py")
+    git(Path(root), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "venv")
+    wt, base, _new = workspaces.create(root, STORY)
+    kube = LocalPodKube(tmp_path / "pod", bindir)
+    outcome = make_executor(kube).run_headless(
+        "=== CODE REQUEST === implement the feature",
+        make_config(),
+        workspace=Path(wt),
+        project_root=root,
+        commit_message=f"story {STORY}: coder output",
+        base_ref=base,
+    )
+    assert outcome.outcome == "ok", outcome.reason
+    assert (tmp_path / "pod" / "repo" / ".venv" / "x.py").exists()
+    assert git(Path(wt), "show", "--name-only", "--format=", "HEAD").split() == ["feature.py"]
+    tree = git(Path(root), "ls-tree", "-r", "--name-only", f"fubala/{STORY}").split()
+    assert ".venv/x.py" in tree
+
+
+@needs_setsid
 def test_resume_exec_reuses_the_first_config_dir_and_passes_resume(tmp_path):
     root, wt = story_worktree(tmp_path)
     capture = tmp_path / "capture.txt"
@@ -447,6 +496,7 @@ def _pod_client(tmp_path, monkeypatch, gateway, mode, kube_factory):
     )
 
 
+@needs_setsid
 def test_runner_runs_the_cli_in_the_pod(tmp_path, monkeypatch, gateway):
     kube = LocalPodKube(tmp_path / "pod", tmp_path / "bin-ok-0")
 
@@ -557,6 +607,7 @@ def test_runner_exec_lost_requeues_once_then_fails_infrastructure(
         client.__exit__(None, None, None)
 
 
+@needs_setsid
 def test_runner_exec_lost_once_requeues_and_the_rerun_succeeds(
     tmp_path, monkeypatch, gateway
 ):
@@ -640,18 +691,14 @@ def test_pod_lost_requeue_count_survives_a_restart(tmp_path, monkeypatch, gatewa
     client.__exit__(None, None, None)
 
     db = tmp_path / "headless-ok.db"
-    conn = sqlite3.connect(db)
-    conn.execute(
+    write_sql(
+        db,
         "INSERT INTO story_events (story_id, kind, data, created_at)"
-        " VALUES (?, 'status', ?, ?)",
-        (
-            sid,
-            json.dumps({"to": "queued", "pod_lost_requeue": True, "attempt": 1}),
-            "2026-11-03 00:00:00",
-        ),
+        " VALUES (:sid, 'status', :data, :created_at)",
+        sid=sid,
+        data=json.dumps({"to": "queued", "pod_lost_requeue": True, "attempt": 1}),
+        created_at=datetime(2026, 11, 3),
     )
-    conn.commit()
-    conn.close()
 
     from fastapi.testclient import TestClient
 
@@ -679,7 +726,7 @@ def test_runner_create_failure_runs_the_round_locally_with_one_warning(
         final = _wait_for_status(client, sid, "human_review", 120)
         assert not final.get("error"), final
         assert "headless" not in kube.order and not kube.created
-        warnings = [r for r in caplog.records if "worker pod fallback" in r.getMessage()]
+        warnings = [r for r in caplog.records if "worker pod fallback (create)" in r.getMessage()]
         assert len(warnings) == 1
     finally:
         client.__exit__(None, None, None)
@@ -710,6 +757,7 @@ def reports():
     procs.set_reporter(None)
 
 
+@needs_setsid
 def test_headless_round_reaps_before_the_commit_and_reports_redacted(tmp_path, reports):
     root, wt = story_worktree(tmp_path)
     kube = LocalPodKube(tmp_path / "pod", install_fake_claude(tmp_path, "ok"))
@@ -739,6 +787,7 @@ def test_headless_timeout_reports_the_timeout_reason(tmp_path, reports):
     assert [r[1] for r in reports] == ["timeout"]
 
 
+@needs_setsid
 @pytest.mark.parametrize("failure", ["raises", "rc", "garbage"])
 def test_a_failing_reap_does_not_change_the_round(tmp_path, reports, failure):
     root, wt = story_worktree(tmp_path)
@@ -755,3 +804,182 @@ def test_a_failing_reap_does_not_change_the_round(tmp_path, reports, failure):
     assert reports == []
     assert git(wt, "log", "-1", "--format=%s").strip() == f"story {STORY}: coder output"
 
+
+
+@needs_setsid
+def test_runner_pod_headless_fail_block_is_a_deliberate_fail(tmp_path, monkeypatch, gateway):
+    from test_failfast import assert_deliberate
+
+    kube = LocalPodKube(tmp_path / "pod", tmp_path / "bin-failblock-0")
+    pods.set_kube_factory(lambda: kube)
+    client = _headless_client(
+        tmp_path, monkeypatch, gateway, "failblock",
+        run_executor="pod", worker_image="20261103-1",
+    )
+    try:
+        sid = _run_headless_story(client, tmp_path, _seed_provider(client), "Pod fail")
+        _wait_for_status(client, sid, "failed", 120)
+        assert "headless" in kube.order
+        assert_deliberate(client, sid, tokens=240, phase="coder")
+    finally:
+        client.__exit__(None, None, None)
+
+
+# ---- conflict round in the pod ------------------------------------------------------
+
+
+def _conflicting_take_in(tmp_path):
+    root, wt = story_worktree(tmp_path)
+    (wt / "a.txt").write_text("story\n")
+    git(wt, "add", "-A")
+    git(wt, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "story side")
+    (Path(root) / "a.txt").write_text("main\n")
+    git(Path(root), "add", "-A")
+    git(Path(root), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "main side")
+    main_sha = git(Path(root), "rev-parse", "HEAD").strip()
+    with pytest.raises(subprocess.CalledProcessError):
+        git(wt, "merge", "--no-ff", "--no-commit", main_sha)
+    assert workspaces.merge_head_sha(wt) == main_sha
+    return root, wt, main_sha
+
+
+def test_conflict_round_runs_in_the_pod_and_lands_a_two_parent_commit(tmp_path):
+    root, wt, main_sha = _conflicting_take_in(tmp_path)
+    kube = LocalPodKube(tmp_path / "pod", install_fake_claude(tmp_path, "capture"))
+    pod_repo = tmp_path / "pod" / "repo"
+
+    def resolve(argv, stdin, on_output):
+        kube.hooks.pop("headless")
+        assert (pod_repo / ".git" / "MERGE_HEAD").exists()
+        assert "<<<<<<<" in (pod_repo / "a.txt").read_text()
+        (pod_repo / "a.txt").write_text("resolved\n")
+        git(pod_repo, "add", "a.txt")
+        return kube.exec("p", argv, stdin, on_output, 60)
+
+    kube.hooks["headless"] = resolve
+    ex = make_executor(kube)
+    ex.run_headless(
+        "=== CODE REQUEST === resolve",
+        make_config(),
+        None,
+        workspace=wt,
+        project_root=root,
+        commit_message=f"story {STORY}: coder output",
+        merge_head=main_sha,
+    )
+    assert workspaces.merge_head_sha(wt) is None
+    assert (wt / "a.txt").read_text() == "resolved\n"
+    assert git(wt, "rev-list", "--parents", "-n1", "HEAD").split()[1:] == [
+        git(wt, "rev-parse", "HEAD^1").strip(),
+        main_sha,
+    ]
+
+
+def test_conflict_round_with_other_conflicts_in_the_pod_is_lost(tmp_path):
+    root, wt, main_sha = _conflicting_take_in(tmp_path)
+    kube = LocalPodKube(tmp_path / "pod", install_fake_claude(tmp_path, "capture"))
+    ex = make_executor(kube)
+    # the local merge reports a different conflict set than the pod will
+    (wt / "other.txt").write_text("x\n")
+    real = workspaces._conflicted_paths
+    workspaces._conflicted_paths = lambda w: ["other.txt"]
+    try:
+        with pytest.raises(pods.PodRunLost, match="differ"):
+            ex.run_headless(
+                "p",
+                make_config(),
+                None,
+                workspace=wt,
+                project_root=root,
+                commit_message="m",
+                merge_head=main_sha,
+            )
+    finally:
+        workspaces._conflicted_paths = real
+
+
+@needs_setsid
+def test_runner_conflict_round_runs_in_the_pod_with_fallback_cap_zero(
+    tmp_path, monkeypatch, gateway
+):
+    kube = LocalPodKube(tmp_path / "pod", install_fake_claude(tmp_path, "conflict_resolve"))
+    seen: list[tuple[bool, str]] = []
+
+    pods.set_kube_factory(lambda: kube)
+    client = _headless_client(
+        tmp_path, monkeypatch, gateway, "conflict_resolve",
+        run_executor="pod", worker_image="20261103-1", worker_fallback_parallel=0,
+    )
+    real_exec = kube.exec
+
+    def exec_watch(name, argv, stdin_bytes, on_output, timeout):
+        if kind_of(argv) == "headless":
+            seen.append(((tmp_path / "pod" / "repo" / ".git" / "MERGE_HEAD").exists(), "h"))
+        return real_exec(name, argv, stdin_bytes, on_output, timeout)
+
+    kube.exec = exec_watch
+    try:
+        sid, repo = _headless_conflict_story(client, tmp_path)
+        final = _wait_for_status(client, sid, ("human_review", "failed"), 120)
+        assert final["status"] == "human_review", final.get("error")
+        assert "conflicts" not in (final.get("error") or "")
+        assert any(merging for merging, _ in seen), seen
+        assert not [n for n in _requeue_notes(client, sid) if "fallback cap" in n["body"]]
+        assert not [
+            e for e in _events(client, sid, "note")
+            if "fallback cap" in json.dumps(e["data"])
+        ]
+        wt = Path(
+            next(e for e in _events(client, sid, "note") if e["data"].get("worktree"))[
+                "data"
+            ]["worktree"]
+        )
+        assert workspaces.merge_head_sha(wt) is None
+        main_sha = git(Path(repo), "rev-parse", "HEAD").strip()
+        merges = git(wt, "rev-list", "--merges", "--parents", "HEAD").splitlines()
+        assert any(main_sha in line.split()[1:] for line in merges), merges
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_requeue_with_a_pending_merge_aborts_it_and_redoes_the_take_in(
+    tmp_path, monkeypatch, gateway
+):
+    client = _headless_client(tmp_path, monkeypatch, gateway, "conflict_resolve")
+    try:
+        sid, repo = _headless_conflict_story(client, tmp_path)
+        final = _wait_for_status(client, sid, ("human_review", "failed"), 120)
+        assert final["status"] == "human_review", final.get("error")
+        wt = Path(
+            next(e for e in _events(client, sid, "note") if e["data"].get("worktree"))[
+                "data"
+            ]["worktree"]
+        )
+        takeins = lambda: [  # noqa: E731
+            e for e in _events(client, sid, "note")
+            if e["data"].get("phase") == "merge-with-main" and "conflicts" in e["data"]
+        ]
+        before = len(takeins())
+        # main moves again, the story is left in a half-done take-in
+        (Path(repo) / "feature.py").write_text("VALUE = 'main2'\n")
+        git(Path(repo), "add", "-A")
+        git(Path(repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "main2")
+        main_sha = git(Path(repo), "rev-parse", "HEAD").strip()
+        with pytest.raises(subprocess.CalledProcessError):
+            git(wt, "merge", "--no-ff", "--no-commit", main_sha)
+        assert workspaces.merge_head_sha(wt) == main_sha
+        head = git(wt, "rev-parse", "HEAD")
+        client.post(f"/api/v1/stories/{sid}/reject", json={"reason": "rerun"})
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline and len(takeins()) <= before:
+            assert client.get(f"/api/v1/stories/{sid}").json()["status"] != "failed"
+            time.sleep(0.1)
+        assert len(takeins()) > before, "the take-in was not redone"
+        final = _wait_for_status(client, sid, ("human_review", "failed"), 120)
+        assert final["status"] == "human_review", final.get("error")
+        assert "conflict markers" not in (final.get("error") or "")
+        assert workspaces.merge_head_sha(wt) is None
+        # no commit with markers: the half merge was never committed as is
+        assert "<<<<<<<" not in git(wt, "log", "-p", f"{head.strip()}..HEAD")
+    finally:
+        client.__exit__(None, None, None)

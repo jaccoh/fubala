@@ -2,8 +2,8 @@ import { useEffect, useState } from "react";
 
 import { api } from "@/api";
 import { AppSettingsPanel } from "@/components/AppSettingsPanel";
-import { ModelCombobox } from "@/components/ModelCombobox";
 import { providerLimitLabel } from "@/components/BoardView";
+import { SchedulesPanel } from "@/components/SchedulesPanel";
 import { useStore } from "@/store";
 import type { PresetInfo, ProviderInfo, Tier } from "@/types";
 
@@ -248,24 +248,6 @@ function ProviderCard({ provider }: { provider: ProviderInfo }) {
   const [newModel, setNewModel] = useState("");
   const [newSkill, setNewSkill] = useState<Tier>("medium");
   const [newCost, setNewCost] = useState<Tier>("medium");
-  const [syncing, setSyncing] = useState(false);
-  const [syncNote, setSyncNote] = useState<string | null>(null);
-
-  const sync = async () => {
-    if (syncing || provider.kind === "echo") return;
-    setSyncing(true);
-    setSyncNote(null);
-    try {
-      const result = await api.refreshProviderModels(provider.id, true);
-      setSyncNote(
-        `+${result.sync?.added ?? 0} new · −${result.sync?.removed ?? 0} removed · ${result.sync?.seen ?? 0} on provider`,
-      );
-    } catch (e) {
-      setSyncNote((e as Error).message);
-    } finally {
-      setSyncing(false);
-    }
-  };
 
   return (
     <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/40 p-4">
@@ -302,14 +284,6 @@ function ProviderCard({ provider }: { provider: ProviderInfo }) {
           {provider.configured ? "ready" : provider.has_key || provider.env_key ? "key missing" : "no auth"}
         </span>
         {provider.protected && <span title="protected">🔒</span>}
-        <button
-          onClick={sync}
-          disabled={syncing || provider.kind === "echo"}
-          title="Fetch the live model list from the provider"
-          className="rounded-lg border border-zinc-700 px-2 py-1 text-[11px] text-zinc-300 transition hover:bg-zinc-800 disabled:opacity-30"
-        >
-          {syncing ? "…" : "↻ Sync models"}
-        </button>
         <label className="ml-auto flex items-center gap-1.5 text-[11px] text-zinc-400">
           <input
             type="checkbox"
@@ -320,8 +294,6 @@ function ProviderCard({ provider }: { provider: ProviderInfo }) {
           enabled
         </label>
       </div>
-
-      {syncNote && <p className="mt-1.5 text-[11px] text-zinc-500">{syncNote}</p>}
 
       <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
         <label className="flex items-center gap-2">
@@ -412,14 +384,11 @@ function ProviderCard({ provider }: { provider: ProviderInfo }) {
           )}
         </div>
         <div className="mt-2 flex items-center gap-2 border-t border-zinc-800/60 pt-2">
-          <ModelCombobox
-            providerId={provider.id}
+          <input
             value={newModel}
-            onQueryChange={setNewModel}
-            placeholder="search live models… or type a custom id"
-            onPick={(modelId, skill, cost) =>
-              addProviderModel(provider.id, modelId, skill, cost)
-            }
+            onChange={(e) => setNewModel(e.target.value)}
+            placeholder="model id"
+            className="min-w-0 flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-[11px] text-zinc-200 outline-none focus:border-zinc-600"
           />
           <TierSelect value={newSkill} onChange={setNewSkill} />
           <TierSelect value={newCost} cost onChange={setNewCost} />
@@ -457,13 +426,13 @@ export function SettingsView() {
   const providers = useStore((s) => s.providers);
   const setView = useStore((s) => s.setView);
   const [modalOpen, setModalOpen] = useState(false);
-  const [tab, setTab] = useState<"providers" | "app">("providers");
+  const [tab, setTab] = useState<"providers" | "schedules" | "app">("providers");
 
   return (
     <div className="flex h-full min-h-0 flex-col">
       <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-zinc-800/70 px-4">
         <div className="flex rounded-lg bg-zinc-800/40 p-0.5">
-          {(["providers", "app"] as const).map((t) => (
+          {(["providers", "schedules", "app"] as const).map((t) => (
             <button
               key={t}
               onClick={() => setTab(t)}
@@ -473,7 +442,7 @@ export function SettingsView() {
                   : "text-zinc-400 hover:bg-zinc-800/50 hover:text-zinc-200"
               }`}
             >
-              {t === "providers" ? "Providers" : "Application"}
+              {t === "providers" ? "Providers" : t === "schedules" ? "Schedules" : "Application"}
             </button>
           ))}
         </div>
@@ -493,10 +462,10 @@ export function SettingsView() {
             Projects →
           </button>
           <button
-            onClick={() => setView("chat")}
+            onClick={() => setView("board")}
             className="rounded-lg px-3 py-1.5 text-xs text-zinc-400 transition hover:bg-zinc-800/60 hover:text-zinc-200"
           >
-            ← Back to chat
+            ← Back to board
           </button>
         </div>
       </header>
@@ -504,6 +473,8 @@ export function SettingsView() {
       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-6">
         {tab === "app" ? (
           <AppSettingsPanel />
+        ) : tab === "schedules" ? (
+          <SchedulesPanel />
         ) : (
           <div className="mx-auto w-full max-w-3xl space-y-3">
             <p className="text-sm leading-relaxed text-zinc-400">

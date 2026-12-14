@@ -21,17 +21,16 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+import pytest
 from sqlmodel import create_engine, select
 
 from app import workspaces
-from app.agent_tools import ToolBox
 from app.db import init_db, session_scope
 from app.models import Story, StoryNote
 from app.runner import (
     ARTEFACT_NOTE_PATH_CAP,
     StoryRunner,
     _artefact_note_writer,
-    _run_verify_command,
     artefact_note_body,
 )
 from app.workspaces import ARTEFACT_PATTERNS, artefact_matches
@@ -69,64 +68,6 @@ def branch_tree(repo: Path, story_id: str) -> list[str]:
 # --- the incident, replayed through the real coder/verify path --------------
 
 
-def test_verify_written_build_tree_stays_out_of_the_commit(tmp_path):
-    """Red-first reproduction of the ems shape.
-
-    The worktree forks from a commit with NO ignore rules; main gains a
-    `.gitignore` listing `build/` afterwards. `git check-ignore` run on the
-    main checkout (as the incident's after-the-fact diagnosis did) reports
-    the path ignored, but inside the worktree `git add -A` happily stages
-    it. The pre-commit guard must keep it out of the branch tree."""
-    repo = make_repo(tmp_path)
-    story_id = "red1"
-    wt, _base, _new = workspaces.create(str(repo), story_id)
-    assert (wt / ".git").is_file()  # linked-worktree shape, `.git` is a file
-
-    # main learns to ignore build artefacts only AFTER the fork
-    (repo / ".gitignore").write_text("build/\ndist/\n*.egg-info/\n.venv/\n")
-    _commit_main(repo, "ignore rules")
-    assert (
-        _git(repo, "check-ignore", "-q", "build/lib/x.py", check=False).returncode == 0
-    ), "precondition: main's check-ignore says build/ is ignored"
-
-    # the coder's own shell tool writes the setuptools-style tree
-    box = ToolBox(
-        project_root=str(repo),
-        workspace=str(wt),
-        allow_commands=("python3",),
-        writable=True,
-    )
-    result = box._run_command(
-        {
-            "command": (
-                "python3 -c \"import pathlib; "
-                "pathlib.Path('build/lib').mkdir(parents=True, exist_ok=True); "
-                "pathlib.Path('build/lib/x.py').write_text('x = 1\\n')\""
-            )
-        }
-    )
-    assert result.startswith("exit=0"), result
-    assert (wt / "build" / "lib" / "x.py").is_file()
-
-    # the verify stage adds a dist/ tree the same way
-    rc, output = _run_verify_command(
-        wt, "mkdir -p dist/assets && echo 'compiled' > dist/assets/app.js", 30, str(repo)
-    )
-    assert rc == 0, output
-    assert (wt / "dist" / "assets" / "app.js").is_file()
-
-    seen: list[list[str]] = []
-    workspaces.commit(str(repo), story_id, "story red1: coder output", seen.append)
-
-    tree = branch_tree(repo, story_id)
-    assert not any(p.startswith("build/") for p in tree), tree
-    assert not any(p.startswith("dist/") for p in tree), tree
-    assert seen, "the guard must report what it unstaged"
-    assert any(p.startswith("build/") for p in seen[0])
-    assert any(p.startswith("dist/") for p in seen[0])
-    # worktree files survive on disk — only the commit is kept clean
-    assert (wt / "build" / "lib" / "x.py").is_file()
-    assert (wt / "dist" / "assets" / "app.js").is_file()
 
 
 # --- the guard: every artefact shape, and nothing else ----------------------
@@ -229,6 +170,56 @@ def test_artefacts_already_tracked_get_untracked_by_the_guard(tmp_path):
     assert "feature.py" in tree
 
 
+def _repo_tracking_venv(tmp_path: Path, story_id: str) -> tuple[Path, Path, str]:
+    """A repo that deliberately tracks `.venv/x.py` at the story's base
+    (the homey-pythonscript shape: ignored, force-added), with the story
+    worktree forked off it."""
+    repo = make_repo(tmp_path)
+    (repo / ".gitignore").write_text(".venv/\n")
+    (repo / ".venv").mkdir()
+    (repo / ".venv" / "x.py").write_text("vendored = True\n")
+    _git(repo, "add", "-A")
+    _git(repo, "add", "-f", ".venv/x.py")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "track venv")
+    wt, base, _new = workspaces.create(str(repo), story_id)
+    return repo, wt, base
+
+
+def test_base_tracked_artefact_is_never_deleted_by_the_guard(tmp_path):
+    repo, wt, base = _repo_tracking_venv(tmp_path, "keep1")
+    (wt / "feature.py").write_text("print('real work')\n")
+    seen: list[list[str]] = []
+    workspaces.commit(str(repo), "keep1", "coder output", seen.append, base_ref=base)
+    changed = _git(repo, "show", "--name-status", "--format=", "fubala/keep1").stdout
+    assert changed.split() == ["A", "feature.py"]
+    assert ".venv/x.py" in branch_tree(repo, "keep1")
+    assert seen == []
+
+
+def test_story_added_build_tree_is_still_dropped_with_a_tracked_base_venv(tmp_path):
+    repo, wt, base = _repo_tracking_venv(tmp_path, "keep2")
+    (wt / "build" / "lib").mkdir(parents=True)
+    (wt / "build" / "lib" / "x.py").write_text("x = 1\n")
+    (wt / "feature.py").write_text("print('real work')\n")
+    seen: list[list[str]] = []
+    workspaces.commit(str(repo), "keep2", "coder output", seen.append, base_ref=base)
+    tree = branch_tree(repo, "keep2")
+    assert "build/lib/x.py" not in tree
+    assert {".venv/x.py", "feature.py"} <= set(tree)
+    assert seen == [["build/lib/x.py"]]
+
+
+def test_deleting_a_base_tracked_artefact_is_refused(tmp_path):
+    repo, wt, base = _repo_tracking_venv(tmp_path, "keep3")
+    before = _git(repo, "rev-parse", "fubala/keep3").stdout.strip()
+    (wt / "feature.py").write_text("print('real work')\n")
+    _git(wt, "rm", "-q", "--cached", ".venv/x.py")
+    with pytest.raises(workspaces.ArtefactDeletionRefused, match=r"\.venv/x\.py") as exc:
+        workspaces.commit(str(repo), "keep3", "coder output", base_ref=base)
+    assert f"git checkout {base} --" in str(exc.value)
+    assert _git(repo, "rev-parse", "fubala/keep3").stdout.strip() == before
+
+
 # --- pure helpers -----------------------------------------------------------
 
 
@@ -260,7 +251,7 @@ def test_note_body_is_capped():
     body = artefact_note_body(paths)
     assert f"build/lib/m{ARTEFACT_NOTE_PATH_CAP - 1}.py" in body
     assert f"build/lib/m{ARTEFACT_NOTE_PATH_CAP}.py" not in body
-    assert f"(+10 more)" in body
+    assert "(+10 more)" in body
 
 
 # --- the runner's warning note ---------------------------------------------

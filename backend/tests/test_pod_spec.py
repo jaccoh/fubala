@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 from conftest import MINIMAL_SPEC
 from test_claude_code_phases import MODEL, TOKEN, _story, _wait_spec
-from test_headless import _events, _headless_client, _init_repo
+from test_headless import _events, _headless_client, _init_repo, _notes, _wait_for_status
 from test_pod_executor import FakeKube
 
 from app import pods
@@ -180,6 +180,57 @@ def test_fallback_cap_full_requeues_the_story(tmp_path, monkeypatch, gateway, no
         client.__exit__(None, None, None)
 
 
+def test_slotless_pickups_write_one_spec_phase_note(
+    tmp_path, monkeypatch, gateway, no_local_cli
+):
+    from app import runner as runner_mod
+
+    monkeypatch.setattr(runner_mod, "FALLBACK_WAIT_SECONDS", 0)
+    for other in ("other-1", "other-2"):
+        assert pods.try_claim_fallback(other, 2, None)
+    kube = SpecKube(node="stor01")
+    client = pod_client(tmp_path, monkeypatch, gateway, kube)
+    try:
+        runner = client.app.state.story_runner
+        refusals: list[bool] = []
+        gate = runner._fallback_gate
+
+        async def counting_gate(story_id):
+            passed = await gate(story_id)
+            if not passed:
+                refusals.append(True)
+            return passed
+
+        monkeypatch.setattr(runner, "_fallback_gate", counting_gate)
+        story, _proj = _story(client, tmp_path)
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and len(refusals) < 3:
+            time.sleep(0.05)
+        assert len(refusals) >= 3
+        assert not [
+            e for e in _events(client, story["id"], "note")
+            if e["data"].get("phase") == "spec"
+        ]
+        for other in ("other-1", "other-2"):
+            pods.release_fallback(other)
+        _wait_spec(client, story["id"])
+        phases = [
+            e for e in _events(client, story["id"], "note") if e["data"].get("phase") == "spec"
+        ]
+        assert len(phases) == 1
+        waits = [
+            n for n in _notes(client, story["id"])
+            if n["body"].startswith("waiting for a dev-node slot")
+        ]
+        assert len(waits) == 1
+        assert len([
+            e for e in _events(client, story["id"], "status")
+            if e["data"].get("fallback_cap_wait")
+        ]) == 1
+    finally:
+        client.__exit__(None, None, None)
+
+
 def test_pod_unavailable_runs_the_session_locally(tmp_path, monkeypatch, gateway):
     kube = SpecKube(create_error=RuntimeError("quota exceeded"))
     local: list[list[str]] = []
@@ -283,6 +334,7 @@ def test_large_prompt_goes_through_a_file(tmp_path):
     )  # fmt: skip
     repo = Path(_init_repo(tmp_path))
     big = "x" * (pods.SPILL_BYTES + 1)
+    raw = big.encode()
     rc, out, _err = ex.run_cli_session(
         ["claude", "-p", "--tools", ""], {"CLAUDE_CODE_OAUTH_TOKEN": TOKEN}, big, 60.0, repo
     )
@@ -290,5 +342,20 @@ def test_large_prompt_goes_through_a_file(tmp_path):
     _env, argv = parse_frame(kube.frames[0])
     assert argv[:3] == ["sh", "-c", 'f=$1; shift; exec "$@" <"$f"']
     assert big not in argv
-    spill = [s for a, s in kube.execs if a[-2:-1] == ["_"] and s == big.encode()]
+    spill = [s for a, s in kube.execs if a[-2:-1] == ["_"] and s == f"{len(raw)}\n".encode() + raw]
     assert spill
+
+
+def test_pod_spec_fail_block_is_a_deliberate_fail(tmp_path, monkeypatch, gateway, no_local_cli):
+    from test_failfast import FAIL_TEXT, assert_deliberate
+
+    kube = SpecKube([cli_json(FAIL_TEXT)])
+    client = pod_client(tmp_path, monkeypatch, gateway, kube)
+    try:
+        story, _proj = _story(client, tmp_path)
+        _wait_for_status(client, story["id"], "failed", 60)
+        assert_deliberate(client, story["id"], tokens=13, phase="spec")
+        assert len(kube.frames) == 1  # no nudge
+        assert no_local_cli == []
+    finally:
+        client.__exit__(None, None, None)

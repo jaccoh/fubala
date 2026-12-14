@@ -258,6 +258,25 @@ class ProviderRegistry:
                     return f"echo/{model.model_id}"
         return "echo/dev"
 
+    def story_default_model(self, settings: dict) -> str | None:
+        """The model a story with no model runs on: settings.default_model,
+        else the first enabled, usable claude-max model (by row id), else None."""
+        if settings.get("default_model"):
+            return settings["default_model"]
+        with Session(self.engine) as db:
+            provider = db.get(Provider, "claude-max")
+            if provider is None or not provider.enabled:
+                return None
+            models = db.exec(
+                select(ProviderModel)
+                .where(ProviderModel.provider_id == "claude-max")
+                .where(ProviderModel.enabled)
+                .order_by(ProviderModel.id)
+            ).all()
+            if models and self.unusable_reason(provider) is None:
+                return f"claude-max/{models[0].model_id}"
+        return None
+
     def resolve_usable(self, canonical: str) -> tuple[ResolvedModel | None, str | None]:
         """Resolve a canonical model AND say whether it can serve right now.
 
@@ -285,46 +304,6 @@ class ProviderRegistry:
             _ = provider.kind, provider.api_key, provider.env_key, provider.base_url
             reason = self.unusable_reason(provider)
         return resolved, reason
-
-    def resolve_for_skill(self, wanted_skill: str) -> ResolvedModel:
-        """Cost-aware routing: cheapest usable model whose skill tier meets
-        the request; prefer the closest skill tier, then lowest cost.
-
-        Unusable providers (no credentials, or a credential-less endpoint
-        that doesn't answer) are skipped with one log line naming the model
-        and why, so an operator reading the log can tell a routing decision
-        from a dead local endpoint."""
-        if wanted_skill not in TIERS:
-            raise UnknownModelError(f"skill:{wanted_skill}")
-        want = _TIER_RANK[wanted_skill]
-        best: tuple[int, int, str, ResolvedModel] | None = None
-        skipped: list[str] = []
-        with Session(self.engine) as db:
-            providers = {
-                p.id: p
-                for p in db.exec(select(Provider).where(Provider.enabled)).all()
-            }
-            for model in db.exec(
-                select(ProviderModel).where(ProviderModel.enabled)
-            ).all():
-                provider = providers.get(model.provider_id)
-                if provider is None:
-                    continue
-                rank = _TIER_RANK.get(model.skill)
-                if rank is None or rank < want:
-                    continue
-                reason = self.unusable_reason(provider)
-                if reason is not None:
-                    skipped.append(f"{provider.id}/{model.model_id} ({reason})")
-                    continue
-                key = (rank - want, _TIER_RANK.get(model.cost, 1), model.model_id)
-                if best is None or key < best[:3]:
-                    best = (key[0], key[1], model.model_id, ResolvedModel(provider, model))
-        for line in skipped:
-            log.warning("routing: skipping %s", line)
-        if best is None:
-            raise UnknownModelError(f"no usable model for skill {wanted_skill}")
-        return best[3]
 
     def describe(self) -> dict[str, Any]:
         with Session(self.engine) as db:

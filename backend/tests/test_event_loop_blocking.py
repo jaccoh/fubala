@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -222,6 +223,39 @@ def test_train_sweep_runs_off_the_loop(client, monkeypatch):
     loop_thread = asyncio.run(scenario())
     runner._gitea_pool.shutdown(wait=True)
     assert seen and all(t != loop_thread for t in seen)
+
+
+def test_tick_never_runs_cache_commands_on_the_host_home(client, tmp_path, monkeypatch):
+    fake = tmp_path / "fakehome"
+    (fake / ".cache").mkdir(parents=True)
+    with open(fake / ".cache" / "blob", "wb") as f:
+        f.truncate(4 * 1024**3)
+    monkeypatch.setenv("HOME", str(fake))
+    calls: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: calls.append(list(argv)))
+    runner = _runner(client)
+    started = time.monotonic()
+    asyncio.run(runner._tick(model_slots=1))
+    runner._gitea_pool.shutdown(wait=True)
+    assert not [c for c in calls if c and c[0] in ("uv", "npm")]
+    assert time.monotonic() - started < 5.0
+
+
+def test_real_retention_opt_in_still_sweeps(client, monkeypatch, real_retention):
+    from app import retention
+
+    seen: list[int] = []
+    monkeypatch.setattr(retention, "sweep", lambda *a, **kw: seen.append(1))
+    runner = _runner(client)
+
+    async def scenario() -> None:
+        await runner._tick(model_slots=1)
+        assert runner._retention_fut is not None
+        await runner._retention_fut
+
+    asyncio.run(scenario())
+    runner._gitea_pool.shutdown(wait=True)
+    assert seen == [1]
 
 
 def test_capped_sweep_returns_and_is_not_stacked(client, monkeypatch, caplog):

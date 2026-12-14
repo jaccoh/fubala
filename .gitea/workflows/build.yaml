@@ -20,6 +20,10 @@ on:
         description: 'Commit whose tree CI already tested (land job); empty = run the tests'
         required: false
         type: string
+      compare_tag:
+        description: 'Image tag to measure the layer delta against; empty = current latest'
+        required: false
+        type: string
 
 jobs:
   build:
@@ -104,6 +108,20 @@ jobs:
           SHA="${{ github.sha }}"
           SHORT="${SHA::8}"
           TAG="$(date -u +%Y%m%d)-${{ gitea.run_id }}"
+          REG="docker.hoeve.nu"
+          # tag (or digest) to compare against, resolved BEFORE kaniko moves latest
+          COMPARE="${{ inputs.compare_tag }}"
+          if [ -z "${COMPARE}" ]; then
+            COMPARE="$(curl -ksSI -H 'Accept: application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json' \
+              "https://${REG}/v2/fubala/fubala/manifests/latest" | tr -d '\r' | awk -F': ' 'tolower($1)=="docker-content-digest"{print $2}' || true)"
+          fi
+          echo "compare against: ${COMPARE:-none}"
+          # :latest only moves on main; a measurement dispatch on a branch must not
+          # (off main the second destination repeats the tag, so the arg list stays valid)
+          LATEST_DEST="${REG}/fubala/fubala:${TAG}"
+          if [ "${{ gitea.ref_name }}" = "main" ]; then
+            LATEST_DEST="${REG}/fubala/fubala:latest"
+          fi
           POD="kaniko-fubala-${SHORT}-${{ gitea.run_id }}"
           SECRET="kaniko-git-fubala-${SHORT}"
 
@@ -119,21 +137,12 @@ jobs:
             namespace: gitea
           spec:
             nodeSelector:
-              kubernetes.io/arch: amd64
+              kubernetes.io/hostname: worker01amd64
             tolerations:
             - key: hoeve.nu/dev
               operator: Equal
               value: "true"
               effect: NoSchedule
-            affinity:
-              nodeAffinity:
-                preferredDuringSchedulingIgnoredDuringExecution:
-                - weight: 100
-                  preference:
-                    matchExpressions:
-                    - key: hoeve.nu/dev
-                      operator: In
-                      values: ["true"]
             restartPolicy: Never
             initContainers:
             - name: git-clone
@@ -166,9 +175,15 @@ jobs:
               - --context=dir:///workspace
               - --dockerfile=/workspace/Dockerfile
               - --destination=docker.hoeve.nu/fubala/fubala:${TAG}
-              - --destination=docker.hoeve.nu/fubala/fubala:latest
-              - --cache=false
+              - --destination=${LATEST_DEST}
+              - --cache=true
+              - --cache-repo=docker.hoeve.nu/fubala/cache
+              - --cache-ttl=168h
+              - --verbosity=info
               - --snapshot-mode=redo
+              # run B measured 551 MB new despite cache hits: layer blobs differed per
+              # build (timestamps / gzip headers). --reproducible makes them byte-stable.
+              - --reproducible
               - --build-arg=SKIP_TESTS=${SKIP_TESTS}
               - --insecure
               - --insecure-pull
@@ -203,6 +218,22 @@ jobs:
             printf "  %3d/210: %s\n" "$i" "$PHASE"
             if [ "$PHASE" = "Succeeded" ]; then
               echo "IMAGE=docker.hoeve.nu/fubala/fubala:${TAG}"
+              # kaniko cache decisions + layer delta: reporting only, never fails the build
+              {
+                kubectl logs "${POD}" -n gitea -c kaniko > kaniko.log 2>&1 || true
+                grep -E 'Using caching version|No cached layer found' kaniko.log || true
+                HITS=$(grep -c 'Using caching version' kaniko.log || true)
+                MISSES=$(grep -c 'No cached layer found' kaniko.log || true)
+                echo "kaniko cache: ${HITS} hits / ${MISSES} misses"
+                echo "kaniko cache: ${HITS} hits / ${MISSES} misses" >> "$GITHUB_STEP_SUMMARY"
+                if [ -n "${COMPARE}" ]; then
+                  sh docker/registry-layer-delta.sh "${REG}/fubala/fubala" "${COMPARE}" "${TAG}" > delta.txt 2>&1 || true
+                else
+                  echo "no compare tag resolved" > delta.txt
+                fi
+                cat delta.txt
+                { echo '```'; cat delta.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+              } || true
               exit 0
             fi
             if [ "$PHASE" = "Failed" ]; then

@@ -1,28 +1,171 @@
 import { useState } from "react";
 
+import { RepoLiveRows } from "@/components/LiveBadge";
 import { FolderPicker } from "@/components/FolderPicker";
 import { ProjectBrief } from "@/components/ProjectBrief";
+import { ProjectDigest } from "@/components/ProjectDigest";
+import { ProjectReview } from "@/components/ProjectReview";
+import { ProjectScope } from "@/components/ProjectScope";
+import { api } from "@/api";
 import { useStore } from "@/store";
-import type { Project, ProjectDelivery, StoryExecution, StoryGate } from "@/types";
+import type { PostMergeOnRed, PostMergeRun, Project, ProjectDelivery, ProjectForge, RegenerateRule, StoryExecution, StoryGate } from "@/types";
 
-function ProjectCard({ project }: { project: Project }) {
-  const patchProject = useStore((s) => s.patchProject);
+type PatchBody = Parameters<ReturnType<typeof useStore.getState>["patchProject"]>[1];
+type PatchFn = (id: string, body: PatchBody) => Promise<unknown>;
+
+/** Run a PATCH and surface the backend's message (a 400 `detail`) unchanged;
+ *  a successful patch clears it. */
+export async function patchWithError(
+  patch: PatchFn,
+  id: string,
+  body: PatchBody,
+  setError: (message: string | null) => void,
+): Promise<void> {
+  try {
+    await patch(id, body);
+    setError(null);
+  } catch (e) {
+    setError((e as Error).message);
+  }
+}
+
+/** Forge change: PATCH `forge` together with the local pr_* values that
+ *  differ from the project (Azure DevOps validates them in the same call). */
+export function changeForge(
+  patch: PatchFn,
+  project: Project,
+  next: ProjectForge,
+  pr: Pick<PatchBody, "pr_api_base" | "pr_web_base" | "pr_repo" | "pr_base_branch" | "pr_token_file">,
+  setError: (message: string | null) => void,
+): Promise<void> {
+  const body: PatchBody = { forge: next };
+  for (const k of ["pr_api_base", "pr_web_base", "pr_repo", "pr_base_branch", "pr_token_file"] as const) {
+    if ((pr[k] || "") !== (project[k] ?? "")) body[k] = pr[k] || undefined;
+  }
+  return patchWithError(patch, project.id, body, setError);
+}
+
+/** Post-merge fields: PATCH only what differs from the project. A cleared
+ *  command goes out as "" (undefined would drop the key and never clear). */
+export function commitPostMerge(
+  patch: PatchFn,
+  project: Project,
+  command: string,
+  onRed: PostMergeOnRed,
+  setError: (message: string | null) => void,
+): Promise<void> | undefined {
+  const body: PatchBody = {};
+  if (command !== (project.post_merge_command ?? "")) body.post_merge_command = command;
+  if (onRed !== (project.post_merge_on_red ?? "alert")) body.post_merge_on_red = onRed;
+  if (!Object.keys(body).length) return undefined;
+  return patchWithError(patch, project.id, body, setError);
+}
+
+const POST_MERGE_COLOR: Record<PostMergeRun["status"], string> = {
+  green: "text-emerald-400",
+  red: "text-red-400",
+  running: "text-sky-400",
+  interrupted: "text-amber-400",
+};
+
+/** Last post-merge run: status, short sha, finish time, output tail (text only). */
+export function PostMergeStatus({ run }: { run: PostMergeRun }) {
+  return (
+    <div className="mt-2 text-xs text-zinc-400">
+      <div className="flex items-center gap-2">
+        <span className={`font-semibold ${POST_MERGE_COLOR[run.status]}`}>{run.status}</span>
+        <span className="font-mono">{run.head_sha.slice(0, 7)}</span>
+        <span>{run.finished_at ?? "running"}</span>
+      </div>
+      {run.output_tail && (
+        <details className="mt-1">
+          <summary className="cursor-pointer text-zinc-500">Output tail</summary>
+          <pre className="mt-1 max-h-60 overflow-auto rounded bg-zinc-950 p-2 text-[11px] whitespace-pre-wrap">
+            {run.output_tail}
+          </pre>
+        </details>
+      )}
+    </div>
+  );
+}
+
+type ResumeFn = (id: string, body: { by: string; reason: string }) => Promise<unknown>;
+
+/** Resume a paused landing; a failure (e.g. 409 detail) goes to setError unchanged. */
+export async function resumeLanding(
+  apiFn: ResumeFn,
+  projectId: string,
+  reason: string,
+  refresh: () => Promise<unknown>,
+  setError: (message: string | null) => void,
+): Promise<void> {
+  try {
+    await apiFn(projectId, { by: "local", reason: reason.trim() });
+    await refresh();
+    setError(null);
+  } catch (e) {
+    setError((e as Error).message);
+  }
+}
+
+export function LandingPauseBanner({
+  project,
+  onError = () => {},
+}: {
+  project: Project;
+  onError?: (message: string | null) => void;
+}) {
+  const refresh = useStore((s) => s.refreshProjects);
+  const [reason, setReason] = useState("");
+  return (
+    <div className="mb-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200">
+      <p className="font-semibold">
+        Landing paused
+        {project.landing_pause_head ? ` at ${project.landing_pause_head.slice(0, 7)}` : ""}
+      </p>
+      {project.landing_pause_reason && <p className="mt-1">{project.landing_pause_reason}</p>}
+      <div className="mt-2 flex items-center gap-2">
+        <input
+          value={reason}
+          onChange={(e) => setReason(e.target.value)}
+          placeholder="Reason"
+          className="flex-1 rounded-lg border border-zinc-700/70 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 outline-none focus:border-zinc-500"
+        />
+        <button
+          disabled={!reason.trim()}
+          onClick={() => resumeLanding(api.resumeLanding, project.id, reason, refresh, onError)}
+          className="rounded-lg bg-amber-500/20 px-3 py-1.5 font-semibold text-amber-200 hover:bg-amber-500/30 disabled:opacity-40"
+        >
+          Resume landing
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function ProjectCard({ project }: { project: Project }) {
+  const patchStore = useStore((s) => s.patchProject);
+  const [error, setError] = useState<string | null>(null);
+  const patchProject = (id: string, body: PatchBody) => patchWithError(patchStore, id, body, setError);
+  const [forge, setForge] = useState<ProjectForge>(project.forge ?? "gitea");
   const deleteProject = useStore((s) => s.deleteProject);
   const [extras, setExtras] = useState(project.extra_paths.join("\n"));
   const [name, setName] = useState(project.name);
   const [root, setRoot] = useState(project.root);
   const [verify, setVerify] = useState(project.verify_command ?? "");
+  const [postMerge, setPostMerge] = useState(project.post_merge_command ?? "");
+  const [onRed, setOnRed] = useState<PostMergeOnRed>(project.post_merge_on_red ?? "alert");
   const [executor, setExecutor] = useState<StoryExecution>(project.executor ?? "internal");
   const [delivery, setDelivery] = useState<ProjectDelivery>(project.delivery ?? "merge");
   const [protectedGlobs, setProtectedGlobs] = useState(project.protected_globs ?? "");
   const [frozenGlobs, setFrozenGlobs] = useState(project.frozen_globs ?? "");
+  const [regenRules, setRegenRules] = useState<RegenerateRule[]>(project.regenerate_on_conflict ?? []);
   const [maxDiff, setMaxDiff] = useState(String(project.auto_max_diff_lines ?? 400));
   const [prApiBase, setPrApiBase] = useState(project.pr_api_base ?? "");
   const [prWebBase, setPrWebBase] = useState(project.pr_web_base ?? "");
   const [prRepo, setPrRepo] = useState(project.pr_repo ?? "");
   const [prBaseBranch, setPrBaseBranch] = useState(project.pr_base_branch ?? "");
   const [prTokenFile, setPrTokenFile] = useState(project.pr_token_file ?? "");
-  const [abShare, setAbShare] = useState(String(project.ab_headless_share ?? 0));
   const [browsing, setBrowsing] = useState(false);
   const dirty = name !== project.name || root !== project.root;
 
@@ -40,8 +183,14 @@ function ProjectCard({ project }: { project: Project }) {
     if ((prRepo || "") !== (project.pr_repo ?? "")) body.pr_repo = prRepo || undefined;
     if ((prBaseBranch || "") !== (project.pr_base_branch ?? "")) body.pr_base_branch = prBaseBranch || undefined;
     if ((prTokenFile || "") !== (project.pr_token_file ?? "")) body.pr_token_file = prTokenFile || undefined;
+    if (forge !== (project.forge ?? "gitea")) body.forge = forge;
     patchProject(project.id, body);
   };
+
+  const postMergeInactive =
+    project.merge_train &&
+    (project.post_merge_command ?? "").trim() !== "" &&
+    project.post_merge_active === false;
 
   /** Executor is a toggle, not a blur-commit field: it flips the default for
    *  every inherit-story in the project (read-time resolution on the server),
@@ -74,6 +223,9 @@ function ProjectCard({ project }: { project: Project }) {
       body.protected_globs = protectedGlobs;
     if ((frozenGlobs || "") !== (project.frozen_globs ?? ""))
       body.frozen_globs = frozenGlobs;
+    const rules = regenRules.filter((r) => r.glob.trim() || r.command.trim());
+    if (JSON.stringify(rules) !== JSON.stringify(project.regenerate_on_conflict ?? []))
+      body.regenerate_on_conflict = rules;
     const parsed = Number.parseInt(maxDiff, 10);
     const nextMax = Number.isFinite(parsed) && parsed >= 0 ? parsed : 400;
     if (String(nextMax) !== String(project.auto_max_diff_lines ?? 400)) {
@@ -83,20 +235,10 @@ function ProjectCard({ project }: { project: Project }) {
     if (Object.keys(body).length) patchProject(project.id, body);
   };
 
-  /** A/B share: committed on blur/Enter, clamped to 0..1. 0 disables the
-    *  split (the default) — every new story then stays on the pump. */
-  const commitAbShare = () => {
-    const parsed = Number.parseFloat(abShare);
-    const next = Number.isFinite(parsed) ? Math.min(1, Math.max(0, parsed)) : 0;
-    const value = Number(next.toFixed(4));
-    setAbShare(String(value));
-    if (value !== (project.ab_headless_share ?? 0)) {
-      patchProject(project.id, { ab_headless_share: value });
-    }
-  };
-
   return (
     <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/40 p-4">
+      {project.landing_paused && <LandingPauseBanner project={project} onError={setError} />}
+      {project.live?.repos.length ? <RepoLiveRows live={project.live} /> : null}
       <div className="flex flex-wrap items-center gap-2">
         <input
           value={name}
@@ -174,6 +316,45 @@ function ProjectCard({ project }: { project: Project }) {
         />
       </label>
 
+      <label className="mt-2 block">
+        <span className="text-[10px] font-semibold tracking-wide text-zinc-500 uppercase">
+          post-merge command
+        </span>
+        {postMergeInactive && (
+          <span className="ml-2 text-[10px] text-amber-400">inactive: merge train is on</span>
+        )}
+        <input
+          value={postMerge}
+          onChange={(e) => setPostMerge(e.target.value)}
+          onBlur={() => commitPostMerge(patchStore, project, postMerge, onRed, setError)}
+          spellCheck={false}
+          placeholder="e.g. make smoke"
+          className="mt-1 w-full rounded-lg border border-zinc-700/70 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-200 placeholder-zinc-600 outline-none focus:border-zinc-500"
+        />
+        <span className="mt-1 block text-[10px] text-zinc-500">
+          Runs on the default branch after a story lands; empty = off; not used while the merge train is on.
+        </span>
+      </label>
+
+      <label className="mt-2 flex items-center gap-2">
+        <span className="w-14 shrink-0 text-[10px] font-semibold tracking-wide text-zinc-500 uppercase">
+          on red
+        </span>
+        <select
+          value={onRed}
+          onChange={(e) => {
+            const next = e.target.value as PostMergeOnRed;
+            setOnRed(next);
+            commitPostMerge(patchStore, project, project.post_merge_command ?? "", next, setError);
+          }}
+          className="flex-1 rounded-lg border border-zinc-700/70 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 outline-none focus:border-zinc-500"
+        >
+          <option value="alert">alert</option>
+          <option value="pause_landing">pause_landing</option>
+        </select>
+      </label>
+      {project.post_merge && <PostMergeStatus run={project.post_merge} />}
+
       <label className="mt-2 flex items-center gap-2">
         <span className="w-14 shrink-0 text-[10px] font-semibold tracking-wide text-zinc-500 uppercase">
           executor
@@ -182,41 +363,23 @@ function ProjectCard({ project }: { project: Project }) {
           value={executor}
           onChange={(e) => setProjectExecutor(e.target.value as StoryExecution)}
           className="flex-1 rounded-lg border border-zinc-700/70 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 outline-none focus:border-zinc-500"
-          title="internal: Fubala's own pipeline runs this project's stories. external: they wait for an outside agent to claim them (claim/complete API or MCP). headless: the CODE stage runs via the Claude Code CLI in the story worktree; spec, verify, review and gates are unchanged. Stories with their own explicit setting override this default; existing stories are never rewritten — inheritance is resolved at read time."
+          title="internal: Fubala's own pipeline runs this project's stories. headless: the CODE stage runs via the Claude Code CLI in the story worktree; spec, verify, review and gates are unchanged. Stories with their own explicit setting override this default; existing stories are never rewritten — inheritance is resolved at read time."
         >
           <option value="internal">internal — Fubala runner (spec → review → coder)</option>
-          <option value="external">external — outside agents claim stories (PR + CI)</option>
           <option value="headless">headless — Claude Code CLI runs the CODE stage</option>
         </select>
-        {executor === "external" && (
-          <span className="shrink-0 text-[10px] text-amber-400/80">inherit-stories wait for claim</span>
-        )}
       </label>
 
       <label className="mt-2 flex items-center gap-2">
         <span className="w-14 shrink-0 text-[10px] font-semibold tracking-wide text-zinc-500 uppercase">
-          A/B headless
+          enabled
         </span>
         <input
-          type="number"
-          min={0}
-          max={1}
-          step={0.05}
-          value={abShare}
-          onChange={(e) => setAbShare(e.target.value)}
-          onBlur={commitAbShare}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.preventDefault();
-              commitAbShare();
-            }
-          }}
-          className="w-20 rounded-lg border border-zinc-700/70 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 outline-none focus:border-zinc-500"
-          title="Share of this project's NEW stories routed to the headless CODE executor when they enter queued with no explicit override (0..1). Deterministic per story id, so restarts never flip a story. 0 = never (default)."
+          type="checkbox"
+          checked={project.enabled}
+          onChange={(e) => patchProject(project.id, { enabled: e.target.checked })}
+          title="A disabled project's queued stories are not picked up; running stories finish."
         />
-        <span className="shrink-0 text-[10px] text-zinc-500">
-          share of new stories on the headless CODE executor (0..1, 0 = off)
-        </span>
       </label>
 
       <label className="mt-2 flex items-center gap-2">
@@ -320,6 +483,59 @@ function ProjectCard({ project }: { project: Project }) {
             title="Comma-separated globs. A diff touching any of these paths fails the CODE auto gate's no_frozen_paths check and parks the story at the human gate. Use this for paths an auto story must never touch at all."
           />
         </label>
+        <div className="flex items-start gap-2">
+          <span className="w-24 shrink-0 pt-1.5 text-[10px] font-semibold tracking-wide text-zinc-500 uppercase">
+            regenerate
+          </span>
+          <div className="flex flex-1 flex-col gap-1">
+            {regenRules.map((rule, i) => (
+              <div key={i} className="flex gap-1">
+                <input
+                  value={rule.glob}
+                  onChange={(e) =>
+                    setRegenRules(regenRules.map((r, j) => (j === i ? { ...r, glob: e.target.value } : r)))
+                  }
+                  onBlur={commitGates}
+                  spellCheck={false}
+                  placeholder="tests/fixtures/**"
+                  className="w-2/5 rounded-lg border border-zinc-700/70 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-200 placeholder-zinc-600 outline-none focus:border-zinc-500"
+                  title="Glob of conflicted files that are regenerated instead of hand-merged."
+                />
+                <input
+                  value={rule.command}
+                  onChange={(e) =>
+                    setRegenRules(regenRules.map((r, j) => (j === i ? { ...r, command: e.target.value } : r)))
+                  }
+                  onBlur={commitGates}
+                  spellCheck={false}
+                  placeholder="make golden"
+                  className="flex-1 rounded-lg border border-zinc-700/70 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-200 placeholder-zinc-600 outline-none focus:border-zinc-500"
+                  title="Command run once in the merged worktree; its output replaces the conflicted files."
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = regenRules.filter((_, j) => j !== i);
+                    setRegenRules(next);
+                    patchProject(project.id, {
+                      regenerate_on_conflict: next.filter((r) => r.glob.trim() || r.command.trim()),
+                    });
+                  }}
+                  className="rounded-lg border border-zinc-700/70 px-2 text-xs text-zinc-400 hover:text-zinc-200"
+                >
+                  remove
+                </button>
+              </div>
+            ))}
+            <button
+              type="button"
+              onClick={() => setRegenRules([...regenRules, { glob: "", command: "" }])}
+              className="self-start rounded-lg border border-zinc-700/70 px-2 py-1 text-xs text-zinc-400 hover:text-zinc-200"
+            >
+              add rule
+            </button>
+          </div>
+        </div>
         <label className="flex items-center gap-2">
           <span className="w-24 shrink-0 text-[10px] font-semibold tracking-wide text-zinc-500 uppercase">
             max diff
@@ -339,6 +555,33 @@ function ProjectCard({ project }: { project: Project }) {
         </label>
       </div>
 
+      <label className="mt-2 flex items-center gap-2">
+        <span className="w-14 shrink-0 text-[10px] font-semibold tracking-wide text-zinc-500 uppercase">
+          forge
+        </span>
+        <select
+          value={forge}
+          onChange={(e) => {
+            const next = e.target.value as ProjectForge;
+            setForge(next);
+            void changeForge(
+              patchStore,
+              project,
+              next,
+              { pr_api_base: prApiBase, pr_web_base: prWebBase, pr_repo: prRepo, pr_base_branch: prBaseBranch, pr_token_file: prTokenFile },
+              setError,
+            );
+          }}
+          className="flex-1 rounded-lg border border-zinc-700/70 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 outline-none focus:border-zinc-500"
+          title="Which forge the pull request fields talk to."
+        >
+          <option value="gitea">Gitea</option>
+          <option value="azure_devops">Azure DevOps</option>
+          <option value="github">GitHub</option>
+          <option value="bitbucket">Bitbucket</option>
+        </select>
+      </label>
+
       {delivery === "push" && (
         <div className="mt-2 space-y-2 rounded-lg border border-zinc-800/60 bg-zinc-950/40 p-2.5">
           <p className="text-[10px] leading-relaxed text-zinc-500">
@@ -349,7 +592,7 @@ function ProjectCard({ project }: { project: Project }) {
           </p>
           <label className="flex items-center gap-2">
             <span className="w-20 shrink-0 text-[10px] font-semibold tracking-wide text-zinc-500 uppercase">
-              api base
+              {forge === "azure_devops" ? "Organization URL" : "api base"}
             </span>
             <input
               value={prApiBase}
@@ -375,14 +618,20 @@ function ProjectCard({ project }: { project: Project }) {
           </label>
           <label className="flex items-center gap-2">
             <span className="w-20 shrink-0 text-[10px] font-semibold tracking-wide text-zinc-500 uppercase">
-              repo
+              {forge === "azure_devops" ? "Project/Repository" : "repo"}
             </span>
             <input
               value={prRepo}
               onChange={(e) => setPrRepo(e.target.value)}
               onBlur={commit}
               spellCheck={false}
-              placeholder="owner/name"
+              placeholder={
+                forge === "azure_devops"
+                  ? "Project/Repository"
+                  : forge === "bitbucket"
+                    ? "workspace/repo"
+                    : "owner/name"
+              }
               className="flex-1 rounded-lg border border-zinc-700/70 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-200 placeholder-zinc-600 outline-none focus:border-zinc-500"
             />
           </label>
@@ -431,6 +680,25 @@ function ProjectCard({ project }: { project: Project }) {
             >
               {project.merge_train ? "train on" : "train off"}
             </button>
+            <button
+              onClick={() =>
+                patchProject(project.id, {
+                  land_job: project.land_job === false,
+                })
+              }
+              className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                project.land_job === false
+                  ? "bg-emerald-950/80 text-emerald-300 hover:bg-emerald-900/70"
+                  : "bg-zinc-800 text-zinc-400 hover:bg-zinc-700"
+              }`}
+              title={
+                "false = this repo has no CI land job; Fubala merges a green, " +
+                "up-to-date PR at once. Gitea only; ignored for Azure DevOps " +
+                "(async merge completion)."
+              }
+            >
+              {project.land_job === false ? "land job off" : "land job on"}
+            </button>
             <label className="flex items-center gap-1.5">
               <span className="text-[10px] text-zinc-500">window</span>
               <input
@@ -470,7 +738,12 @@ function ProjectCard({ project }: { project: Project }) {
         </div>
       )}
 
+      {error && <p className="mt-1 text-[11px] text-red-400">{error}</p>}
+
       <ProjectBrief project={project} />
+      <ProjectScope project={project} />
+      <ProjectDigest project={project} />
+      <ProjectReview project={project} />
 
       {dirty && <p className="mt-1 text-[11px] text-amber-400/80">changes apply on blur</p>}
 
@@ -522,10 +795,10 @@ export function ProjectsView() {
           Projects <span className="ml-2 text-xs text-zinc-500">{projects.length}</span>
         </h1>
         <button
-          onClick={() => setView("chat")}
+          onClick={() => setView("board")}
           className="rounded-lg px-3 py-1.5 text-xs text-zinc-400 transition hover:bg-zinc-800/60 hover:text-zinc-200"
         >
-          ← Back to chat
+          ← Back to board
         </button>
       </header>
 

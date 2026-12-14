@@ -18,12 +18,14 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import os
 import subprocess
 import time
 from pathlib import Path
 
 import httpx
 from fastapi.testclient import TestClient
+from headless_helpers import install_fake_claude
 
 from app import workspaces
 from app.db import session_scope
@@ -162,9 +164,18 @@ def test_runner_git_calls_stay_off_the_loop(tmp_path, monkeypatch):
 
         monkeypatch.setattr(workspaces, name, slowed)
 
+    bindir = install_fake_claude(
+        tmp_path, "script", env={"FAKE_CLAUDE_PROMPT_LOG": str(tmp_path / "cli-prompts.jsonl")}
+    )
+    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}")
+
     with client:
         apply_settings(client, tmp_path, verify_command="false")
-        created = client.post("/api/v1/stories", json={"title": "t"}).json()
+        res = client.patch("/api/v1/settings", json={"default_model": "echo/dev"})
+        assert res.status_code == 200, res.text
+        created = client.post(
+            "/api/v1/stories", json={"title": "t", "execution": "headless"}
+        ).json()
         story_id = created["id"]
         runner: StoryRunner = client.app.state.story_runner
         ws = _make_worktree(repo, story_id)
@@ -187,8 +198,9 @@ def test_runner_git_calls_stay_off_the_loop(tmp_path, monkeypatch):
                         pass
                 assert res.status_code == 200, res.text
 
-            # create (in _execute_story) — the agent call later fails (no
-            # gateway configured), but the create call itself must not block
+            # create (in _execute_story) — the story runs headless, so its code
+            # round would go to the fake CLI; the task is cancelled during the
+            # slowed create, which itself must not block
             await probe_while(asyncio.create_task(runner._execute_story(story_id)))
 
             # commit (fix round) inside _verify_and_fix

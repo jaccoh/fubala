@@ -10,7 +10,6 @@ import time
 
 import pytest
 
-
 # ---- fixtures -------------------------------------------------------------
 
 GOOD_SPEC = (
@@ -56,29 +55,45 @@ INFO_DOC = (
 
 # this story's own acceptance text: numbered items, each with indented
 # sub-bullets and wrapped prose — the shape the AC numbering must respect
-STORY_AC_TEXT = """1. Deterministic pre-check before the LLM reviewer runs (red first). A spec fails when it:
-   - misses a required section (the headings the spec-writer prompt demands, at least Goal, Implementation steps, Acceptance checks);
-   - ends truncated: an unbalanced code fence or backtick span, or a last line that ends mid-sentence (no sentence-final punctuation, list item or checkbox);
-   - is empty after placeholder stripping.
-
-   A failing pre-check gives verdict rejected with a machine-readable reason ("spec truncated", "missing section: Acceptance checks"), without an LLM call. It counts as an AI rejection for the reject cap of story 5c8b5b70 if that exists. Tests: a truncated spec, a missing section, a placeholder-only spec, and a good spec that passes.
-2. AC coverage. The reviewer prompt includes the story's acceptance criteria as a numbered list, and the reviewer must state for each AC where the spec covers it; any uncovered AC means rejected. Test on the built prompt, plus parsing of a fake reviewer reply that leaves one AC uncovered, which must be rejected.
-3. Placeholder stripping. Provider placeholder lines (lines starting with "[System:" from z.ai's anthropic endpoint) are removed from the spec, the coder summary and the review text before they are stored. One shared helper (agent._meaningful already knows the pattern), with a test.
-4. Happy path unchanged; full backend suite green; no TODO/placeholder."""
+STORY_AC_TEXT = (
+    "1. Deterministic pre-check before the LLM reviewer runs (red first). "
+    "A spec fails when it:\n"
+    "   - misses a required section (the headings the spec-writer prompt demands, "
+    "at least Goal, Implementation steps, Acceptance checks);\n"
+    "   - ends truncated: an unbalanced code fence or backtick span, or a last line "
+    "that ends mid-sentence (no sentence-final punctuation, list item or checkbox);\n"
+    "   - is empty after placeholder stripping.\n"
+    "\n"
+    "   A failing pre-check gives verdict rejected with a machine-readable reason "
+    '("spec truncated", "missing section: Acceptance checks"), without an LLM call. '
+    "It counts as an AI rejection for the reject cap of story 5c8b5b70 if that exists. "
+    "Tests: a truncated spec, a missing section, a placeholder-only spec, "
+    "and a good spec that passes.\n"
+    "2. AC coverage. The reviewer prompt includes the story's acceptance criteria "
+    "as a numbered list, and the reviewer must state for each AC where the spec covers it; "
+    "any uncovered AC means rejected. Test on the built prompt, plus parsing of a fake "
+    "reviewer reply that leaves one AC uncovered, which must be rejected.\n"
+    "3. Placeholder stripping. Provider placeholder lines "
+    '(lines starting with "[System:" from '
+    "z.ai's anthropic endpoint) are removed from the spec, the coder summary "
+    "and the review text before they are stored. "
+    "One shared helper (agent._meaningful already knows the pattern), with a test.\n"
+    "4. Happy path unchanged; full backend suite green; no TODO/placeholder."
+)
 
 
 # ---- shared placeholder helper -------------------------------------------
 
 
 def test_strip_placeholders_drops_system_lines_only():
-    from app.agent import strip_placeholders
+    from app.runner import strip_placeholders
 
     text = "[System: thinking]\nkeep me\n\n[System: more]\nkeep me too\n"
     assert strip_placeholders(text) == "keep me\n\nkeep me too\n"
 
 
 def test_strip_placeholders_is_round_trip_safe():
-    from app.agent import strip_placeholders
+    from app.runner import strip_placeholders
 
     assert strip_placeholders("") == ""
     assert strip_placeholders(None) == ""
@@ -87,7 +102,7 @@ def test_strip_placeholders_is_round_trip_safe():
 
 
 def test_strip_placeholders_matches_the_meaningful_predicate():
-    from app.agent import _meaningful, strip_placeholders
+    from app.runner import _meaningful, strip_placeholders
 
     text = "[System: x]\nreal\n"
     assert _meaningful(strip_placeholders(text))
@@ -378,6 +393,18 @@ def _usage(completion_tokens: int = 1, finish_reason: str | None = None):
     )
 
 
+_open_clients: list = []
+
+
+@pytest.fixture(autouse=True)
+def _close_clients():
+    # an entered TestClient keeps its scheduler ticking in this xdist worker:
+    # it drained review_trigger's process-global dirty set behind later tests
+    yield
+    while _open_clients:
+        _open_clients.pop().__exit__(None, None, None)
+
+
 def _app_with(gateway, monkeypatch, tmp_path, name: str):
     from fastapi.testclient import TestClient
 
@@ -386,6 +413,7 @@ def _app_with(gateway, monkeypatch, tmp_path, name: str):
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / f"{name}.db"))
     client = TestClient(create_app(gateway=gateway))
     client.__enter__()
+    _open_clients.append(client)
     client.patch("/api/v1/settings", json={"story_poll_interval": 0.05})
     return client
 
@@ -617,24 +645,3 @@ def test_no_placeholder_line_survives_into_a_stored_deliverable(tmp_path, monkey
     assert human["spec"].startswith("## Goal")
     assert "[System:" not in human["ai_review"]
     assert human["ai_review"].startswith("Good spec.")
-
-
-def test_evidence_summary_strips_provider_placeholders(tmp_path, monkeypatch):
-    from fastapi.testclient import TestClient
-
-    from app.main import create_app
-
-    monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "ev-strip.db"))
-    gateway = ScriptedGateway([])
-    with TestClient(create_app(gateway=gateway)) as client:
-        story = create_story(client)
-        summary = "[System: thinking]\nLanded the gate and tests pass.\n[System: x]"
-        res = client.post(
-            f"/api/v1/stories/{story['id']}/evidence",
-            json={"code_diff": "diff --git a/x b/x", "summary": summary},
-        )
-        assert res.status_code == 200
-        assert res.json()["summary"] == "Landed the gate and tests pass."
-        detail = client.get(f"/api/v1/stories/{story['id']}").json()
-        assert detail["evidence"]["summary"] == "Landed the gate and tests pass."
-        assert "[System:" not in detail["evidence"]["summary"]

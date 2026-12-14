@@ -30,6 +30,7 @@ export function StoryForm({
 }) {
   /** Draft of the tool-budget input; null = show the stored value. */
   const [budgetDraft, setBudgetDraft] = useState<string | null>(null);
+  const [newRef, setNewRef] = useState("");
   const budgetValue = budgetDraft ?? live.max_tool_calls?.toString() ?? "";
   const commitBudget = () => {
     if (budgetDraft === null) return;
@@ -144,6 +145,40 @@ export function StoryForm({
             ))}
         </select>
       </div>
+      <div>
+        <span className="mb-1 block text-[10px] font-semibold tracking-wide text-zinc-500 uppercase">
+          references (read-only copies for the spec and code sessions)
+        </span>
+        <div className="mb-1.5 flex flex-wrap gap-1.5">
+          {(live.refs ?? []).map((ref) => (
+            <span
+              key={ref}
+              className="flex items-center gap-1 rounded-md border border-zinc-700/70 px-2 py-0.5 font-mono text-[10px] text-zinc-300"
+            >
+              {ref}
+              <button
+                onClick={() =>
+                  patchStory(live.id, { refs: (live.refs ?? []).filter((r) => r !== ref) })
+                }
+                className="text-zinc-500 hover:text-red-400"
+              >
+                ✕
+              </button>
+            </span>
+          ))}
+        </div>
+        <input
+          value={newRef}
+          onChange={(e) => setNewRef(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key !== "Enter" || !newRef.trim()) return;
+            patchStory(live.id, { refs: [...(live.refs ?? []), newRef.trim()] });
+            setNewRef("");
+          }}
+          placeholder="+ project:path/to/file.md or story:<id>, Enter to add"
+          className="w-full rounded-lg border border-zinc-700/70 bg-zinc-900 px-2 py-1.5 font-mono text-xs text-zinc-300 placeholder-zinc-600 outline-none focus:border-zinc-500"
+        />
+      </div>
       <div className="flex items-center gap-2">
         <span className="w-16 shrink-0 text-[10px] font-semibold tracking-wide text-zinc-500 uppercase">
           run by
@@ -157,13 +192,12 @@ export function StoryForm({
             });
           }}
           className="flex-1 rounded-lg border border-zinc-700/70 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 outline-none focus:border-zinc-500"
-          title="inherit = follow this story's project executor (Projects page). internal / external / headless are explicit per-story overrides."
+          title="inherit = follow this story's project executor (Projects page). internal / headless are explicit per-story overrides."
         >
           <option value="inherit">
             inherit{projectExecutor ? ` (project: ${projectExecutor})` : " (project default)"}
           </option>
           <option value="internal">internal (Fubala runner)</option>
-          <option value="external">external (outside agent)</option>
           <option value="headless">headless (Claude Code CLI)</option>
         </select>
       </div>

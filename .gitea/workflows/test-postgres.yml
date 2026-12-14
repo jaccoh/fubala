@@ -1,0 +1,422 @@
+name: test-postgres
+
+# INFORMATIONAL: runs the backend suite against a throwaway Postgres. It is
+# not a required check and not in the land path (ci.yml is untouched, and
+# merges by the actions token start no workflows). It runs only on push to
+# main and on manual workflow_dispatch. The coordinator makes it required
+# after 3 consecutive green runs on main.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tracemalloc:
+        description: "1 = tracemalloc growth report (MEMTRACE) in every worker; slow, diagnostic only"
+        default: "0"
+
+jobs:
+  test-postgres:
+    runs-on: [self-hosted, amd64]
+    timeout-minutes: 40
+    steps:
+      - name: Run the backend suite on Postgres in a pod
+        env:
+          GIT_TOKEN: ${{ secrets.GITEA_TOKEN }}
+        run: |
+          SHA="${{ github.sha }}"
+          ATTEMPT="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n' || true)"
+          POD="ci-fubala-pg-${{ gitea.run_id }}-${ATTEMPT}"
+          TRACEMALLOC=0
+          if [ "${{ github.event.inputs.tracemalloc }}" = "1" ]; then TRACEMALLOC=1; fi
+          SECRET="ci-fubala-pg-netrc-${{ gitea.run_id }}-${ATTEMPT}"
+          echo "pod: ${POD}"
+          # Sweep: remove kept Failed CI pods older than 24 h. Never fails the job;
+          # if date cannot do -d @N the cutoff is empty and nothing is deleted.
+          CUTOFF="$(date -u -d @$(( $(date +%s) - 86400 )) +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || true)"
+          if [ -n "${CUTOFF}" ]; then
+            kubectl -n gitea get pods --field-selector=status.phase=Failed \
+              -o jsonpath='{range .items[*]}{.metadata.name} {.metadata.creationTimestamp}{"\n"}{end}' 2>/dev/null \
+              | awk -v c="${CUTOFF}" 'index($1, "ci-fubala-") == 1 && $2 < c { print $1 }' \
+              | while read -r OLD; do
+                  echo "sweep: deleting old failed pod ${OLD}"
+                  kubectl -n gitea delete pod "${OLD}" --wait=false || true
+                done || true
+          fi
+          kubectl create secret generic "${SECRET}" -n gitea \
+            --from-literal=.netrc="machine gitea.gitea.svc.cluster.local login hoeve password ${GIT_TOKEN}" \
+            --dry-run=client -o yaml | kubectl apply -f -
+          kubectl -n gitea apply -f - <<YAML
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: ${POD}
+            namespace: gitea
+          spec:
+            # Not stor01: a memory-unbounded CI pod OOM'd it on 9 Nov.
+            nodeSelector:
+              kubernetes.io/hostname: worker01amd64
+            tolerations:
+            - key: hoeve.nu/dev
+              operator: Equal
+              value: "true"
+              effect: NoSchedule
+            restartPolicy: Never
+            initContainers:
+            - name: git-clone
+              image: alpine:3.20
+              resources:
+                requests:
+                  memory: 64Mi
+                limits:
+                  memory: 256Mi
+              command: ["/bin/sh", "-c"]
+              args:
+              - |
+                set -e
+                apk add --no-cache git ca-certificates
+                git clone "http://gitea.gitea.svc.cluster.local:3000/hoeve/fubala.git" /workspace
+                git -C /workspace checkout ${SHA} 2>/dev/null || git -C /workspace checkout "${{ gitea.ref_name }}"
+              volumeMounts:
+              - name: workspace
+                mountPath: /workspace
+              - name: netrc
+                mountPath: /root/.netrc
+                subPath: .netrc
+            containers:
+            # Backend suite, same uv provisioning as ci.yml's test job. The
+            # EXIT trap tells the postgres container to shut down, so the pod
+            # ends Succeeded/Failed instead of hanging.
+            - name: backend
+              image: python:3.14-slim
+              resources:
+                requests:
+                  memory: 1Gi
+                limits:
+                  memory: 4Gi
+              command: ["/bin/sh", "-c"]
+              args:
+              - |
+                set -e
+                mkdir -p /tmp/pgout
+                : > /tmp/results
+                # Re-print the compact per-chunk results at the end: kubelet log
+                # rotation may have dropped the start of the streamed log. The
+                # re-print must never stop the touch below.
+                reprint() {
+                  echo CHUNK_RESULTS_BEGIN
+                  cat /tmp/results
+                  echo "CHUNK_OUTPUT_BYTES \$(cat /tmp/pgout/*.out 2>/dev/null | wc -c)"
+                  echo CHUNK_RESULTS_END
+                }
+                # Memory snapshot every 30 s while a chunk runs (arg: n/N). Every line
+                # carries "MEMSNAP <n>/<N> seq=<k>", so one snapshot can be grepped out.
+                # If the OOM killer lands between two snapshots, the last one is up to
+                # 30 s old: acceptable for naming the process that holds the memory.
+                snap_loop() {
+                  set +e
+                  SEQ=0
+                  while :; do
+                    SEQ=\$((SEQ + 1))
+                    PFX="MEMSNAP \$1 seq=\${SEQ}"
+                    CG=-1
+                    [ -r /sys/fs/cgroup/memory.current ] && CG=\$(( \$(cat /sys/fs/cgroup/memory.current) / 1048576 ))
+                    MS=/sys/fs/cgroup/memory.stat
+                    [ -r "\${MS}" ] || MS=/sys/fs/cgroup/memory/memory.stat
+                    SNAP="\$(
+                      echo "\${PFX} cgroup_mb=\${CG}"
+                      echo "\${PFX} procs=\$(ps -e --no-headers | wc -l)"
+                      ps -eo pid,ppid,rss,args --sort=-rss | tail -n +2 | head -n 5 |
+                        awk -v p="\${PFX}" '{ a = \$1; b = \$2; r = \$3; \$1 = \$2 = \$3 = ""; sub(/^ +/, ""); print p " top pid=" a " ppid=" b " rss_kb=" r " " substr(\$0, 1, 80) }'
+                      awk -v p="\${PFX}" '{ v[\$1] = \$2 } END {
+                        a = ("anon" in v) ? v["anon"] : v["rss"]
+                        f = ("file" in v) ? v["file"] : v["cache"]
+                        k = ("kernel" in v) ? v["kernel"] : v["kernel_stack"]
+                        printf "%s anon_mb=%d file_mb=%d shmem_mb=%d kernel_mb=%d\\n", p, a / 1048576, f / 1048576, v["shmem"] / 1048576, k / 1048576
+                      }' "\${MS}" 2>/dev/null
+                    )" || true
+                    printf '%s\\n' "\${SNAP}"
+                    sleep 30
+                  done
+                }
+                trap 'reprint || true; touch /verdict/backend-done' EXIT
+                apt-get update -qq >/dev/null && apt-get install -y -qq git procps >/dev/null
+                pip install --no-cache-dir --quiet uv==0.13.1
+                uv --version
+                git config --global user.name test && git config --global user.email test@local
+                export UV_PYTHON_INSTALL_DIR=/opt/uv-python
+                export UV_PYTHON_PREFERENCE=only-managed
+                export UV_LINK_MODE=copy
+                cd /workspace/backend
+                uv python install 3.14
+                uv sync --locked
+                # Wait for Postgres (at most 60 s).
+                for i in \$(seq 1 60); do
+                  if uv run python -c "import psycopg; psycopg.connect('postgresql://postgres@127.0.0.1:5432/fubala_test', connect_timeout=2).close()" 2>/dev/null; then
+                    echo "postgres is up"
+                    break
+                  fi
+                  if [ "\$i" = 60 ]; then echo "postgres not reachable after 60 s"; exit 1; fi
+                  sleep 1
+                done
+                # ci.yml 1Gi/4Gi at -n 4 OOMKilled ci-fubala-pg-4522 and -n 2 OOMKilled run 4544:
+                # memory accumulates over one long pytest process, not in one fixture. So the
+                # suite runs as 4 sequential pytest processes over fixed file chunks (sorted
+                # by name), each at -n 2 and each starting with fresh memory. -v prints
+                # PASSED/FAILED per test, so a killed run still leaves results in the log.
+                # FUBALA_TEST_MEM_LOG=1 adds one MEMLOG line (worker RSS) per test. report()
+                # reads the CHUNK_START / CHUNK_END markers; the container exits non-zero
+                # if any chunk fails. Each chunk's output also goes to /tmp/pgout and its
+                # summary to /tmp/results, re-printed at the end (reprint above).
+                ls tests/test_*.py | sort > /tmp/files
+                PER=\$(( (\$(wc -l < /tmp/files) + 3) / 4 ))
+                split -l "\${PER}" -d /tmp/files /tmp/chunk-
+                NCHUNKS=\$(ls /tmp/chunk-* | wc -l)
+                RC=0
+                N=0
+                for CF in /tmp/chunk-*; do
+                  N=\$((N + 1))
+                  echo "CHUNK_START \${N}/\${NCHUNKS} files=\$(wc -l < "\${CF}")"
+                  snap_loop "\${N}/\${NCHUNKS}" &
+                  SNAP_PID=\$!
+                  OUT=/tmp/pgout/chunk-\${N}.out
+                  RCF=/tmp/pgout/chunk-\${N}.rc
+                  rm -f "\${RCF}"
+                  { FUBALA_TEST_MEM_LOG=1 FUBALA_TEST_TRACEMALLOC=${TRACEMALLOC} FUBALA_TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:5432/fubala_test uv run pytest -v -n 2 --reruns 2 --reruns-delay 2 -rfER --show-capture=no --log-level=WARNING \$(cat "\${CF}") 2>&1 && echo 0 > "\${RCF}" || echo \$? > "\${RCF}"; } | tee "\${OUT}"
+                  CRC=\$(cat "\${RCF}" 2>/dev/null || echo 255)
+                  kill "\${SNAP_PID}" 2>/dev/null || true
+                  echo "CHUNK_END \${N}/\${NCHUNKS} exit \${CRC}"
+                  {
+                    echo "CHUNK_START \${N}/\${NCHUNKS}"
+                    { grep -E '^=+ .*(passed|failed|error)' "\${OUT}" || true; } | tail -n 1
+                    grep -E '^(FAILED|ERROR) |^RERUN' "\${OUT}" || true
+                    echo "CHUNK_END \${N}/\${NCHUNKS} exit \${CRC}"
+                  } >> /tmp/results
+                  [ "\${CRC}" = 0 ] || RC=1
+                done
+                exit \${RC}
+              workingDir: /workspace
+              volumeMounts:
+              - name: workspace
+                mountPath: /workspace
+              - name: verdict
+                mountPath: /verdict
+            # Throwaway Postgres: trust auth so no secret is in the pod spec;
+            # the pod is deleted after the run. It waits for the backend's
+            # done marker (at most ~38 min), then stops and exits 0.
+            - name: postgres
+              image: postgres:16
+              env:
+              - name: POSTGRES_HOST_AUTH_METHOD
+                value: trust
+              - name: POSTGRES_DB
+                value: fubala_test
+              resources:
+                requests:
+                  memory: 256Mi
+                limits:
+                  memory: 1Gi
+              command: ["/bin/sh", "-c"]
+              args:
+              - |
+                docker-entrypoint.sh postgres &
+                PG=\$!
+                for i in \$(seq 1 456); do
+                  [ -e /verdict/backend-done ] && break
+                  sleep 5
+                done
+                kill -INT \$PG 2>/dev/null || true
+                wait \$PG || true
+                exit 0
+              volumeMounts:
+              - name: verdict
+                mountPath: /verdict
+            volumes:
+            - name: workspace
+              emptyDir: {}
+            - name: verdict
+              emptyDir: {}
+            - name: netrc
+              secret:
+                secretName: ${SECRET}
+          YAML
+          dump_pod_logs() {
+            P="$1"
+            NAMES=$(kubectl get pod "${P}" -n gitea -o jsonpath='{.spec.initContainers[*].name} {.spec.containers[*].name}' 2>/dev/null) || true
+            for C in ${NAMES}; do
+              kubectl logs "${P}" -n gitea -c "${C}" > "/tmp/${P}-${C}.log" 2>/dev/null || true
+              echo "=== ${P} / ${C}: last 200 lines ==="
+              tail -n 200 "/tmp/${P}-${C}.log" 2>/dev/null || true
+              echo "=== ${P} / ${C}: FAILED/ERROR/RERUN ==="
+              grep -E 'FAILED|ERROR|RERUN' "/tmp/${P}-${C}.log" 2>/dev/null || echo "no FAILED/ERROR/RERUN lines"
+            done
+          }
+          print_container_exits() {
+            S=$(kubectl get pod "$1" -n gitea -o jsonpath='{range .status.containerStatuses[*]}{.name}|{.state.terminated.reason}|{.state.terminated.exitCode}{"\n"}{end}' 2>/dev/null) || true
+            printf '%s\n' "${S}" | while IFS='|' read -r N R X; do
+              [ -n "${N}" ] || continue
+              if [ -n "${R}" ]; then
+                echo "container ${N} terminated: ${R} exit ${X}"
+              else
+                echo "container ${N} not terminated"
+              fi
+            done
+          }
+          # Print and summarise the result: pytest summary line (or why there is
+          # none), failing tests, reruns and the container exits. Runs before
+          # the pod is deleted.
+          report() {
+            kubectl logs "${POD}" -n gitea -c backend > /tmp/test-pg-backend.log 2>/dev/null || true
+            {
+              echo "=== pytest summary (postgres) ==="
+              LOGBYTES=$(wc -c < /tmp/test-pg-backend.log | tr -d ' ')
+              FIRST=no
+              awk '/^CHUNK_RESULTS_BEGIN/ { exit } /^CHUNK_START 1\// { f = 1 } END { exit !f }' /tmp/test-pg-backend.log && FIRST=yes
+              echo "backend log: ${LOGBYTES} bytes, $(wc -l < /tmp/test-pg-backend.log | tr -d ' ') lines, first CHUNK_START: ${FIRST}"
+              SRC=/tmp/test-pg-backend.log
+              if grep -q '^CHUNK_RESULTS_BEGIN' /tmp/test-pg-backend.log; then
+                sed -n '/^CHUNK_RESULTS_BEGIN/,/^CHUNK_RESULTS_END/p' /tmp/test-pg-backend.log > /tmp/test-pg-block.log
+                SRC=/tmp/test-pg-block.log
+                grep '^CHUNK_OUTPUT_BYTES' /tmp/test-pg-block.log || true
+              fi
+              HASEND=0
+              grep -q '^CHUNK_END ' /tmp/test-pg-backend.log && HASEND=1
+              BR=$(kubectl get pod "${POD}" -n gitea -o jsonpath='{.status.containerStatuses[?(@.name=="backend")].state.terminated.reason}' 2>/dev/null) || true
+              BX=$(kubectl get pod "${POD}" -n gitea -o jsonpath='{.status.containerStatuses[?(@.name=="backend")].state.terminated.exitCode}' 2>/dev/null) || true
+              # one line per chunk (its pytest summary, or why there is none plus
+              # partial counts from the per-test lines), then a total line
+              awk -v reason="${BR:-not terminated}" -v code="${BX:-n/a}" -v hasend="${HASEND}" -v logbytes="${LOGBYTES}" '
+                function count(line, word,    i, w) {
+                  for (i = 1; i < NF; i++) {
+                    w = $(i + 1); sub(/,$/, "", w)
+                    if ($i ~ /^[0-9]+$/ && w ~ "^" word) return $i + 0
+                  }
+                  return 0
+                }
+                function close_chunk() {
+                  if (!open) return
+                  if (sum != "") {
+                    print "chunk " name ": " sum
+                    tp += sp; tf += sf; te += se; tr += sr
+                  } else {
+                    print "chunk " name ": no pytest summary: backend " reason " exit " code
+                    print "chunk " name ": partial counts: " pp " passed, " pf " failed, " pe " error, " pr " rerun"
+                    tp += pp; tf += pf; te += pe; tr += pr
+                  }
+                  open = 0
+                }
+                /^CHUNK_START / { close_chunk(); name = $2; open = 1; nchunks++; sum = ""; pp = pf = pe = pr = 0; next }
+                !open { next }
+                /^CHUNK_END / { close_chunk(); next }
+                / PASSED / { pp++ }
+                / FAILED / { pf++ }
+                / ERROR / { pe++ }
+                /^RERUN/ { pr++ }
+                /^=*.*[0-9]+ (passed|failed|error)/ {
+                  sum = $0; sp = count($0, "passed"); sf = count($0, "failed"); se = count($0, "error"); sr = count($0, "rerun")
+                }
+                END {
+                  close_chunk()
+                  if (nchunks == 0 && hasend == 1) print "log truncated (rotation?): " logbytes " bytes"
+                  else if (nchunks == 0) print "no pytest summary: no chunk started, backend " reason " exit " code
+                  print "total: " tp + 0 " passed, " tf + 0 " failed, " te + 0 " error, " tr + 0 " rerun (" nchunks + 0 " chunks)"
+                }
+              ' "${SRC}"
+              echo "=== memory per chunk ==="
+              awk '
+                /^CHUNK_RESULTS_BEGIN/ { exit }
+                /^CHUNK_START / { cur = $2; if (!(cur in seen)) { seen[cur] = 1; order[++nc] = cur }; next }
+                /^MEMTRACE / && cur != "" {
+                  w = $2; k = substr($3, 5) + 0
+                  if (!((cur, w) in wseen)) { wseen[cur, w] = 1; nw[cur]++; wl[cur, nw[cur]] = w }
+                  if (!((cur, w) in hi) || k > hi[cur, w]) hi[cur, w] = k
+                  tl[cur, w, k] = tl[cur, w, k] $0 "\n"
+                  next
+                }
+                /^MEMSNAP / {
+                  c = $2; q = $3
+                  if ($4 ~ /^cgroup_mb=/) {
+                    v = substr($4, 11) + 0
+                    if (!(c in bestcg) || v > bestcg[c]) { bestcg[c] = v; best[c] = q }
+                  }
+                  sl[c, q] = sl[c, q] $0 "\n"
+                  next
+                }
+                cur != "" && match($0, /MEMLOG rss_mb=[0-9.]+ cgroup_mb=-?[0-9]+ pid=[0-9]+ [^ ]+/) {
+                  split(substr($0, RSTART, RLENGTH), p, " ")
+                  cg = substr(p[3], 11) + 0
+                  if (cg < 0) next
+                  f = p[5]; sub(/::.*/, "", f)
+                  if (!((cur, f) in tot)) { nf[cur]++; fl[cur, nf[cur]] = f; tot[cur, f] = 0 }
+                  if ((cur in prev) && cg > prev[cur]) tot[cur, f] += cg - prev[cur]
+                  prev[cur] = cg
+                  if (!(cur in peak) || cg > peak[cur]) peak[cur] = cg
+                }
+                END {
+                  for (i = 1; i <= nc; i++) {
+                    c = order[i]
+                    if (!(c in peak)) { print "mem " c ": no MEMLOG lines" }
+                    else {
+                      line = "mem " c ": peak cgroup_mb=" peak[c] ", top:"
+                      for (k = 1; k <= nf[c]; k++) used[k] = 0
+                      for (n = 0; n < 5 && n < nf[c]; n++) {
+                        bi = 0
+                        for (k = 1; k <= nf[c]; k++)
+                          if (!used[k] && tot[c, fl[c, k]] > 0 && (bi == 0 || tot[c, fl[c, k]] > tot[c, fl[c, bi]])) bi = k
+                        if (bi == 0) break
+                        used[bi] = 1
+                        line = line (n ? "," : "") " " fl[c, bi] " +" tot[c, fl[c, bi]]
+                      }
+                      print line (n ? "" : " none")
+                    }
+                    if (c in best) printf "%s", sl[c, best[c]]
+                    for (j = 1; j <= nw[c]; j++) printf "%s", tl[c, wl[c, j], hi[c, wl[c, j]]]
+                  }
+                }
+              ' /tmp/test-pg-backend.log
+              echo "=== failing tests ==="
+              FAILS=$(grep -E "^(FAILED|ERROR) |^(\[gw[0-9]+\] \[ *[0-9]+%\] )?(FAILED|ERROR) tests/" "${SRC}" | sort -u || true)
+              echo "${FAILS:-none}"
+              echo "=== reruns ==="
+              grep -E "^RERUN" "${SRC}" || echo "no reruns"
+              echo "=== container exits ==="
+              print_container_exits "${POD}"
+            } | tee -a "${GITEA_STEP_SUMMARY:-/dev/null}"
+          }
+          # Wait budget: 420 x 5 s = 35 min, under the job's timeout-minutes: 40.
+          for i in $(seq 1 420); do
+            PHASE=$(kubectl get pod "${POD}" -n gitea -o jsonpath='{.status.phase}' 2>/dev/null || echo Pending)
+            if [ "$PHASE" = "Succeeded" ]; then
+              report
+              kubectl delete pod "${POD}" -n gitea --ignore-not-found >/dev/null 2>&1 || true
+              kubectl delete secret "${SECRET}" -n gitea --ignore-not-found >/dev/null 2>&1 || true
+              exit 0
+            fi
+            BTERM=$(kubectl get pod "${POD}" -n gitea -o jsonpath='{.status.containerStatuses[?(@.name=="backend")].state.terminated.reason}' 2>/dev/null) || true
+            if [ "$PHASE" = "Failed" ] || [ -n "${BTERM}" ]; then
+              # the backend is done (any reason, also OOMKilled) while the
+              # postgres container may still run: do not wait for the pod phase
+              BX=$(kubectl get pod "${POD}" -n gitea -o jsonpath='{.status.containerStatuses[?(@.name=="backend")].state.terminated.exitCode}' 2>/dev/null) || true
+              report
+              echo "=== backend log (tail) ==="
+              tail -n 60 /tmp/test-pg-backend.log || true
+              echo "=== postgres log (tail) ==="
+              kubectl logs "${POD}" -n gitea -c postgres --tail=60 || true
+              kubectl delete pod "${POD}" -n gitea --ignore-not-found >/dev/null 2>&1 || true
+              kubectl delete secret "${SECRET}" -n gitea --ignore-not-found >/dev/null 2>&1 || true
+              [ "$PHASE" != "Failed" ] && [ "${BX}" = "0" ] && exit 0
+              exit 1
+            fi
+            sleep 5
+          done
+          dump_pod_logs "${POD}"
+          # the tail above misses the diagnostics: grep them from the full log
+          echo "=== MEMTRACE lines ==="
+          grep -h '^MEMTRACE ' "/tmp/${POD}-backend.log" 2>/dev/null | tail -n 400 || true
+          echo "=== last MEMSNAP ==="
+          grep -h '^MEMSNAP ' "/tmp/${POD}-backend.log" 2>/dev/null | awk '{ l[NR] = $0; c[NR] = $2; q[NR] = $3 } END { for (i = 1; i <= NR; i++) if (c[i] == c[NR] && q[i] == q[NR]) print l[i] }' || true
+          echo "=== container exits ==="
+          print_container_exits "${POD}"
+          kubectl delete pod "${POD}" -n gitea --ignore-not-found >/dev/null 2>&1 || true
+          kubectl delete secret "${SECRET}" -n gitea --ignore-not-found >/dev/null 2>&1 || true
+          echo "Timeout waiting for test pod (pod and secret cleaned)"
+          exit 1

@@ -6,7 +6,12 @@ from sqlmodel import Session, SQLModel
 
 from app import runner as runner_mod
 from app.models import Story, StoryStatus
-from app.verify_counts import count_mismatch, parse_summaries, trim_output
+from app.verify_counts import (
+    _summary_lines,
+    count_mismatch,
+    parse_summaries,
+    trim_output,
+)
 
 
 def test_parse_ignores_log_text_and_reads_real_lines():
@@ -79,3 +84,131 @@ def test_baseline_flags_clear_drop_only():
     flag = _baseline(1500)
     assert flag == {"main_ran": 1753, "flag": "ran 1500 tests, main ran 1753"}
     assert _baseline(1800) is None
+
+
+def test_baseline_main_ran_is_baseline_not_expected(monkeypatch):
+    diff = (
+        "--- a/tests/test_x.py\n"
+        "+++ b/tests/test_x.py\n"
+        "@@ -1,0 +1,4 @@\n"
+        "+def test_a():\n"
+        "+    pass\n"
+        "+async def test_b():\n"
+        "+    pass\n"
+    )
+    monkeypatch.setattr(runner_mod.workspaces, "diff", lambda *a, **k: diff)
+    result = _baseline(1500)
+    assert result["main_ran"] == 1753
+    assert result["main_ran"] != 1753 + 2
+    assert result == {"main_ran": 1753, "flag": "ran 1500 tests, main ran 1753"}
+
+
+NOISE = "".join(
+    f"   Downloading pkg{i}\n Downloaded pkg{i}\n      Built pkg{i}\n" for i in range(300)
+)
+FAILS = [
+    "FAILED tests/test_a.py::test_one - assert 1 == 2",
+    "FAILED tests/test_b.py::test_two - AssertionError",
+]
+
+
+def _two_lane_fixture() -> str:
+    durations = "".join(f"0.{i % 100:02d}s call tests/test_x.py::test_{i}\n" for i in range(900))
+    lane1 = (
+        "tests/test_a.py F\n"
+        + "E   assert 1 == 2\nE    +  where 1 = f()\n"
+        + "\n".join(FAILS)
+        + "\n"
+        + NOISE
+        + durations
+        + "2 failed, 10 passed in 3.0s\n"
+    )
+    return lane1 + "lane two\n5 passed in 1.0s\n"
+
+
+def test_failed_lines_survive_in_every_view():
+    out = _two_lane_fixture()
+    assert len(out) > 40_000
+    stored = trim_output(out)
+    assert len(stored) <= 4000
+    for line in FAILS:
+        assert line in stored
+    assert "E   assert 1 == 2" in stored
+    assert "2 failed, 10 passed in 3.0s" in stored and "5 passed in 1.0s" in stored
+    review = trim_output(stored, cap=1500)
+    for line in FAILS:
+        assert line in review
+    assert "Downloading" not in stored
+
+
+def test_green_output_is_old_algorithm_on_noise_free_text():
+    body = "".join(f"line {i} {'z' * 40}\n" for i in range(400))
+    out = body[:3000] + NOISE + "1 passed in 1.0s\n" + body[3000:]
+    clean = "".join(
+        ln
+        for ln in out.splitlines(keepends=True)
+        if not ln.strip().startswith(("Downloading ", "Downloaded ", "Built "))
+    )
+    head, tail = clean[:1500], clean[-2500:]
+    tail_start = len(clean) - 2500
+    middle = [
+        line for pos, line, _ in _summary_lines(clean) if 1500 <= pos < tail_start
+    ]
+    expected = head + f"\n... [{tail_start - 1500} chars omitted] ...\n"
+    expected += "\n".join(middle) + "\n... [end of kept summary lines] ...\n" if middle else ""
+    expected += tail
+    assert trim_output(out) == expected
+    exact = "a" * 4000
+    assert trim_output(exact) == exact
+    noisy = "Downloading x\n" * 100
+    assert trim_output(noisy[:4000]) == noisy[:4000]
+
+
+def test_failed_line_caps_and_noise_anchoring():
+    keepers = "Built-in thing\ntest_building ok\n  BuildingX\n"
+    many = "".join(f"FAILED t.py::t{i} - {'m' * 500}\n" for i in range(250))
+    out = keepers + many + "250 failed in 1.0s\n" + "pad\n" * 3000
+    res = trim_output(out, cap=4000)
+    failed = [ln for ln in res.splitlines() if ln.startswith("FAILED ")]
+    assert failed and all(len(ln) <= 300 for ln in failed)
+    assert len(failed) <= 200
+    assert "250 failed in 1.0s" in res
+    short = keepers + "Downloading x\n" + "q" * 4000
+    kept = trim_output(short)
+    for k in keepers.splitlines():
+        assert k in kept
+    assert "Downloading x" not in kept
+
+
+def _red_fixture(line_len: int) -> tuple[str, list[str]]:
+    failed = []
+    for i in range(12):
+        head = f"FAILED tests/test_x.py::test_{i} - "
+        failed.append(head + "p" * (line_len - len(head)))
+    out = (
+        "filler line\n" * 400
+        + "\n".join(failed)
+        + "\n12 failed in 1.0s\n"
+        + "more filler\n" * 400
+    )
+    return out, failed
+
+
+def test_red_run_respects_cap_when_block_just_fits():
+    out, failed = _red_fixture(90)
+    block_len = sum(len(ln) + 1 for ln in failed) + len("12 failed in 1.0s\n")
+    assert 900 <= block_len <= 1500
+    res = trim_output(out, cap=1500)
+    assert len(res) <= 1500
+    for ln in failed + ["12 failed in 1.0s"]:
+        assert ln in res
+
+
+def test_red_run_block_plus_markers_over_cap():
+    out, failed = _red_fixture(122)
+    block_len = sum(len(ln) + 1 for ln in failed)
+    assert 1440 <= block_len <= 1500
+    res = trim_output(out, cap=1500)
+    assert len(res) <= 1500
+    for ln in failed:
+        assert ln in res

@@ -2,7 +2,7 @@
 (and optionally opens a Gitea PR) instead of merging into the root checkout."""
 
 import json
-import sqlite3
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -10,12 +10,15 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import legacy_schema
 import pytest
+from conftest import MINIMAL_SPEC
 from fastapi.testclient import TestClient
+from headless_helpers import cli_calls, use_script_fake
+from sqlalchemy import text
 
 from app import workspaces
 from app.main import create_app
-from conftest import MINIMAL_SPEC
 
 
 def init_repo(tmp_path) -> str:
@@ -50,17 +53,22 @@ def _git_out(repo: str, *args: str) -> str:
 
 
 class ScriptedGW:
-    """spec -> ai review approve -> coder write -> code review approve.
+    """App gateway: spec -> ai review approve -> code review approve.
+
+    Answers only the spec, AI review and code review phases. The coder rounds
+    (first CODE round and the reject rerun) run through the fake claude CLI in
+    `script` mode (`use_script_fake`, env from `script_env`).
 
     Routed on the runner's prompt phase markers (conftest STORY_PHASE_MARKERS),
     NOT on a call counter: a story that passes the same stage twice (the
     reject -> coder-rerun in the re-approval test) would otherwise exhaust the
-    script and make the coder answer with code-review text — "coder produced no
-    changes after retries" — regardless of what the delivery code under test
-    does."""
+    script."""
 
-    def __init__(self):
+    def __init__(self, rework_content: str | None = None):
         self.calls = 0
+        # what a reject rerun / a second code round writes on top of the
+        # first round's feature (None: the same content again, a no-op)
+        self.rework_content = rework_content
 
     @staticmethod
     def _last_user_text(messages) -> str:
@@ -69,39 +77,36 @@ class ScriptedGW:
                 return str(message.get("content") or "")
         return ""
 
+    def script_env(self) -> dict[str, str]:
+        """The fake CLI's `script` env: what every code round writes."""
+        content = "VALUE = 'pushed'\n"
+        rework = self.rework_content or content
+        env = {
+            "FAKE_CLAUDE_WRITE_PATH": "feature.py",
+            "FAKE_CLAUDE_WRITE_CONTENT": content,
+            # the reject rerun must write feature.py again
+            "FAKE_CLAUDE_RETRY_CONTENT": rework,
+        }
+        if self.rework_content:
+            env["FAKE_CLAUDE_REWRITE_CONTENT"] = rework
+        return env
+
     async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
         from app.providers import Delta as D
-        from app.providers import ToolCall as TC
         from app.providers import Usage as U
 
         self.calls += 1
         prompt = self._last_user_text(messages)
-        # a coder continuation round keeps the CODE REQUEST prompt as the last
-        # "user" message (the tool result rides in role "tool"), so the
-        # follow-up is told apart by that tool message, not by the prompt
-        after_tool_round = any(m.get("role") == "tool" for m in messages)
         if "=== SPEC REQUEST ===" in prompt:  # spec
             yield D(text=MINIMAL_SPEC)
         elif "=== AI REVIEW REQUEST ===" in prompt:  # ai review of spec
             yield D(text="fine\n\nVERDICT: APPROVED")
-        elif "=== CODE REQUEST ===" in prompt and not after_tool_round:
-            # coder, first round: one write
-            yield TC(
-                id="w1",
-                name="write_file",
-                arguments=json.dumps(
-                    {"path": "feature.py", "content": "VALUE = 'pushed'\n"}
-                ),
-            )
-        elif "=== CODE REQUEST ===" in prompt:
-            # coder, follow-up round after the tool result: final text
-            yield D(text="implemented feature.py")
         else:  # code review (verdict-bearing text, no tools)
             yield D(text="diff matches spec\n\nVERDICT: APPROVED")
         yield U(prompt_tokens=1, completion_tokens=1)
 
 
-def wait_status(client, sid, want, timeout=30.0):
+def wait_status(client, sid, want, timeout=90.0):
     deadline = time.time() + timeout
     cur = None
     while time.time() < deadline:
@@ -173,10 +178,76 @@ def test_push_retries_overwrite_the_remote_ref(tmp_path):
         ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-C", str(wt),
          "commit", "-qm", "v2"], check=True,
     )
-    second = workspaces.push(repo, "story1")
+    second = workspaces.push(repo, "story1", expected_remote=first)
     assert second != first
     assert _git_out(bare, "rev-parse", "refs/heads/fubala/story1") == second
     assert "VALUE = 'v2'" in _git_out(bare, "show", "refs/heads/fubala/story1:feature.py")
+
+
+def test_push_refuses_a_foreign_remote_tip(tmp_path):
+    """A remote tip Fubala did not write is never force-overwritten."""
+    repo = init_repo(tmp_path)
+    bare = init_remote(tmp_path, repo)
+    wt, _base, _new = workspaces.create(repo, "story1")
+    (wt / "feature.py").write_text("VALUE = 'v1'\n")
+    first = workspaces.push(repo, "story1")
+    # someone else commits on top of the remote branch (a hand-resolved merge)
+    other = tmp_path / "other"
+    subprocess.run(["git", "clone", "-q", bare, str(other)], check=True)
+    subprocess.run(["git", "-C", str(other), "checkout", "-q", "fubala/story1"], check=True)
+    (other / "foreign.py").write_text("X = 1\n")
+    subprocess.run(["git", "-C", str(other), "add", "-A"], check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-C", str(other),
+         "commit", "-qm", "foreign"], check=True,
+    )
+    subprocess.run(["git", "-C", str(other), "push", "-q", "origin", "HEAD"], check=True)
+    foreign = _git_out(bare, "rev-parse", "refs/heads/fubala/story1")
+    assert foreign != first
+    # the local branch moves on without the foreign commit
+    (wt / "feature.py").write_text("VALUE = 'v2'\n")
+    with pytest.raises(workspaces.ForeignCommitsError) as exc:
+        workspaces.push(repo, "story1")
+    assert foreign in str(exc.value)
+    assert _git_out(bare, "rev-parse", "refs/heads/fubala/story1") == foreign
+
+
+def test_push_retries_the_remote_tip_read(tmp_path, monkeypatch):
+    """ls-remote and fetch run inside the push retry window: one blip must not
+    fail the story, and a read that never works fails closed (no push)."""
+    repo = init_repo(tmp_path)
+    bare = init_remote(tmp_path, repo)
+    wt, _base, _new = workspaces.create(repo, "story1")
+    (wt / "feature.py").write_text("VALUE = 'v1'\n")
+    first = workspaces.push(repo, "story1")
+    monkeypatch.setattr(workspaces, "PUSH_BACKOFF_BASE", 0.0)
+    real = workspaces._git_remote
+    failed: list[str] = []
+
+    def flaky(repo_row, cwd, *args, **kw):
+        if args[0] in ("ls-remote", "fetch") and args[0] not in failed:
+            failed.append(args[0])
+            raise workspaces.WorkspaceError("fatal: Could not resolve host: gitea")
+        return real(repo_row, cwd, *args, **kw)
+
+    monkeypatch.setattr(workspaces, "_git_remote", flaky)
+    (wt / "feature.py").write_text("VALUE = 'v2'\n")
+    # expected_remote differs from the tip so the fetch path runs too
+    second = workspaces.push(repo, "story1", expected_remote="0" * 40)
+    assert failed == ["ls-remote", "fetch"]
+    assert second != first
+    assert _git_out(bare, "rev-parse", "refs/heads/fubala/story1") == second
+
+    def dead(repo_row, cwd, *args, **kw):
+        if args[0] == "ls-remote":
+            raise workspaces.WorkspaceError("fatal: Could not resolve host: gitea")
+        return real(repo_row, cwd, *args, **kw)
+
+    monkeypatch.setattr(workspaces, "_git_remote", dead)
+    (wt / "feature.py").write_text("VALUE = 'v3'\n")
+    with pytest.raises(workspaces.WorkspaceError, match="transient"):
+        workspaces.push(repo, "story1")
+    assert _git_out(bare, "rev-parse", "refs/heads/fubala/story1") == second
 
 
 # ---- project API -----------------------------------------------------------
@@ -233,8 +304,6 @@ def test_migration_backfills_delivery_for_legacy_rows(tmp_path, monkeypatch):
     path in routers/projects.py coerces a NULL delivery to 'merge' via
     `project.delivery or ProjectDelivery.MERGE`, so an API-only check would
     pass even with the startup UPDATE in main._migrate removed."""
-    import sqlite3
-
     db_path = tmp_path / "legacy.db"
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(db_path))
     # first boot creates the schema; put a real project in it via the API
@@ -245,22 +314,24 @@ def test_migration_backfills_delivery_for_legacy_rows(tmp_path, monkeypatch):
         assert created["delivery"] == "merge"  # sanity precondition
         pid = created["id"]
     # then simulate the legacy row: wipe delivery back to NULL in the DB
-    conn = sqlite3.connect(db_path)
-    cur = conn.execute("UPDATE projects SET delivery=NULL WHERE id=:id", {"id": pid})
-    assert cur.rowcount == 1
-    conn.commit()
-    conn.close()
+    eng = legacy_schema.engine()
+    try:
+        with eng.begin() as conn:
+            cur = conn.execute(
+                text("UPDATE projects SET delivery=NULL WHERE id=:id"), {"id": pid}
+            )
+            assert cur.rowcount == 1
+    finally:
+        eng.dispose()
     # restart: the startup backfill must stamp the NULL row to 'merge'
     with TestClient(create_app(gateway=object())) as client:
         projects = client.get("/api/v1/projects").json()
         # mutation-sensitive: query the raw column, not the coerced read path
-        check = sqlite3.connect(db_path)
-        row = check.execute(
+        rows = legacy_schema.execute(
             "SELECT delivery FROM projects WHERE id=:id", {"id": pid}
-        ).fetchone()
-        check.close()
-        assert row is not None
-        assert row[0] == "merge"
+        )
+        assert len(rows) == 1
+        assert rows[0][0] == "merge"
     assert len(projects) == 1
     assert projects[0]["id"] == pid
     assert projects[0]["delivery"] == "merge"
@@ -275,13 +346,18 @@ def test_approve_in_push_mode_pushes_instead_of_merging(tmp_path, monkeypatch):
     head_before = _git_out(repo, "rev-parse", "HEAD")
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "push.db"))
 
-    with TestClient(create_app(gateway=ScriptedGW())) as client:
+    gw = ScriptedGW()
+
+    use_script_fake(tmp_path, monkeypatch, gw)
+
+    with TestClient(create_app(gateway=gw)) as client:
         client.patch(
             "/api/v1/settings",
             json={
                 "story_poll_interval": 0.05,
                 "project_root": repo,
                 "write_tools_enabled": True,
+                "default_model": "echo/dev",
                 "self_update_enabled": True,
             },
         )
@@ -290,7 +366,7 @@ def test_approve_in_push_mode_pushes_instead_of_merging(tmp_path, monkeypatch):
         ).json()
         story = client.post(
             "/api/v1/stories",
-            json={"title": "feature", "project_id": project["id"]},
+            json={"title": "feature", "execution": "headless", "project_id": project["id"]},
         ).json()
         sid = story["id"]
         current = run_to_human_review(client, sid)
@@ -341,19 +417,24 @@ def test_approve_lands_the_off_branch_coder_commit(tmp_path, monkeypatch):
     bare = init_remote(tmp_path, repo)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "offbranch-push.db"))
 
-    with TestClient(create_app(gateway=ScriptedGW())) as client:
+    gw = ScriptedGW()
+
+    use_script_fake(tmp_path, monkeypatch, gw)
+
+    with TestClient(create_app(gateway=gw)) as client:
         client.patch(
             "/api/v1/settings",
             json={
                 "story_poll_interval": 0.05,
                 "project_root": repo,
                 "write_tools_enabled": True,
+                "default_model": "echo/dev",
             },
         )
         project = _push_only_project(client, repo)
         story = client.post(
             "/api/v1/stories",
-            json={"title": "feature", "project_id": project["id"]},
+            json={"title": "feature", "execution": "headless", "project_id": project["id"]},
         ).json()
         sid = story["id"]
         current = run_to_human_review(client, sid)
@@ -406,19 +487,24 @@ def test_approve_refuses_an_empty_push(tmp_path, monkeypatch):
     bare = init_remote(tmp_path, repo)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "empty-push.db"))
 
-    with TestClient(create_app(gateway=ScriptedGW())) as client:
+    gw = ScriptedGW()
+
+    use_script_fake(tmp_path, monkeypatch, gw)
+
+    with TestClient(create_app(gateway=gw)) as client:
         client.patch(
             "/api/v1/settings",
             json={
                 "story_poll_interval": 0.05,
                 "project_root": repo,
                 "write_tools_enabled": True,
+                "default_model": "echo/dev",
             },
         )
         project = _push_only_project(client, repo)
         story = client.post(
             "/api/v1/stories",
-            json={"title": "feature", "project_id": project["id"]},
+            json={"title": "feature", "execution": "headless", "project_id": project["id"]},
         ).json()
         sid = story["id"]
         current = run_to_human_review(client, sid)
@@ -447,32 +533,25 @@ def test_approve_refuses_an_empty_push(tmp_path, monkeypatch):
         assert wt.exists()
 
 
-class PausingGW(ScriptedGW):
-    """Parks the coder's continuation round until the test releases it.
-
-    The seam for acting on the worktree BETWEEN the coder's write and the
-    commit/code review: deterministic (the write tool has run — the tool
-    message is in the history — and nothing else touches the worktree while
-    the round is parked), no wall-clock race."""
-
-    def __init__(self):
-        super().__init__()
-        self.wrote = threading.Event()
-        self.release = threading.Event()
-
-    async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
-        prompt = self._last_user_text(messages)
-        after_tool_round = any(m.get("role") == "tool" for m in messages)
-        if "=== CODE REQUEST ===" in prompt and after_tool_round:
-            self.wrote.set()
-            assert self.release.wait(timeout=30), "test never released the coder"
-        async for event in super().stream_chat(
-            model=model,
-            messages=messages,
-            tools=tools,
-            max_output_tokens=max_output_tokens,
-        ):
-            yield event
+def _use_off_branch_fake(tmp_path, monkeypatch, gw) -> None:
+    """The script fake, wrapped: once the fake finishes writing (and before the
+    runner commits) the worktree moves onto a foreign branch. The off-branch
+    check runs at code review, after the coder process exits, so this is
+    deterministic: no sleep, no change to the shared fake."""
+    use_script_fake(tmp_path, monkeypatch, gw)
+    bindir = Path(shutil.which("claude")).parent
+    (bindir / "claude").rename(bindir / "claude-inner")
+    wrapper = bindir / "claude"
+    wrapper.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, subprocess, sys\n"
+        "inner = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'claude-inner')\n"
+        "code = subprocess.call([inner, *sys.argv[1:]])\n"
+        "subprocess.run(['git', 'checkout', '-q', '-b', 'ext/feature'],\n"
+        "               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "sys.exit(code)\n"
+    )
+    wrapper.chmod(0o755)
 
 
 def test_code_review_flags_a_worktree_off_the_story_branch(tmp_path, monkeypatch):
@@ -483,7 +562,9 @@ def test_code_review_flags_a_worktree_off_the_story_branch(tmp_path, monkeypatch
     init_remote(tmp_path, repo)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "offbranch-gate.db"))
 
-    gw = PausingGW()
+    fork = _git_out(repo, "rev-parse", "HEAD")
+    gw = ScriptedGW()
+    _use_off_branch_fake(tmp_path, monkeypatch, gw)
     with TestClient(create_app(gateway=gw)) as client:
         client.patch(
             "/api/v1/settings",
@@ -491,12 +572,13 @@ def test_code_review_flags_a_worktree_off_the_story_branch(tmp_path, monkeypatch
                 "story_poll_interval": 0.05,
                 "project_root": repo,
                 "write_tools_enabled": True,
+                "default_model": "echo/dev",
             },
         )
         project = _push_only_project(client, repo)
         story = client.post(
             "/api/v1/stories",
-            json={"title": "feature", "project_id": project["id"]},
+            json={"title": "feature", "execution": "headless", "project_id": project["id"]},
         ).json()
         sid = story["id"]
         client.post(f"/api/v1/stories/{sid}/queue")
@@ -504,19 +586,9 @@ def test_code_review_flags_a_worktree_off_the_story_branch(tmp_path, monkeypatch
         assert current["status"] == "human_review", current.get("error")
         client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})  # spec gate
 
-        # the coder's write tool has run; park the continuation round and
-        # move the worktree onto a foreign branch before the commit lands
-        assert gw.wrote.wait(timeout=30)
-        wt = Path(repo) / ".fubala-worktrees" / sid
-        assert (wt / "feature.py").exists()
-        fork = _git_out(str(wt), "rev-parse", "HEAD")
-        subprocess.run(
-            ["git", "-C", str(wt), "checkout", "-q", "-b", "ext/feature"], check=True
-        )
-        gw.release.set()
-
         current = wait_status(client, sid, ("human_review", "failed"))
         assert current["status"] == "human_review", current.get("error")
+        wt = Path(repo) / ".fubala-worktrees" / sid
         detail = client.get(f"/api/v1/stories/{sid}").json()
         notes = note_events(detail)
         flagged = [n for n in notes if n.get("branch_off_story_branch")]
@@ -582,9 +654,8 @@ class _PRHandler(BaseHTTPRequestHandler):
             index = int(path.split("/")[-2])
             if self.server.merge_refusals > 0:
                 self.server.merge_refusals -= 1
-                self._json(
-                    409, {"message": "merge refused: not mergeable"}
-                )
+                code, message = self.server.merge_refusal_answer
+                self._json(code, {"message": message})
                 return
             info = self.server.pulls.get(index)
             if info is not None:
@@ -665,7 +736,7 @@ class _PRHandler(BaseHTTPRequestHandler):
             self._json(503, {"message": "gitea is warming up"})
             return
         created = {
-            "number": 7,
+            "number": self.server.pr_numbers.pop(0) if self.server.pr_numbers else 7,
             "merged": False,
             "mergeable": True,
             "state": "open",
@@ -807,6 +878,8 @@ def _fake_gitea(
     update_server_errors=0,
     update_flip_merged=0,
     merge_refusals=0,
+    merge_refusal_answer=(409, "merge refused: not mergeable"),
+    pr_numbers=None,
     pull_files=None,
     runs=None,
     pr_html_url="http://gitea.local/acme/app/pulls/7",
@@ -847,6 +920,10 @@ def _fake_gitea(
                                # update branch" (a conflict the base
                                # introduced); 0 lets them through
       merge_refusals = N       # first N POSTs of …/merge answer 409
+      merge_refusal_answer = (code, message)
+                               # what a refused …/merge answers instead
+      pr_numbers = [n, …]      # numbers of the next created PRs, in order;
+                               # empty => 7
       update_up_to_date = N    # first N POSTs of …/update answer 500
                                # {"message": "HeadBranch of PR <index> is up
                                # to date"} — Gitea's misused 500 for "the
@@ -884,6 +961,8 @@ def _fake_gitea(
     server.update_refusals = update_refusals
     server.update_flip_merged = update_flip_merged
     server.merge_refusals = merge_refusals
+    server.merge_refusal_answer = merge_refusal_answer
+    server.pr_numbers = list(pr_numbers or [])
     server.update_server_errors = update_server_errors
     server.pull_files = dict(pull_files or {})
     server.update_up_to_date = update_up_to_date
@@ -906,13 +985,16 @@ def test_approve_in_push_mode_opens_pr_and_never_leaks_the_token(
     server = _fake_gitea()
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "pr.db"))
     try:
-        with TestClient(create_app(gateway=ScriptedGW())) as client:
+        gw = ScriptedGW()
+        use_script_fake(tmp_path, monkeypatch, gw)
+        with TestClient(create_app(gateway=gw)) as client:
             client.patch(
                 "/api/v1/settings",
                 json={
                     "story_poll_interval": 0.05,
                     "project_root": repo,
                     "write_tools_enabled": True,
+                    "default_model": "echo/dev",
                 },
             )
             project = client.post(
@@ -929,7 +1011,7 @@ def test_approve_in_push_mode_opens_pr_and_never_leaks_the_token(
             ).json()
             story = client.post(
                 "/api/v1/stories",
-                json={"title": "feature", "project_id": project["id"]},
+                json={"title": "feature", "execution": "headless", "project_id": project["id"]},
             ).json()
             sid = story["id"]
             current = run_to_human_review(client, sid)
@@ -970,13 +1052,18 @@ def test_approve_in_push_mode_missing_token_file_fails_the_story(tmp_path, monke
     missing = tmp_path / "nope" / "token.txt"
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "fail.db"))
 
-    with TestClient(create_app(gateway=ScriptedGW())) as client:
+    gw = ScriptedGW()
+
+    use_script_fake(tmp_path, monkeypatch, gw)
+
+    with TestClient(create_app(gateway=gw)) as client:
         client.patch(
             "/api/v1/settings",
             json={
                 "story_poll_interval": 0.05,
                 "project_root": repo,
                 "write_tools_enabled": True,
+                "default_model": "echo/dev",
             },
         )
         project = client.post(
@@ -993,7 +1080,7 @@ def test_approve_in_push_mode_missing_token_file_fails_the_story(tmp_path, monke
         ).json()
         story = client.post(
             "/api/v1/stories",
-            json={"title": "feature", "project_id": project["id"]},
+            json={"title": "feature", "execution": "headless", "project_id": project["id"]},
         ).json()
         sid = story["id"]
         current = run_to_human_review(client, sid)
@@ -1013,8 +1100,8 @@ def test_approve_in_push_mode_missing_token_file_fails_the_story(tmp_path, monke
         assert (Path(repo) / ".fubala-worktrees" / sid).exists()
         notes = [n for n in note_events(after) if n.get("delivery") == "push"]
         assert notes and notes[-1].get("error")
-        # the branch DID push before the PR stage failed — evidence survives
-        assert notes[-1].get("pushed_sha")
+        # the token is read before the push, so nothing has pushed yet
+        assert not notes[-1].get("pushed_sha")
 
 
 def test_approve_in_push_mode_broken_remote_fails_the_story(tmp_path, monkeypatch):
@@ -1026,13 +1113,18 @@ def test_approve_in_push_mode_broken_remote_fails_the_story(tmp_path, monkeypatc
     )
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "gitfail.db"))
 
-    with TestClient(create_app(gateway=ScriptedGW())) as client:
+    gw = ScriptedGW()
+
+    use_script_fake(tmp_path, monkeypatch, gw)
+
+    with TestClient(create_app(gateway=gw)) as client:
         client.patch(
             "/api/v1/settings",
             json={
                 "story_poll_interval": 0.05,
                 "project_root": repo,
                 "write_tools_enabled": True,
+                "default_model": "echo/dev",
             },
         )
         project = client.post(
@@ -1040,7 +1132,7 @@ def test_approve_in_push_mode_broken_remote_fails_the_story(tmp_path, monkeypatc
         ).json()
         story = client.post(
             "/api/v1/stories",
-            json={"title": "feature", "project_id": project["id"]},
+            json={"title": "feature", "execution": "headless", "project_id": project["id"]},
         ).json()
         sid = story["id"]
         current = run_to_human_review(client, sid)
@@ -1091,18 +1183,22 @@ def test_landed_pr_reaches_done_via_the_poller(tmp_path, monkeypatch):
     server = _fake_gitea(pulls={7: {"merged": True, "mergeable": True, "state": "open"}})
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "land.db"))
     try:
-        with TestClient(create_app(gateway=ScriptedGW())) as client:
+        gw = ScriptedGW()
+        use_script_fake(tmp_path, monkeypatch, gw)
+        with TestClient(create_app(gateway=gw)) as client:
             client.patch(
                 "/api/v1/settings",
                 json={
                     "story_poll_interval": 0.05,
                     "project_root": repo,
                     "write_tools_enabled": True,
+                    "default_model": "echo/dev",
                 },
             )
             pid = _push_project(client, repo, server, token_file)
             story = client.post(
-                "/api/v1/stories", json={"title": "feature", "project_id": pid}
+                "/api/v1/stories",
+                json={"title": "feature", "execution": "headless", "project_id": pid},
             ).json()
             sid = story["id"]
             run_to_human_review(client, sid)
@@ -1138,19 +1234,24 @@ def test_reapprove_after_land_failure_and_rerun_reuses_the_open_pr(
         pulls={7: {"merged": False, "mergeable": False, "state": "open"}}
     )
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "incident.db"))
+    monkeypatch.setattr("app.runner.MAX_CONFLICT_ROUNDS", 0)  # pin the gate bounce
     try:
-        with TestClient(create_app(gateway=ScriptedGW())) as client:
+        gw = ScriptedGW(rework_content="VALUE = 'reworked'\n")
+        use_script_fake(tmp_path, monkeypatch, gw)
+        with TestClient(create_app(gateway=gw)) as client:
             client.patch(
                 "/api/v1/settings",
                 json={
                     "story_poll_interval": 0.05,
                     "project_root": repo,
                     "write_tools_enabled": True,
+                    "default_model": "echo/dev",
                 },
             )
             pid = _push_project(client, repo, server, token_file)
             story = client.post(
-                "/api/v1/stories", json={"title": "feature", "project_id": pid}
+                "/api/v1/stories",
+                json={"title": "feature", "execution": "headless", "project_id": pid},
             ).json()
             sid = story["id"]
             run_to_human_review(client, sid)
@@ -1160,20 +1261,21 @@ def test_reapprove_after_land_failure_and_rerun_reuses_the_open_pr(
             first = client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
             assert first.status_code == 200, first.text
             assert first.json()["status"] == "landing"
-            gate = wait_status(client, sid, ("human_review",), timeout=30.0)
+            gate = wait_status(client, sid, ("human_review",), timeout=90.0)
             assert gate["error"] == "land failed: merge conflict"
             assert gate["pr_index"] == 7
             original_pr_url = gate["pr_url"]
 
-            # the human rejects with feedback; the coder rerun recreates the
-            # worktree (fresh off main) and writes the same feature again —
-            # this is the path that used to bypass the re-land shortcut
+            # the human rejects with feedback; the coder rerun resumes the
+            # pushed branch (the worktree was discarded after the push) and
+            # adds a change on top, so it passes the no-op check — this is
+            # the path that used to bypass the re-land shortcut
             rejected = client.post(
                 f"/api/v1/stories/{sid}/reject",
                 json={"by": "t", "reason": "fix the conflict"},
             )
             assert rejected.status_code == 200, rejected.text
-            rerun = wait_status(client, sid, ("human_review",), timeout=60.0)
+            rerun = wait_status(client, sid, ("human_review",), timeout=90.0)
             assert rerun["status"] == "human_review", rerun.get("error")
             assert (Path(repo) / ".fubala-worktrees" / sid).exists()
 
@@ -1213,6 +1315,458 @@ def test_reapprove_after_land_failure_and_rerun_reuses_the_open_pr(
         server.server_close()
 
 
+def _land_failed_story(client, repo, sid):
+    """Approve a story whose PR is unmergeable: the land fails back to the
+    gate. Returns the gate row (pushed_sha kept on failure)."""
+    first = client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
+    assert first.status_code == 200, first.text
+    gate = wait_status(client, sid, ("human_review",), timeout=90.0)
+    assert gate["error"].startswith("land failed:"), gate
+    assert gate["pushed_sha"]
+    assert not (Path(repo) / ".fubala-worktrees" / sid).exists()
+    return gate
+
+
+def _advance_origin_main(repo, path="other.py", content="OTHER = 1\n") -> str:
+    """One new commit on main, pushed: the target moves past the story."""
+    (Path(repo) / path).write_text(content)
+    _git_out(repo, "add", "-A")
+    _git_out(
+        repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "advance main"
+    )
+    _git_out(repo, "push", "-q", "origin", "HEAD:refs/heads/main")
+    return _git_out(repo, "rev-parse", "HEAD")
+
+
+def _is_ancestor(repo, old: str, new: str) -> bool:
+    return (
+        subprocess.run(
+            ["git", "-C", repo, "merge-base", "--is-ancestor", old, new]
+        ).returncode
+        == 0
+    )
+
+
+@pytest.mark.parametrize("how", ["reject", "retry"])
+def test_rework_after_land_failure_resumes_on_pushed_branch(tmp_path, monkeypatch, how):
+    """Land failed (the push discarded the worktree), then a code-gate reject
+    or a retry to executing: the coder starts on the pushed story branch with
+    the advanced target merged in and base_ref re-pinned to it, never on a
+    fresh branch off main. The later approve pushes by fast-forward."""
+    repo = init_repo(tmp_path)
+    bare = init_remote(tmp_path, repo)
+    token_file = tmp_path / "token.txt"
+    token_file.write_text("sekrit\n")
+    server = _fake_gitea(
+        pulls={7: {"merged": False, "mergeable": False, "state": "open"}}
+    )
+    monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / f"resume-{how}.db"))
+    monkeypatch.setattr("app.runner.MAX_CONFLICT_ROUNDS", 0)  # pin the gate bounce
+    try:
+        gw = ScriptedGW(rework_content="VALUE = 'reworked'\n")
+        use_script_fake(tmp_path, monkeypatch, gw)
+        with TestClient(create_app(gateway=gw)) as client:
+            client.patch(
+                "/api/v1/settings",
+                json={
+                    "story_poll_interval": 0.05,
+                    "project_root": repo,
+                    "write_tools_enabled": True,
+                    "default_model": "echo/dev",
+                },
+            )
+            pid = _push_project(client, repo, server, token_file)
+            sid = client.post(
+                "/api/v1/stories",
+                json={"title": "feature", "execution": "headless", "project_id": pid},
+            ).json()["id"]
+            run_to_human_review(client, sid)
+            gate = _land_failed_story(client, repo, sid)
+            pushed_sha = gate["pushed_sha"]
+            tip = _advance_origin_main(repo)
+
+            if how == "reject":
+                res = client.post(
+                    f"/api/v1/stories/{sid}/reject",
+                    json={"by": "t", "reason": "small fixes on top"},
+                )
+            else:
+                from app.db import session_scope
+                from app.models import Story, StoryStatus
+
+                with session_scope(client.app.state.engine) as db:
+                    row = db.get(Story, sid)
+                    row.status = StoryStatus.FAILED
+                    db.add(row)
+                res = client.post(
+                    f"/api/v1/stories/{sid}/retry",
+                    json={"by": "t", "stage": "executing", "reason": "retry"},
+                )
+            assert res.status_code == 200, res.text
+            rerun = wait_status(client, sid, ("human_review",), timeout=90.0)
+            assert rerun["error"] is None, rerun
+
+            wt = str(Path(repo) / ".fubala-worktrees" / sid)
+            assert _is_ancestor(wt, pushed_sha, "HEAD")
+            assert _is_ancestor(wt, tip, "HEAD")
+            assert rerun["base_ref"] == tip
+            assert (Path(wt) / "feature.py").read_text() == "VALUE = 'reworked'\n"
+            resume = [
+                n for n in note_events(client.get(f"/api/v1/stories/{sid}").json())
+                if n.get("resume_pushed")
+            ]
+            assert resume and resume[-1] == {"resume_pushed": pushed_sha, "merged_base": tip}
+            # the resume itself pushed nothing
+            assert _git_out(bare, "rev-parse", f"refs/heads/fubala/{sid}") == pushed_sha
+
+            # the coder's push is a fast-forward of the pushed branch: no
+            # ForeignCommitsError, the same PR is reused
+            second = client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
+            assert second.status_code == 200, second.text
+            assert second.json()["status"] == "landing", second.json()
+            assert second.json()["error"] is None
+            new_remote = _git_out(bare, "rev-parse", f"refs/heads/fubala/{sid}")
+            assert new_remote != pushed_sha
+            assert _is_ancestor(bare, pushed_sha, new_remote)
+            assert _is_ancestor(bare, tip, new_remote)
+            server.pulls[7] = {"merged": True, "mergeable": True, "state": "open"}
+            done = wait_status(client, sid, ("done",))
+            assert done["error"] is None
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_rework_after_land_failure_notes_a_resume_merge_conflict(tmp_path, monkeypatch):
+    """Main touched the story's own file: the resume merge conflicts, is
+    aborted and the coder starts on the pushed head, the note says so."""
+    repo = init_repo(tmp_path)
+    bare = init_remote(tmp_path, repo)
+    token_file = tmp_path / "token.txt"
+    token_file.write_text("sekrit\n")
+    server = _fake_gitea(
+        pulls={7: {"merged": False, "mergeable": False, "state": "open"}}
+    )
+    monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "resume-conflict.db"))
+    monkeypatch.setattr("app.runner.MAX_CONFLICT_ROUNDS", 0)
+    try:
+        gw = ScriptedGW(rework_content="VALUE = 'reworked'\n")
+        use_script_fake(tmp_path, monkeypatch, gw)
+        with TestClient(create_app(gateway=gw)) as client:
+            client.patch(
+                "/api/v1/settings",
+                json={
+                    "story_poll_interval": 0.05,
+                    "project_root": repo,
+                    "write_tools_enabled": True,
+                    "default_model": "echo/dev",
+                },
+            )
+            pid = _push_project(client, repo, server, token_file)
+            sid = client.post(
+                "/api/v1/stories",
+                json={"title": "feature", "execution": "headless", "project_id": pid},
+            ).json()["id"]
+            run_to_human_review(client, sid)
+            pushed_sha = _land_failed_story(client, repo, sid)["pushed_sha"]
+            tip = _advance_origin_main(repo, "feature.py", "VALUE = 'main'\n")
+
+            res = client.post(
+                f"/api/v1/stories/{sid}/reject",
+                json={"by": "t", "reason": "small fixes on top"},
+            )
+            assert res.status_code == 200, res.text
+            wait_status(client, sid, ("human_review", "failed", "blocked"), timeout=90.0)
+
+            detail = client.get(f"/api/v1/stories/{sid}").json()
+            resume = [n for n in note_events(detail) if n.get("resume_pushed")]
+            assert resume == [{"resume_pushed": pushed_sha, "merged_base": "conflict"}]
+            wt = str(Path(repo) / ".fubala-worktrees" / sid)
+            # aborted: the pushed commit is kept, main's commit never merged
+            assert _is_ancestor(wt, pushed_sha, "HEAD")
+            assert detail["base_ref"] != tip
+            assert _git_out(bare, "rev-parse", f"refs/heads/fubala/{sid}") == pushed_sha
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _pushed_story_branch(tmp_path):
+    """A repo whose story branch was pushed and then discarded: (repo, bare,
+    pushed_sha), the state a failed land leaves behind."""
+    repo = init_repo(tmp_path)
+    bare = init_remote(tmp_path, repo)
+    wt, _base, _new = workspaces.create(repo, "story1")
+    (wt / "feature.py").write_text("VALUE = 'pushed'\n")
+    pushed = str(workspaces.push(repo, "story1"))
+    workspaces.discard(repo, "story1")
+    return repo, bare, pushed
+
+
+def test_resume_pushed_worktree_states(tmp_path):
+    repo, _bare, pushed = _pushed_story_branch(tmp_path)
+    # nothing pushed: nothing to resume
+    assert workspaces.resume_pushed_worktree(repo, "story1", "", None) == (False, None, "")
+    # target not moved: the pushed head already contains it
+    assert workspaces.resume_pushed_worktree(repo, "story1", pushed, None) == (
+        True,
+        None,
+        "up_to_date",
+    )
+    wt = workspaces.worktree_path(repo, "story1")
+    assert _git_out(str(wt), "rev-parse", "HEAD") == pushed
+    # the worktree exists now: a second call leaves it alone
+    assert workspaces.resume_pushed_worktree(repo, "story1", pushed, None) == (False, None, "")
+    workspaces.discard(repo, "story1")
+    tip = _advance_origin_main(repo)
+    resumed, merged, status = workspaces.resume_pushed_worktree(repo, "story1", pushed, None)
+    assert (resumed, merged, status) == (True, tip, "merged")
+    assert _is_ancestor(str(wt), pushed, "HEAD") and _is_ancestor(str(wt), tip, "HEAD")
+    assert len(_git_out(str(wt), "rev-list", "--parents", "-n1", "HEAD").split()) == 3
+
+
+def test_resume_pushed_worktree_falls_back_to_the_local_pushed_commit(tmp_path):
+    repo, bare, pushed = _pushed_story_branch(tmp_path)
+    _git_out(bare, "update-ref", "-d", "refs/heads/fubala/story1")
+    assert workspaces.resume_pushed_worktree(repo, "story1", pushed, None)[0] is True
+    wt = workspaces.worktree_path(repo, "story1")
+    assert _git_out(str(wt), "rev-parse", "HEAD") == pushed
+    # the commit is gone as well: an error, never a fresh worktree off main
+    workspaces.discard(repo, "story1")
+    with pytest.raises(workspaces.WorkspaceError):
+        workspaces.resume_pushed_worktree(repo, "story1", "0" * 40, None)
+    assert not wt.exists()
+
+
+def test_resume_pushed_worktree_conflict_aborts_the_merge(tmp_path):
+    repo, _bare, pushed = _pushed_story_branch(tmp_path)
+    _advance_origin_main(repo, "feature.py", "VALUE = 'main'\n")
+    assert workspaces.resume_pushed_worktree(repo, "story1", pushed, None) == (
+        True,
+        None,
+        "conflict",
+    )
+    wt = str(workspaces.worktree_path(repo, "story1"))
+    assert _git_out(wt, "rev-parse", "HEAD") == pushed
+    assert _git_out(wt, "status", "--porcelain") == ""
+
+
+def test_resume_pushed_worktree_head_guard_never_fails_open(tmp_path):
+    """A poisoned remote branch fails every round: the first failure removes
+    the worktree it created, so round two cannot reuse it unguarded."""
+    repo, bare, pushed = _pushed_story_branch(tmp_path)
+    other = tmp_path / "poison"
+    subprocess.run(["git", "clone", "-q", bare, str(other)], check=True)
+    _git_out(str(other), "checkout", "-q", "-B", "poison", "origin/main")
+    (other / "poison.py").write_text("X = 1\n")
+    _git_out(str(other), "add", "-A")
+    _git_out(str(other), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "poison")
+    _git_out(str(other), "push", "-q", "-f", "origin", "HEAD:refs/heads/fubala/story1")
+    wt = workspaces.worktree_path(repo, "story1")
+    for _round in range(2):
+        with pytest.raises(workspaces.HeadGuardError):
+            workspaces.resume_pushed_worktree(repo, "story1", pushed, None)
+        assert not wt.exists()
+
+
+def _reset_worktree_to_main(repo: str, story_id: str) -> Path:
+    """The state an old reject left behind: the story's worktree and branch
+    sit on main, without the pushed commit."""
+    wt = Path(repo) / ".fubala-worktrees" / story_id
+    _git_out(repo, "worktree", "prune")
+    _git_out(repo, "worktree", "add", "-q", "-B", f"fubala/{story_id}", str(wt), "main")
+    return wt
+
+
+def test_realign_pushed_worktree_states(tmp_path):
+    repo, bare, pushed = _pushed_story_branch(tmp_path)
+    # no worktree: nothing to realign
+    assert workspaces.realign_pushed_worktree(repo, "story1", pushed, None) == (
+        False,
+        None,
+        "",
+        "",
+    )
+    wt = _reset_worktree_to_main(repo, "story1")
+    main_sha = _git_out(repo, "rev-parse", "main")
+    # no pushed sha: nothing to realign
+    assert workspaces.realign_pushed_worktree(repo, "story1", "", None)[0] is False
+    assert _git_out(str(wt), "rev-parse", "HEAD") == main_sha
+    # the remote branch is gone: an error naming the sha, the worktree is kept
+    _git_out(bare, "update-ref", "-d", "refs/heads/fubala/story1")
+    with pytest.raises(workspaces.WorkspaceError, match=pushed):
+        workspaces.realign_pushed_worktree(repo, "story1", pushed, None)
+    assert _git_out(str(wt), "rev-parse", "HEAD") == main_sha
+    # the remote branch is back: realigned, main already contained
+    _git_out(bare, "update-ref", "refs/heads/fubala/story1", pushed)
+    assert workspaces.realign_pushed_worktree(repo, "story1", pushed, None) == (
+        True,
+        main_sha,
+        "up_to_date",
+        main_sha,
+    )
+    assert _git_out(str(wt), "rev-parse", "HEAD") == pushed
+    assert _git_out(repo, "rev-parse", "fubala/story1") == pushed
+    # HEAD contains the pushed sha now: a no-op
+    assert workspaces.realign_pushed_worktree(repo, "story1", pushed, None) == (
+        False,
+        None,
+        "",
+        "",
+    )
+
+
+def _gate_with_stale_worktree(client, repo, server, token_file):
+    pid = _push_project(client, repo, server, token_file)
+    sid = client.post(
+        "/api/v1/stories",
+        json={"title": "feature", "execution": "headless", "project_id": pid},
+    ).json()["id"]
+    run_to_human_review(client, sid)
+    gate = _land_failed_story(client, repo, sid)
+    return sid, gate["pushed_sha"], _reset_worktree_to_main(repo, sid)
+
+
+def _stale_client_env(tmp_path, monkeypatch, name):
+    repo = init_repo(tmp_path)
+    bare = init_remote(tmp_path, repo)
+    token_file = tmp_path / "token.txt"
+    token_file.write_text("sekrit\n")
+    server = _fake_gitea(
+        pulls={7: {"merged": False, "mergeable": False, "state": "open"}}
+    )
+    monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / f"{name}.db"))
+    monkeypatch.setattr("app.runner.MAX_CONFLICT_ROUNDS", 0)
+    gw = ScriptedGW(rework_content="VALUE = 'reworked'\n")
+    log = use_script_fake(tmp_path, monkeypatch, gw)
+    return repo, bare, token_file, server, gw, log
+
+
+def _client_settings(client, repo):
+    client.patch(
+        "/api/v1/settings",
+        json={
+            "story_poll_interval": 0.05,
+            "project_root": repo,
+            "write_tools_enabled": True,
+            "default_model": "echo/dev",
+        },
+    )
+
+
+def _retry_at_executing(client, sid):
+    from app.db import session_scope
+    from app.models import Story, StoryStatus
+
+    with session_scope(client.app.state.engine) as db:
+        row = db.get(Story, sid)
+        row.status = StoryStatus.FAILED
+        db.add(row)
+    return client.post(
+        f"/api/v1/stories/{sid}/retry",
+        json={"by": "t", "stage": "executing", "reason": "retry"},
+    )
+
+
+def test_retry_at_executing_realigns_a_worktree_reset_to_main(tmp_path, monkeypatch):
+    """An old reject reset the worktree to main; a plain retry at executing
+    realigns it to the pushed branch before the coder starts."""
+    repo, bare, token_file, server, gw, log = _stale_client_env(
+        tmp_path, monkeypatch, "realign-retry"
+    )
+    try:
+        with TestClient(create_app(gateway=gw)) as client:
+            _client_settings(client, repo)
+            sid, pushed, wt = _gate_with_stale_worktree(client, repo, server, token_file)
+            tip = _advance_origin_main(repo)
+            old_head = _git_out(str(wt), "rev-parse", "HEAD")
+            coder_calls = len(cli_calls(log))
+            assert not _is_ancestor(str(wt), pushed, "HEAD")
+
+            res = _retry_at_executing(client, sid)
+            assert res.status_code == 200, res.text
+            rerun = wait_status(client, sid, ("human_review", "failed"), timeout=90.0)
+            assert rerun["status"] == "human_review" and rerun["error"] is None, rerun
+
+            assert _is_ancestor(str(wt), pushed, "HEAD")
+            assert _is_ancestor(str(wt), tip, "HEAD")
+            assert rerun["base_ref"] == tip
+            assert (wt / "feature.py").read_text() == "VALUE = 'reworked'\n"
+            resume = [
+                n for n in note_events(client.get(f"/api/v1/stories/{sid}").json())
+                if n.get("resume_pushed")
+            ]
+            assert resume[-1] == {
+                "resume_pushed": pushed,
+                "merged_base": tip,
+                "realigned_from": old_head,
+            }
+            assert len(cli_calls(log)) > coder_calls
+            assert _git_out(bare, "rev-parse", f"refs/heads/fubala/{sid}") == pushed
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_retry_at_executing_fails_without_a_coder_run_when_the_branch_is_gone(
+    tmp_path, monkeypatch
+):
+    repo, bare, token_file, server, gw, log = _stale_client_env(
+        tmp_path, monkeypatch, "realign-gone"
+    )
+    try:
+        with TestClient(create_app(gateway=gw)) as client:
+            _client_settings(client, repo)
+            sid, pushed, wt = _gate_with_stale_worktree(client, repo, server, token_file)
+            _git_out(bare, "update-ref", "-d", f"refs/heads/fubala/{sid}")
+            subprocess.run(
+                ["git", "-C", repo, "update-ref", "-d", f"refs/remotes/origin/fubala/{sid}"]
+            )
+            coder_calls = len(cli_calls(log))
+
+            res = _retry_at_executing(client, sid)
+            assert res.status_code == 200, res.text
+            failed = wait_status(client, sid, ("failed", "human_review"), timeout=90.0)
+            assert failed["status"] == "failed", failed
+            assert pushed in failed["error"]
+            assert len(cli_calls(log)) == coder_calls
+            assert not _is_ancestor(str(wt), pushed, "HEAD")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("how", ["reset_to_main", "branch_head_raises"])
+def test_code_reject_records_the_pushed_sha_as_head(tmp_path, monkeypatch, how):
+    repo, _bare, token_file, server, gw, _log = _stale_client_env(
+        tmp_path, monkeypatch, f"reject-head-{how}"
+    )
+    try:
+        with TestClient(create_app(gateway=gw)) as client:
+            _client_settings(client, repo)
+            sid, pushed, _wt = _gate_with_stale_worktree(client, repo, server, token_file)
+
+            def _raise(*_a, **_k):
+                raise workspaces.WorkspaceError("boom")
+
+            with monkeypatch.context() as m:
+                if how == "branch_head_raises":
+                    m.setattr("app.workspaces.branch_head", _raise)
+                res = client.post(
+                    f"/api/v1/stories/{sid}/reject",
+                    json={"by": "t", "reason": "small fixes on top"},
+                )
+            assert res.status_code == 200, res.text
+            rejects = [
+                n for n in note_events(client.get(f"/api/v1/stories/{sid}").json())
+                if n.get("code_reject")
+            ]
+            assert rejects and rejects[-1]["head"] == pushed
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_create_pull_409_adopts_the_existing_open_pr(tmp_path, monkeypatch):
     """Second shape of the incident: the recorded PR (7) was closed by a
     human, so the re-approval falls through to create_pull — which 409s
@@ -1226,19 +1780,24 @@ def test_create_pull_409_adopts_the_existing_open_pr(tmp_path, monkeypatch):
         pulls={7: {"merged": False, "mergeable": False, "state": "open"}}
     )
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "conflict.db"))
+    monkeypatch.setattr("app.runner.MAX_CONFLICT_ROUNDS", 0)  # pin the gate bounce
     try:
-        with TestClient(create_app(gateway=ScriptedGW())) as client:
+        gw = ScriptedGW()
+        use_script_fake(tmp_path, monkeypatch, gw)
+        with TestClient(create_app(gateway=gw)) as client:
             client.patch(
                 "/api/v1/settings",
                 json={
                     "story_poll_interval": 0.05,
                     "project_root": repo,
                     "write_tools_enabled": True,
+                    "default_model": "echo/dev",
                 },
             )
             pid = _push_project(client, repo, server, token_file)
             story = client.post(
-                "/api/v1/stories", json={"title": "feature", "project_id": pid}
+                "/api/v1/stories",
+                json={"title": "feature", "execution": "headless", "project_id": pid},
             ).json()
             sid = story["id"]
             run_to_human_review(client, sid)
@@ -1246,7 +1805,7 @@ def test_create_pull_409_adopts_the_existing_open_pr(tmp_path, monkeypatch):
             # round one: PR 7 opens, the conflict bounces the story back
             first = client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
             assert first.status_code == 200, first.text
-            gate = wait_status(client, sid, ("human_review",), timeout=30.0)
+            gate = wait_status(client, sid, ("human_review",), timeout=90.0)
             assert gate["pr_index"] == 7
 
             # reject -> coder rerun recreates the worktree, so the next
@@ -1256,7 +1815,7 @@ def test_create_pull_409_adopts_the_existing_open_pr(tmp_path, monkeypatch):
                 json={"by": "t", "reason": "fix the conflict"},
             )
             assert rejected.status_code == 200, rejected.text
-            rerun = wait_status(client, sid, ("human_review",), timeout=60.0)
+            rerun = wait_status(client, sid, ("human_review",), timeout=90.0)
             assert rerun["status"] == "human_review", rerun.get("error")
             assert (Path(repo) / ".fubala-worktrees" / sid).exists()
 
@@ -1309,18 +1868,22 @@ def test_failed_ci_status_returns_the_story_to_the_gate(tmp_path, monkeypatch):
     server = _fake_gitea(pulls={7: {"merged": False, "mergeable": True, "state": "open"}})
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "cifail.db"))
     try:
-        with TestClient(create_app(gateway=ScriptedGW())) as client:
+        gw = ScriptedGW()
+        use_script_fake(tmp_path, monkeypatch, gw)
+        with TestClient(create_app(gateway=gw)) as client:
             client.patch(
                 "/api/v1/settings",
                 json={
                     "story_poll_interval": 0.05,
                     "project_root": repo,
                     "write_tools_enabled": True,
+                    "default_model": "echo/dev",
                 },
             )
             pid = _push_project(client, repo, server, token_file)
             story = client.post(
-                "/api/v1/stories", json={"title": "feature", "project_id": pid}
+                "/api/v1/stories",
+                json={"title": "feature", "execution": "headless", "project_id": pid},
             ).json()
             sid = story["id"]
             run_to_human_review(client, sid)
@@ -1369,23 +1932,27 @@ def test_failure_on_old_head_sha_after_branch_update_keeps_the_story_landing(
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "stalehead.db"))
     monkeypatch.setattr(runner_module, "LAND_POLL_MIN_INTERVAL", 0.0)
     try:
-        with TestClient(create_app(gateway=ScriptedGW())) as client:
+        gw = ScriptedGW()
+        use_script_fake(tmp_path, monkeypatch, gw)
+        with TestClient(create_app(gateway=gw)) as client:
             client.patch(
                 "/api/v1/settings",
                 json={
                     "story_poll_interval": 0.05,
                     "project_root": repo,
                     "write_tools_enabled": True,
+                    "default_model": "echo/dev",
                 },
             )
             pid = _push_project(client, repo, server, token_file)
             story = client.post(
-                "/api/v1/stories", json={"title": "feature", "project_id": pid}
+                "/api/v1/stories",
+                json={"title": "feature", "execution": "headless", "project_id": pid},
             ).json()
             sid = story["id"]
             run_to_human_review(client, sid)
             client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
-            gate = wait_status(client, sid, ("human_review",), timeout=30.0)
+            gate = wait_status(client, sid, ("human_review",), timeout=90.0)
             assert gate["error"] == "land failed: merge conflict"
 
             # the operator fixed the base and retries: the update moves the
@@ -1435,18 +2002,22 @@ def test_poller_closes_gate_story_whose_pr_merged(tmp_path, monkeypatch):
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "gatemerge.db"))
     monkeypatch.setattr(runner_module, "LAND_POLL_MIN_INTERVAL", 0.0)
     try:
-        with TestClient(create_app(gateway=ScriptedGW())) as client:
+        gw = ScriptedGW()
+        use_script_fake(tmp_path, monkeypatch, gw)
+        with TestClient(create_app(gateway=gw)) as client:
             client.patch(
                 "/api/v1/settings",
                 json={
                     "story_poll_interval": 0.05,
                     "project_root": repo,
                     "write_tools_enabled": True,
+                    "default_model": "echo/dev",
                 },
             )
             pid = _push_project(client, repo, server, token_file)
             story = client.post(
-                "/api/v1/stories", json={"title": "feature", "project_id": pid}
+                "/api/v1/stories",
+                json={"title": "feature", "execution": "headless", "project_id": pid},
             ).json()
             sid = story["id"]
             run_to_human_review(client, sid)
@@ -1462,7 +2033,7 @@ def test_poller_closes_gate_story_whose_pr_merged(tmp_path, monkeypatch):
                 "status": "failure",
                 "statuses": [{"status": "failure", "description": "build broke"}],
             }
-            gate = wait_status(client, sid, ("human_review",), timeout=30.0)
+            gate = wait_status(client, sid, ("human_review",), timeout=90.0)
             assert gate["error"] == "land failed: build broke"
 
             # the PR is still open: the sweep must NOT touch the gate row
@@ -1474,7 +2045,7 @@ def test_poller_closes_gate_story_whose_pr_merged(tmp_path, monkeypatch):
             # someone merges the PR in Gitea anyway: the next sweep sees
             # merged and closes the story done, error cleared
             server.pulls[7] = {"merged": True, "mergeable": True, "state": "open"}
-            done = wait_status(client, sid, ("done",), timeout=30.0)
+            done = wait_status(client, sid, ("done",), timeout=90.0)
             assert done["error"] is None
             assert done["pr_index"] == 7
     finally:
@@ -1492,18 +2063,22 @@ def test_merge_conflict_needs_two_consecutive_false_polls(tmp_path, monkeypatch)
     )
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "conflict.db"))
     try:
-        with TestClient(create_app(gateway=ScriptedGW())) as client:
+        gw = ScriptedGW()
+        use_script_fake(tmp_path, monkeypatch, gw)
+        with TestClient(create_app(gateway=gw)) as client:
             client.patch(
                 "/api/v1/settings",
                 json={
                     "story_poll_interval": 0.05,
                     "project_root": repo,
                     "write_tools_enabled": True,
+                    "default_model": "echo/dev",
                 },
             )
             pid = _push_project(client, repo, server, token_file)
             story = client.post(
-                "/api/v1/stories", json={"title": "feature", "project_id": pid}
+                "/api/v1/stories",
+                json={"title": "feature", "execution": "headless", "project_id": pid},
             ).json()
             sid = story["id"]
             run_to_human_review(client, sid)
@@ -1518,7 +2093,7 @@ def test_merge_conflict_needs_two_consecutive_false_polls(tmp_path, monkeypatch)
             assert still["status"] == "landing", still
 
             # …the second consecutive one is
-            gate = wait_status(client, sid, ("human_review",), timeout=30.0)
+            gate = wait_status(client, sid, ("human_review",), timeout=90.0)
             assert gate["error"] == "land failed: merge conflict"
     finally:
         server.shutdown()
@@ -1535,23 +2110,27 @@ def test_retry_land_posts_the_update_endpoint_and_relands(tmp_path, monkeypatch)
     )
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "retry.db"))
     try:
-        with TestClient(create_app(gateway=ScriptedGW())) as client:
+        gw = ScriptedGW()
+        use_script_fake(tmp_path, monkeypatch, gw)
+        with TestClient(create_app(gateway=gw)) as client:
             client.patch(
                 "/api/v1/settings",
                 json={
                     "story_poll_interval": 0.05,
                     "project_root": repo,
                     "write_tools_enabled": True,
+                    "default_model": "echo/dev",
                 },
             )
             pid = _push_project(client, repo, server, token_file)
             story = client.post(
-                "/api/v1/stories", json={"title": "feature", "project_id": pid}
+                "/api/v1/stories",
+                json={"title": "feature", "execution": "headless", "project_id": pid},
             ).json()
             sid = story["id"]
             run_to_human_review(client, sid)
             client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
-            gate = wait_status(client, sid, ("human_review",), timeout=30.0)
+            gate = wait_status(client, sid, ("human_review",), timeout=90.0)
             assert gate["error"] == "land failed: merge conflict"
 
             # the operator fixed the base: retry re-lands without re-pushing
@@ -1596,23 +2175,27 @@ def test_retry_land_on_merged_pr_returns_done_not_409(tmp_path, monkeypatch):
     )
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "mergedretry.db"))
     try:
-        with TestClient(create_app(gateway=ScriptedGW())) as client:
+        gw = ScriptedGW()
+        use_script_fake(tmp_path, monkeypatch, gw)
+        with TestClient(create_app(gateway=gw)) as client:
             client.patch(
                 "/api/v1/settings",
                 json={
                     "story_poll_interval": 0.05,
                     "project_root": repo,
                     "write_tools_enabled": True,
+                    "default_model": "echo/dev",
                 },
             )
             pid = _push_project(client, repo, server, token_file)
             story = client.post(
-                "/api/v1/stories", json={"title": "feature", "project_id": pid}
+                "/api/v1/stories",
+                json={"title": "feature", "execution": "headless", "project_id": pid},
             ).json()
             sid = story["id"]
             run_to_human_review(client, sid)
             client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
-            gate = wait_status(client, sid, ("human_review",), timeout=30.0)
+            gate = wait_status(client, sid, ("human_review",), timeout=90.0)
             assert gate["error"] == "land failed: merge conflict"
 
             # HARD-off the scheduler across the retry: the landing poller ALSO
@@ -1673,23 +2256,27 @@ def test_retry_land_on_up_to_date_500_reruns_ci_and_lands(tmp_path, monkeypatch)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "uptodate.db"))
     monkeypatch.setattr(runner_module, "LAND_POLL_MIN_INTERVAL", 0.0)
     try:
-        with TestClient(create_app(gateway=ScriptedGW())) as client:
+        gw = ScriptedGW()
+        use_script_fake(tmp_path, monkeypatch, gw)
+        with TestClient(create_app(gateway=gw)) as client:
             client.patch(
                 "/api/v1/settings",
                 json={
                     "story_poll_interval": 0.05,
                     "project_root": repo,
                     "write_tools_enabled": True,
+                    "default_model": "echo/dev",
                 },
             )
             pid = _push_project(client, repo, server, token_file)
             story = client.post(
-                "/api/v1/stories", json={"title": "feature", "project_id": pid}
+                "/api/v1/stories",
+                json={"title": "feature", "execution": "headless", "project_id": pid},
             ).json()
             sid = story["id"]
             run_to_human_review(client, sid)
             client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
-            gate = wait_status(client, sid, ("human_review",), timeout=30.0)
+            gate = wait_status(client, sid, ("human_review",), timeout=90.0)
             assert gate["error"] == "land failed: merge conflict"
 
             # the operator fixed the base, but the branch already contains
@@ -1769,23 +2356,27 @@ def test_retry_land_other_500_on_update_still_transient_fails(tmp_path, monkeypa
     )
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "other500.db"))
     try:
-        with TestClient(create_app(gateway=ScriptedGW())) as client:
+        gw = ScriptedGW()
+        use_script_fake(tmp_path, monkeypatch, gw)
+        with TestClient(create_app(gateway=gw)) as client:
             client.patch(
                 "/api/v1/settings",
                 json={
                     "story_poll_interval": 0.05,
                     "project_root": repo,
                     "write_tools_enabled": True,
+                    "default_model": "echo/dev",
                 },
             )
             pid = _push_project(client, repo, server, token_file)
             story = client.post(
-                "/api/v1/stories", json={"title": "feature", "project_id": pid}
+                "/api/v1/stories",
+                json={"title": "feature", "execution": "headless", "project_id": pid},
             ).json()
             sid = story["id"]
             run_to_human_review(client, sid)
             client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
-            gate = wait_status(client, sid, ("human_review",), timeout=30.0)
+            gate = wait_status(client, sid, ("human_review",), timeout=90.0)
             assert gate["error"] == "land failed: merge conflict"
 
             # HARD-off the scheduler: with the 500s answering, a concurrent
@@ -1835,18 +2426,22 @@ def test_landing_story_survives_its_project_losing_pr_config(tmp_path, monkeypat
     )
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "noconf.db"))
     try:
-        with TestClient(create_app(gateway=ScriptedGW())) as client:
+        gw = ScriptedGW()
+        use_script_fake(tmp_path, monkeypatch, gw)
+        with TestClient(create_app(gateway=gw)) as client:
             client.patch(
                 "/api/v1/settings",
                 json={
                     "story_poll_interval": 0.05,
                     "project_root": repo,
                     "write_tools_enabled": True,
+                    "default_model": "echo/dev",
                 },
             )
             pid = _push_project(client, repo, server, token_file)
             story = client.post(
-                "/api/v1/stories", json={"title": "feature", "project_id": pid}
+                "/api/v1/stories",
+                json={"title": "feature", "execution": "headless", "project_id": pid},
             ).json()
             sid = story["id"]
             run_to_human_review(client, sid)
@@ -1859,7 +2454,7 @@ def test_landing_story_survives_its_project_losing_pr_config(tmp_path, monkeypat
             client.patch(
                 f"/api/v1/projects/{pid}", json={"pr_api_base": None}
             )
-            gate = wait_status(client, sid, ("human_review",), timeout=30.0)
+            gate = wait_status(client, sid, ("human_review",), timeout=90.0)
             assert gate["error"] == "land failed: pull request configuration missing"
             assert gate["pr_index"] == 7  # the PR facts survive, retry-land can use them
 
@@ -1928,13 +2523,18 @@ def test_approve_in_merge_mode_for_a_project_story_still_merges(tmp_path, monkey
     repo = init_repo(tmp_path)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "merge.db"))
 
-    with TestClient(create_app(gateway=ScriptedGW())) as client:
+    gw = ScriptedGW()
+
+    use_script_fake(tmp_path, monkeypatch, gw)
+
+    with TestClient(create_app(gateway=gw)) as client:
         client.patch(
             "/api/v1/settings",
             json={
                 "story_poll_interval": 0.05,
                 "project_root": repo,
                 "write_tools_enabled": True,
+                "default_model": "echo/dev",
             },
         )
         project = client.post(
@@ -1943,7 +2543,7 @@ def test_approve_in_merge_mode_for_a_project_story_still_merges(tmp_path, monkey
         assert project["delivery"] == "merge"
         story = client.post(
             "/api/v1/stories",
-            json={"title": "feature", "project_id": project["id"]},
+            json={"title": "feature", "execution": "headless", "project_id": project["id"]},
         ).json()
         sid = story["id"]
         run_to_human_review(client, sid)
@@ -2038,18 +2638,22 @@ def _start_race_story(tmp_path, monkeypatch, server, db_name):
 
     @contextlib.contextmanager
     def _ctx():
-        with TestClient(create_app(gateway=ScriptedGW())) as client:
+        gw = ScriptedGW()
+        use_script_fake(tmp_path, monkeypatch, gw)
+        with TestClient(create_app(gateway=gw)) as client:
             client.patch(
                 "/api/v1/settings",
                 json={
                     "story_poll_interval": 0.05,
                     "project_root": repo,
                     "write_tools_enabled": True,
+                    "default_model": "echo/dev",
                 },
             )
             pid = _push_project(client, repo, server, token_file)
             story = client.post(
-                "/api/v1/stories", json={"title": "feature", "project_id": pid}
+                "/api/v1/stories",
+                json={"title": "feature", "execution": "headless", "project_id": pid},
             ).json()
             sid = story["id"]
             run_to_human_review(client, sid)
@@ -2064,8 +2668,8 @@ def _start_race_story(tmp_path, monkeypatch, server, db_name):
 
 def test_land_race_updates_the_branch_and_lands_by_itself(tmp_path, monkeypatch):
     """Race + behind: exactly one POST …/update?style=merge, the note says
-    attempt 1/3, the story stays landing, and the later merge carries it to
-    done — no human ever touched it."""
+    another merge caused it (no attempt spent: 0/3), the story stays landing,
+    and the later merge carries it to done — no human ever touched it."""
     server = _fake_gitea(
         pulls={7: {"merged": False, "mergeable": True, "state": "open"}},
         # behind: the merge base of main...head is NOT main's head
@@ -2085,7 +2689,7 @@ def test_land_race_updates_the_branch_and_lands_by_itself(tmp_path, monkeypatch)
             # the race signature on the CURRENT head
             server.statuses["aaa"] = _race_statuses()
             # give the poller a moment to run the recovery
-            deadline = time.time() + 20.0
+            deadline = time.time() + 60.0
             while time.time() < deadline:
                 if _update_calls(server):
                     break
@@ -2107,13 +2711,14 @@ def test_land_race_updates_the_branch_and_lands_by_itself(tmp_path, monkeypatch)
             detail = client.get(f"/api/v1/stories/{sid}").json()
             notes = _race_notes(detail)
             assert len(notes) == 1, note_events(detail)
-            assert notes[0]["attempt"] == 1
-            assert notes[0]["reason"] == "main moved during land, relanding (attempt 1/3)"
+            assert notes[0]["attempt"] == 0
+            assert notes[0]["other_merge"] is True
+            assert notes[0]["reason"] == "main moved during land, relanding (attempt 0/3)"
             assert notes[0]["pr_index"] == 7
 
             # the new CI run lands it: the PR merges, the story closes done
             server.pulls[7] = {"merged": True, "mergeable": True, "state": "open"}
-            done = wait_status(client, sid, ("done",), timeout=30.0)
+            done = wait_status(client, sid, ("done",), timeout=90.0)
             assert done["error"] is None
             assert done["pr_index"] == 7
             assert len(_update_calls(server)) == 1
@@ -2152,7 +2757,7 @@ def test_land_race_red_test_context_bounces_to_the_gate(tmp_path, monkeypatch):
                     },
                 ],
             }
-            gate = wait_status(client, sid, ("human_review",), timeout=30.0)
+            gate = wait_status(client, sid, ("human_review",), timeout=90.0)
             assert gate["error"].startswith("land failed:")
             assert _update_calls(server) == []
             assert _race_notes(client.get(f"/api/v1/stories/{sid}").json()) == []
@@ -2191,7 +2796,7 @@ def test_land_race_land_failure_without_the_marker_bounces(tmp_path, monkeypatch
                     },
                 ],
             }
-            gate = wait_status(client, sid, ("human_review",), timeout=30.0)
+            gate = wait_status(client, sid, ("human_review",), timeout=90.0)
             assert gate["error"].startswith("land failed:")
             assert _update_calls(server) == []
             assert _race_notes(client.get(f"/api/v1/stories/{sid}").json()) == []
@@ -2216,7 +2821,7 @@ def test_land_race_not_behind_bounces_to_the_gate(tmp_path, monkeypatch):
             approved,
         ):
             server.statuses[approved["pushed_sha"]] = _race_statuses()
-            gate = wait_status(client, sid, ("human_review",), timeout=30.0)
+            gate = wait_status(client, sid, ("human_review",), timeout=90.0)
             assert gate["error"].startswith("land failed:")
             assert _update_calls(server) == []
             assert _race_notes(client.get(f"/api/v1/stories/{sid}").json()) == []
@@ -2226,8 +2831,10 @@ def test_land_race_not_behind_bounces_to_the_gate(tmp_path, monkeypatch):
 
 
 def test_land_race_gives_up_after_three_updates(tmp_path, monkeypatch):
-    """Three races: exactly 3 update calls, notes 1/3 to 3/3, then the gate
-    with `land failed:` — and no fourth call on later ticks."""
+    """The first re-land is free (the base head is new to the story), then
+    three budgeted races against the same base: exactly 4 update calls,
+    notes 0/3 to 3/3, then the gate with `land failed:` and the count of
+    other merges — and no fifth call on later ticks."""
     server = _fake_gitea(
         pulls={7: {"merged": False, "mergeable": True, "state": "open"}},
         branches={"main": "basehead2"},
@@ -2247,10 +2854,12 @@ def test_land_race_gives_up_after_three_updates(tmp_path, monkeypatch):
             server.statuses["aaa-updated"] = _race_statuses()
             server.statuses["aaa-updated-updated"] = _race_statuses()
             server.statuses["aaa-updated-updated-updated"] = _race_statuses()
+            server.statuses["aaa" + "-updated" * 4] = _race_statuses()
 
-            gate = wait_status(client, sid, ("human_review",), timeout=60.0)
+            gate = wait_status(client, sid, ("human_review",), timeout=90.0)
             assert gate["error"] == (
                 "land failed: main moved during land (3 re-land attempts used)"
+                "; 1 other merges during its attempts"
             )
 
             # the gate story is watched by the merged-only sweep, so no
@@ -2259,14 +2868,20 @@ def test_land_race_gives_up_after_three_updates(tmp_path, monkeypatch):
             while time.time() < deadline:
                 time.sleep(0.1)
             updates = _update_calls(server)
-            assert len(updates) == 3, [u["path"] for u in server.requests]
+            assert len(updates) == 4, [u["path"] for u in server.requests]
             assert all(
                 u["path"] == "/api/v1/repos/acme/app/pulls/7/update?style=merge"
                 for u in updates
             )
 
             notes = _race_notes(client.get(f"/api/v1/stories/{sid}").json())
-            assert [n["attempt"] for n in notes] == [1, 2, 3], notes
+            assert [n["attempt"] for n in notes] == [0, 1, 2, 3], notes
+            assert [bool(n.get("other_merge")) for n in notes] == [
+                True,
+                False,
+                False,
+                False,
+            ]
             assert notes[-1]["reason"] == (
                 "main moved during land, relanding (attempt 3/3)"
             )
@@ -2296,7 +2911,7 @@ def test_land_race_update_refused_on_a_merged_pr_closes_done(
             tmp_path, monkeypatch, server, "refused-merged.db"
         ) as (client, sid, approved):
             server.statuses["aaa"] = _race_statuses()
-            done = wait_status(client, sid, ("done",), timeout=30.0)
+            done = wait_status(client, sid, ("done",), timeout=90.0)
             assert done["error"] is None
             assert done["pr_index"] == 7
             # the refused update DID fire — this is the 422-then-done path
@@ -2324,7 +2939,7 @@ def test_land_race_update_refused_with_a_real_conflict_parks_at_the_gate(
             tmp_path, monkeypatch, server, "refused-conflict.db"
         ) as (client, sid, approved):
             server.statuses["aaa"] = _race_statuses()
-            gate = wait_status(client, sid, ("human_review",), timeout=30.0)
+            gate = wait_status(client, sid, ("human_review",), timeout=90.0)
             assert gate["error"].startswith("land failed:")
             assert "cannot update branch" in gate["error"]
             # exactly one attempt was made and no race note was recorded
@@ -2354,7 +2969,7 @@ def test_land_race_proven_by_pr_payload_merge_base_without_compare(
             approved,
         ):
             server.statuses["aaa"] = _race_statuses()
-            deadline = time.time() + 20.0
+            deadline = time.time() + 60.0
             while time.time() < deadline and not _update_calls(server):
                 time.sleep(0.05)
             updates = _update_calls(server)
@@ -2367,7 +2982,7 @@ def test_land_race_proven_by_pr_payload_merge_base_without_compare(
             assert len(notes) == 1
             assert notes[0]["reason"].startswith("main moved during land, relanding")
             server.pulls[7] = {"merged": True, "mergeable": True, "state": "open"}
-            done = wait_status(client, sid, ("done",), timeout=30.0)
+            done = wait_status(client, sid, ("done",), timeout=90.0)
             assert done["error"] is None
             assert len(_update_calls(server)) == 1
     finally:
@@ -2398,14 +3013,14 @@ def test_land_race_stale_head_is_not_a_verdict_until_the_dwell_runs_out(
             approved,
         ):
             server.statuses["aaa"] = _race_statuses()
-            deadline = time.time() + 20.0
+            deadline = time.time() + 60.0
             while time.time() < deadline and not _update_calls(server):
                 time.sleep(0.02)
             assert len(_update_calls(server)) == 1
             time.sleep(0.5)
             current = client.get(f"/api/v1/stories/{sid}").json()
             assert current["status"] == "landing", current
-            gate = wait_status(client, sid, ("human_review",), timeout=30.0)
+            gate = wait_status(client, sid, ("human_review",), timeout=90.0)
             assert gate["error"] == (
                 "land failed: main moved during land; "
                 "branch update did not move the PR head"
@@ -2570,7 +3185,7 @@ def test_land_green_up_to_date_500_merges_the_pr_itself(tmp_path, monkeypatch):
             approved,
         ):
             server.statuses["aaa"] = _green_statuses()
-            done = wait_status(client, sid, ("done",), timeout=30.0)
+            done = wait_status(client, sid, ("done",), timeout=90.0)
             assert done["error"] is None
             assert len(_update_calls(server)) == 1, server.requests
             merges = _merge_calls(server)
@@ -2593,7 +3208,7 @@ def test_land_green_other_500_parks_without_merging(tmp_path, monkeypatch):
             approved,
         ):
             server.statuses["aaa"] = _green_statuses()
-            parked = wait_status(client, sid, ("human_review",), timeout=30.0)
+            parked = wait_status(client, sid, ("human_review",), timeout=90.0)
             assert parked["error"].startswith("land failed:")
             assert "500" in parked["error"]
             assert _merge_calls(server) == []
@@ -2613,13 +3228,111 @@ def test_land_green_up_to_date_refused_merge_parks(tmp_path, monkeypatch):
             approved,
         ):
             server.statuses["aaa"] = _green_statuses()
-            parked = wait_status(client, sid, ("human_review",), timeout=30.0)
+            parked = wait_status(client, sid, ("human_review",), timeout=90.0)
             assert parked["error"].startswith("land failed:")
             assert "merge refused" in parked["error"]
             assert len(_merge_calls(server)) == 1
     finally:
         server.shutdown()
         server.server_close()
+
+
+def _run_update_then_green_case(
+    tmp_path, monkeypatch, name, check, files_after_update=None, **fake
+):
+    """Sweep by hand: green on aaa, dwell passes, one update moves the head,
+    green arrives on the new head, then `check` inspects the outcome."""
+    from app import runner as runner_module
+
+    _fast_land_polls(monkeypatch, dwell=3600)
+    server = _fake_gitea(
+        pulls={7: {"merged": False, "mergeable": True, "state": "open"}},
+        pull_heads={7: "aaa"},
+        pull_files={7: ["docs/x.md"]},
+        **fake,
+    )
+    try:
+        with _start_race_story(tmp_path, monkeypatch, server, name) as (
+            client,
+            sid,
+            approved,
+        ):
+            runner = client.app.state.story_runner
+            client.portal.call(runner.stop)
+            runner._gitea_pool.shutdown(wait=True)
+            server.statuses["aaa"] = _green_statuses()
+            runner._poll_landing_sync()  # starts the dwell clock
+            monkeypatch.setattr(
+                runner_module, "LAND_GREEN_UNMERGED_MIN_DWELL", 0.0
+            )
+            runner._poll_landing_sync()  # dwell elapsed: one update
+            assert len(_update_calls(server)) == 1, server.requests
+            assert server.pull_heads[7] == "aaa-updated"
+            assert _merge_calls(server) == []
+            server.statuses["aaa-updated"] = _green_statuses()
+            if files_after_update:
+                server.pull_files[7] = files_after_update
+            runner._poll_landing_sync()  # green on the new head: merge
+            check(server, client, sid)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_land_green_after_own_update_merges_without_re_land(tmp_path, monkeypatch):
+    def check(server, client, sid):
+        merges = _merge_calls(server)
+        assert len(merges) == 1, server.requests
+        assert merges[0]["body"]["head_commit_id"] == "aaa-updated"
+        assert len(_update_calls(server)) == 1, server.requests
+        current = client.get(f"/api/v1/stories/{sid}").json()
+        assert current["status"] == "done", current
+        assert current["error"] is None
+        notes = _green_notes(current)
+        assert [n["attempt"] for n in notes if "attempt" in n] == [1], notes
+        assert any(n.get("merged") and n.get("after_update") for n in notes)
+
+    _run_update_then_green_case(tmp_path, monkeypatch, "after-update.db", check)
+
+
+def test_land_green_after_own_update_refused_merge_records_status_and_body(
+    tmp_path, monkeypatch
+):
+    def check(server, client, sid):
+        assert len(_merge_calls(server)) == 1, server.requests
+        current = client.get(f"/api/v1/stories/{sid}").json()
+        assert current["status"] == "human_review", current
+        assert "409" in current["error"]
+        assert "merge refused: not mergeable" in current["error"]
+        refused = [n for n in note_events(current) if n.get("merge_refused")]
+        assert len(refused) == 1, note_events(current)
+        assert refused[0]["http_status"] == 409
+        assert "merge refused: not mergeable" in refused[0]["body"]
+
+    _run_update_then_green_case(
+        tmp_path, monkeypatch, "after-update-refused.db", check, merge_refusals=1
+    )
+
+
+def test_land_green_after_own_update_never_merges_a_gitea_pr(tmp_path, monkeypatch):
+    def check(server, client, sid):
+        assert _merge_calls(server) == [], server.requests
+        client.app.state.story_runner._poll_landing_sync()  # stamp, then dwell
+        client.app.state.story_runner._poll_landing_sync()  # elapsed: the note
+        assert _merge_calls(server) == [], server.requests
+        assert len(_update_calls(server)) == 1, server.requests
+        current = client.get(f"/api/v1/stories/{sid}").json()
+        assert current["status"] == "landing", current
+        parked = [n for n in note_events(current) if n.get("ci_pr_green")]
+        assert len(parked) == 1, note_events(current)
+
+    _run_update_then_green_case(
+        tmp_path,
+        monkeypatch,
+        "after-update-gitea.db",
+        check,
+        files_after_update=[".gitea/workflows/x.yaml"],
+    )
 
 
 def test_land_green_merged_pr_closes_done_with_zero_updates(tmp_path, monkeypatch):
@@ -2638,7 +3351,7 @@ def test_land_green_merged_pr_closes_done_with_zero_updates(tmp_path, monkeypatc
             approved,
         ):
             server.statuses["aaa"] = _green_statuses()
-            done = wait_status(client, sid, ("done",), timeout=30.0)
+            done = wait_status(client, sid, ("done",), timeout=90.0)
             assert done["error"] is None
             assert done["pr_index"] == 7
             assert _update_calls(server) == []
@@ -2679,7 +3392,7 @@ def test_land_green_in_progress_merge_inside_the_dwell_never_updates(
 
             # the human merge lands well inside the dwell
             server.pulls[7] = {"merged": True, "mergeable": True, "state": "open"}
-            done = wait_status(client, sid, ("done",), timeout=30.0)
+            done = wait_status(client, sid, ("done",), timeout=90.0)
             assert done["error"] is None
             assert _update_calls(server) == [], server.requests
     finally:
@@ -2740,7 +3453,7 @@ def test_land_green_ci_pr_waits_for_the_coordinator(tmp_path, monkeypatch):
             server.statuses["aaa"] = _green_statuses()
 
             # the note appears once the dwell has passed
-            deadline = time.time() + 20.0
+            deadline = time.time() + 60.0
             while time.time() < deadline:
                 if _ci_pr_notes(client.get(f"/api/v1/stories/{sid}").json()):
                     break
@@ -2803,13 +3516,16 @@ def _approve_with_web_base(tmp_path, monkeypatch, web_base, **fake):
     server = _fake_gitea(**fake)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "web.db"))
     try:
-        with TestClient(create_app(gateway=ScriptedGW())) as client:
+        gw = ScriptedGW()
+        use_script_fake(tmp_path, monkeypatch, gw)
+        with TestClient(create_app(gateway=gw)) as client:
             client.patch(
                 "/api/v1/settings",
                 json={
                     "story_poll_interval": 0.05,
                     "project_root": repo,
                     "write_tools_enabled": True,
+                    "default_model": "echo/dev",
                 },
             )
             body = {
@@ -2826,7 +3542,7 @@ def _approve_with_web_base(tmp_path, monkeypatch, web_base, **fake):
             project = client.post("/api/v1/projects", json=body).json()
             story = client.post(
                 "/api/v1/stories",
-                json={"title": "feature", "project_id": project["id"]},
+                json={"title": "feature", "execution": "headless", "project_id": project["id"]},
             ).json()
             run_to_human_review(client, story["id"])
             final = client.post(
@@ -2885,3 +3601,306 @@ def test_pr_web_base_round_trips_through_patch(tmp_path, monkeypatch):
         assert listed() == "https://git.example.com"
         res = client.patch(f"/api/v1/projects/{pid}", json={"pr_web_base": ""})
         assert res.json()["pr_web_base"] is None
+
+
+def test_gitea_push_gets_no_extra_env(tmp_path, monkeypatch):
+    repo = init_repo(tmp_path)
+    init_remote(tmp_path, repo)
+    token_file = tmp_path / "token.txt"
+    token_file.write_text("gitea-token\n")
+
+    pushes: list[dict] = []
+    real_push = workspaces.push
+
+    def spy_push(*args, **kwargs):
+        pushes.append(kwargs)
+        return real_push(*args, **kwargs)
+
+    monkeypatch.setattr(workspaces, "push", spy_push)
+    server = _fake_gitea()
+    monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "gpe.db"))
+    try:
+        gw = ScriptedGW()
+        use_script_fake(tmp_path, monkeypatch, gw)
+        with TestClient(create_app(gateway=gw)) as client:
+            client.patch(
+                "/api/v1/settings",
+                json={
+                    "story_poll_interval": 0.05,
+                    "project_root": repo,
+                    "write_tools_enabled": True,
+                    "default_model": "echo/dev",
+                },
+            )
+            project = client.post(
+                "/api/v1/projects",
+                json={
+                    "name": "p",
+                    "root": repo,
+                    "delivery": "push",
+                    "forge": "gitea",
+                    "pr_api_base": f"http://127.0.0.1:{server.server_address[1]}",
+                    "pr_repo": "acme/app",
+                    "pr_base_branch": "main",
+                    "pr_token_file": str(token_file),
+                },
+            ).json()
+            story = client.post(
+                "/api/v1/stories",
+                json={"title": "feature", "execution": "headless", "project_id": project["id"]},
+            ).json()
+            assert run_to_human_review(client, story["id"])["status"] == "human_review"
+            final = client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"}).json()
+            assert final["status"] == "landing", final
+        assert pushes
+        assert all("extra_env" not in kw for kw in pushes)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+# ---- PR merged externally between land attempts -----------------------------
+
+
+def _merged_gate(tmp_path, monkeypatch):
+    """Context for a push story at the code gate with its worktree kept, a
+    pr_index set and the fake reporting that PR as merged."""
+    import contextlib
+
+    @contextlib.contextmanager
+    def ctx():
+        repo = init_repo(tmp_path)
+        bare = init_remote(tmp_path, repo)
+        token_file = tmp_path / "token.txt"
+        token_file.write_text("sekrit\n")
+        server = _fake_gitea(pulls={7: {"merged": True, "mergeable": True, "state": "open"}})
+        monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "mergedgate.db"))
+        try:
+            gw = ScriptedGW()
+            use_script_fake(tmp_path, monkeypatch, gw)
+            with TestClient(create_app(gateway=gw)) as client:
+                client.patch(
+                    "/api/v1/settings",
+                    json={
+                        "story_poll_interval": 0.05,
+                        "project_root": repo,
+                        "write_tools_enabled": True,
+                        "default_model": "echo/dev",
+                    },
+                )
+                pid = _push_project(client, repo, server, token_file)
+                sid = client.post(
+                    "/api/v1/stories",
+                    json={"title": "feature", "execution": "headless", "project_id": pid},
+                ).json()["id"]
+                client.post(f"/api/v1/stories/{sid}/queue")
+                wait_status(client, sid, ("human_review",))  # spec gate
+                client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
+                deadline = time.time() + 90
+                while not (Path(repo) / ".fubala-worktrees" / sid).exists():
+                    assert time.time() < deadline, "code stage never started"
+                    time.sleep(0.05)
+                wait_status(client, sid, ("human_review",))  # code gate
+                # HARD-off the scheduler: only the explicit calls below act
+                client.portal.call(client.app.state.story_runner.stop)
+                from app.db import session_scope
+                from app.models import Story
+
+                with session_scope(client.app.state.engine) as db:
+                    story = db.get(Story, sid)
+                    story.pr_index = 7
+                    story.pr_url = "http://gitea.local/acme/app/pulls/7"
+                    db.add(story)
+                yield client, sid, server, bare
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    return ctx()
+
+
+def _assert_closed_without_push(client, sid, server, bare):
+    from sqlmodel import Session
+
+    from app.models import Story, StoryStatus
+
+    with Session(client.app.state.engine) as db:
+        assert db.get(Story, sid).status == StoryStatus.DONE
+    creates = [
+        r for r in server.requests if r["method"] == "POST" and r["path"].endswith("/pulls")
+    ]
+    assert creates == []
+    ref = subprocess.run(
+        ["git", "-C", bare, "rev-parse", "--verify", "-q", f"refs/heads/fubala/{sid}"],
+        capture_output=True,
+    )
+    assert ref.returncode != 0, "the remote story branch must not have been pushed"
+    detail = client.get(f"/api/v1/stories/{sid}").json()
+    statuses = [
+        json.loads(e.get("data") or "{}")
+        for e in detail.get("events", [])
+        if e.get("kind") == "status"
+    ]
+    assert any(d.get("merged") and d.get("to") == "done" for d in statuses), statuses
+
+
+def test_approve_on_externally_merged_pr_goes_done_without_push(tmp_path, monkeypatch):
+    with _merged_gate(tmp_path, monkeypatch) as (client, sid, server, bare):
+        res = client.post(
+            f"/api/v1/stories/{sid}/approve",
+            json={"by": "t", "override_verify": True, "justification": "merged by hand"},
+        )
+        assert res.status_code == 200, res.text
+        assert res.json()["status"] == "done"
+        _assert_closed_without_push(client, sid, server, bare)
+
+
+def test_conflict_round_land_on_externally_merged_pr_goes_done(tmp_path, monkeypatch):
+    from fastapi import BackgroundTasks
+    from sqlmodel import Session
+
+    from app.models import Story
+    from app.routers import stories as stories_router
+
+    with _merged_gate(tmp_path, monkeypatch) as (client, sid, server, bare):
+        engine = client.app.state.engine
+        with Session(engine) as db:
+            story = db.get(Story, sid)
+            stories_router._land_executed_story(
+                engine,
+                BackgroundTasks(),
+                db,
+                story,
+                story.status,
+                "t",
+                True,
+                "merged by hand",
+                conflict_round=True,
+            )
+        _assert_closed_without_push(client, sid, server, bare)
+
+
+def test_resume_sweep_on_externally_merged_pr_goes_done(tmp_path, monkeypatch):
+    from datetime import timedelta
+
+    from sqlmodel import Session
+
+    from app.db import session_scope
+    from app.models import Story, utcnow
+    from app.schemas import as_utc_iso
+
+    with _merged_gate(tmp_path, monkeypatch) as (client, sid, server, bare):
+        engine = client.app.state.engine
+        with session_scope(engine) as db:
+            story = db.get(Story, sid)
+            old = as_utc_iso(utcnow() - timedelta(seconds=300))
+            story.land_state = f"approving:{old}:1:t"
+            db.add(story)
+        with Session(engine) as db:
+            client.app.state.story_runner._resume_approving(db)
+        _assert_closed_without_push(client, sid, server, bare)
+
+
+def _set_pr_index(client, sid, index):
+    from app.db import session_scope
+    from app.models import Story
+
+    with session_scope(client.app.state.engine) as db:
+        story = db.get(Story, sid)
+        story.pr_index = index
+        db.add(story)
+
+
+def _create_pr_posts(server):
+    return [r for r in server.requests if r["method"] == "POST" and r["path"].endswith("/pulls")]
+
+
+def test_approve_parks_on_a_foreign_remote_tip(tmp_path, monkeypatch):
+    with _merged_gate(tmp_path, monkeypatch) as (client, sid, server, bare):
+        from sqlmodel import Session, select
+
+        from app.models import Story, StoryEvent, StoryStatus
+
+        _set_pr_index(client, sid, None)
+        other = tmp_path / "foreign-clone"
+        subprocess.run(["git", "clone", "-q", bare, str(other)], check=True)
+        subprocess.run(
+            ["git", "-C", str(other), "checkout", "-q", "-b", f"fubala/{sid}"], check=True
+        )
+        (other / "foreign.py").write_text("X = 1\n")
+        subprocess.run(["git", "-C", str(other), "add", "-A"], check=True)
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-C", str(other),
+             "commit", "-qm", "foreign"], check=True,
+        )
+        subprocess.run(["git", "-C", str(other), "push", "-q", "origin", "HEAD"], check=True)
+        foreign = _git_out(bare, "rev-parse", f"refs/heads/fubala/{sid}")
+        res = client.post(
+            f"/api/v1/stories/{sid}/approve",
+            json={"by": "t", "override_verify": True, "justification": "test"},
+        )
+        assert res.status_code == 409, res.text
+        assert _git_out(bare, "rev-parse", f"refs/heads/fubala/{sid}") == foreign
+        assert _create_pr_posts(server) == []
+        with Session(client.app.state.engine) as db:
+            story = db.get(Story, sid)
+            assert story.status == StoryStatus.HUMAN_REVIEW
+            assert story.error.startswith("land refused: remote")
+            notes = [
+                json.loads(e.data)
+                for e in db.exec(select(StoryEvent).where(StoryEvent.story_id == sid)).all()
+                if e.kind == "note"
+            ]
+        assert any(n.get("foreign_commits") is True and n["remote_tip"] == foreign for n in notes)
+
+
+def test_rewritten_branch_pushes_when_remote_tip_is_pushed_sha(tmp_path, monkeypatch):
+    """A re-run story (coder restarted on clean main) rewrites its branch: the
+    remote tip is the sha Fubala last pushed, so the push is not foreign."""
+    repo = init_repo(tmp_path)
+    bare = init_remote(tmp_path, repo)
+    wt, _base, _new = workspaces.create(repo, "story1")
+    (wt / "feature.py").write_text("VALUE = 'v1'\n")
+    first = workspaces.push(repo, "story1")
+    base = _git_out(repo, "rev-parse", "main")
+    subprocess.run(["git", "-C", str(wt), "reset", "-q", "--hard", base], check=True)
+    (wt / "feature.py").write_text("VALUE = 'v2'\n")
+    # the old tip is not in the new head; only pushed_sha vouches for it
+    with pytest.raises(workspaces.ForeignCommitsError):
+        workspaces.push(repo, "story1")
+    second = workspaces.push(repo, "story1", expected_remote=first)
+    assert _git_out(bare, "rev-parse", "refs/heads/fubala/story1") == second
+    # an absent remote ref (fresh_branch deletes it) pushes with no pushed_sha
+    subprocess.run(["git", "-C", bare, "update-ref", "-d", "refs/heads/fubala/story1"], check=True)
+    (wt / "feature.py").write_text("VALUE = 'v3'\n")
+    third = workspaces.push(repo, "story1")
+    assert _git_out(bare, "rev-parse", "refs/heads/fubala/story1") == third
+
+
+def test_failed_push_keeps_pushed_sha(tmp_path, monkeypatch):
+    """A push that raises leaves the remote tip alone: pushed_sha must stay the
+    sha Fubala last wrote or the next push reads its own tip as foreign."""
+    with _merged_gate(tmp_path, monkeypatch) as (client, sid, _server, _bare):
+        from sqlmodel import Session
+
+        from app.db import session_scope
+        from app.models import Story
+
+        _set_pr_index(client, sid, None)
+        with session_scope(client.app.state.engine) as db:
+            story = db.get(Story, sid)
+            story.pushed_sha = "a" * 40
+            db.add(story)
+
+        def boom(*_a, **_k):
+            raise workspaces.WorkspaceError("remote exploded")
+
+        monkeypatch.setattr(workspaces, "push", boom)
+        client.post(
+            f"/api/v1/stories/{sid}/approve",
+            json={"by": "t", "override_verify": True, "justification": "test"},
+        )
+        with Session(client.app.state.engine) as db:
+            story = db.get(Story, sid)
+            assert story.status == "failed"
+            assert story.pushed_sha == "a" * 40

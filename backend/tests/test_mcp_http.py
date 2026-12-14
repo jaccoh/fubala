@@ -49,13 +49,13 @@ def call_raw(client, name, arguments, bearer=None):
 def app_client(tmp_path, monkeypatch, gateway):
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "mcp.db"))
     with TestClient(create_app(gateway=gateway)) as c:
-        c.patch("/api/v1/settings", json={"story_poll_interval": 0.05})
+        c.patch("/api/v1/settings", json={"story_poll_interval": 0.05, "default_model": "echo/dev"})
         yield c
 
 
-def parked_story(client) -> dict:
+def parked_story(client, **body) -> dict:
     """A story waiting at the spec gate, with the runner stopped so it stays."""
-    story = create_story(client)
+    story = create_story(client, **body)
     client.post(f"/api/v1/stories/{story['id']}/queue")
     wait_for_status(client, story["id"], "human_review")
     client.portal.call(client.app.state.story_runner.stop)
@@ -100,7 +100,7 @@ def test_note_roundtrip_matches_rest(app_client):
 
 
 def test_approve_roundtrip_matches_rest(app_client):
-    story = parked_story(app_client)
+    story = parked_story(app_client, kind="info")
     approved = call_raw(app_client, "approve_story", {"story_id": story["id"]})
     rest = app_client.get(f"/api/v1/stories/{story['id']}").json()
     assert approved["status"] == rest["status"] != "human_review"
@@ -135,7 +135,6 @@ def test_destructive_tools_refuse_empty_by(app_client):
         ("delete_epic", {"epic_id": "x"}),
         ("delete_provider", {"provider_id": "x"}),
         ("delete_provider_model", {"provider_id": "x", "model_row_id": 1}),
-        ("delete_chat_session", {"session_id": "x"}),
         ("patch_settings", {"values": {"model_slots": 2}}),
     ):
         assert "'by' is required" in call(app_client, name, {**args, "by": "  "}), name
@@ -158,7 +157,6 @@ def test_token_routes_have_no_tools(app_client):
 def test_read_tools_never_leak_the_api_token(app_client, caplog):
     token = app_client.post("/api/v1/auth/token").json()["token"]
     story = create_story(app_client)
-    session = call_raw(app_client, "create_chat_session", {})
     calls = [
         ("list_stories", {}),
         ("get_story", {"story_id": story["id"]}),
@@ -170,9 +168,6 @@ def test_read_tools_never_leak_the_api_token(app_client, caplog):
         ("list_provider_presets", {}),
         ("list_provider_limits", {}),
         ("list_models", {}),
-        ("list_chat_sessions", {}),
-        ("get_chat_session", {"session_id": session["id"]}),
-        ("list_pending_permissions", {}),
         ("get_token_status", {}),
     ]
     with caplog.at_level(logging.DEBUG):
@@ -191,14 +186,8 @@ def test_204_raw_and_delete(app_client):
     assert app_client.get(f"/api/v1/stories/{story['id']}").status_code == 404
 
 
-def test_send_chat_message_returns_final_text(app_client):
-    session = call_raw(app_client, "create_chat_session", {})
-    args = {"session_id": session["id"], "content": "hi"}
-    assert call(app_client, "send_chat_message", args) == "Hello there!"
-
-
 def test_provider_summary_never_shows_the_key(app_client):
-    body = {"preset": "zai", "id": "zai-extra", "api_key": "secret-key-1234"}
+    body = {"preset": "zai-plan", "id": "zai-extra", "api_key": "secret-key-1234"}
     app_client.post("/api/v1/providers", json=body)
     text = call(app_client, "list_providers", {})
     assert "secret-key-1234" not in text and "…1234" in text
@@ -268,7 +257,7 @@ def test_coordinator_role_section_is_served_and_defined_once(app_client):
     tool_text = call(app_client, "get_fubala_instructions", {})
     for text in (init_text, tool_text):
         for phrase in (
-            "## 7. Coordinator role",
+            "## 12. Coordinator role",
             "`depends_on`",
             "research or steering",
             "idle pipeline",
@@ -348,6 +337,8 @@ def test_instructions_cover_the_coordinator_minimum():
         "`get_project_train`",
         "`retry_land`",
         "`unland_story`",
+        "the PR stays open",
+        "abandons it on Azure DevOps",
         "`pause_project_train`",
         "`resume_project_train`",
         "`rerun_train_batch`",
@@ -360,3 +351,123 @@ def test_instructions_cover_the_coordinator_minimum():
     ):
         assert phrase in text, phrase
     assert "explicitly told you to" not in text
+
+
+def test_instructions_cover_roles_scope_and_the_new_sections():
+    text = _base()
+    for phrase in (
+        "Roles and scope",
+        "Findings in another project",
+        "Deliberate fails",
+        "Self-contained stories",
+        "Gate checklist, skipped suites",
+    ):
+        assert phrase in text, phrase
+    assert "## 2. Be patient, save tokens" in text
+    assert "## 3. Roles and scope" in text
+    assert "wait_for_events" in text
+    assert text.index("Be patient, save tokens") < text.index("Roles and scope")
+    assert "section 2" not in text.lower()
+    assert len(text.split()) < 1300
+    assert approx_tokens(text) <= INSTRUCTIONS_TOKEN_BUDGET - 500
+
+
+def test_update_project_sets_and_clears_coordinator(app_client, tmp_path):
+    project = _project_with_brief(app_client, tmp_path, "alpha")
+    pid = project["id"]
+    assert project["coordinator"] is None
+    call(app_client, "update_project", {"project_id": pid, "fields": {"coordinator": "x"}})
+    assert ", coordinator: x)" in call(app_client, "list_projects", {})
+    assert [p["coordinator"] for p in call_raw(app_client, "list_projects", {})] == ["x"]
+    assert "coordinator: x\n" in call(app_client, "get_workspace_brief", {})
+    assert call_raw(app_client, "get_workspace_brief", {})[0]["coordinator"] == "x"
+
+    call(app_client, "update_project", {"project_id": pid, "fields": {"coordinator": ""}})
+    assert "coordinator" not in call(app_client, "list_projects", {})
+    assert call_raw(app_client, "list_projects", {})[0]["coordinator"] is None
+    assert "coordinator: not set" in call(app_client, "get_workspace_brief", {})
+
+    call(app_client, "update_project", {"project_id": pid, "fields": {"coordinator": "y"}})
+    cleared = app_client.patch(f"/api/v1/projects/{pid}", json={"coordinator": None})
+    assert cleared.json()["coordinator"] is None
+
+
+def test_post_merge_settings_through_the_project_tools(app_client, tmp_path):
+    pid = _project_with_brief(app_client, tmp_path, "alpha")["id"]
+    call(app_client, "update_project", {
+        "project_id": pid,
+        "fields": {"post_merge_command": "make gate", "post_merge_on_red": "pause_landing"},
+    })
+    text = call(app_client, "get_project", {"project": pid})
+    for key in ("post_merge_command", "post_merge_on_red", "post_merge_active"):
+        assert key in text
+    assert "make gate" in text and "pause_landing" in text
+    got = call_raw(app_client, "get_project", {"project": pid})
+    assert got["post_merge_command"] == "make gate"
+    assert got["post_merge_on_red"] == "pause_landing"
+    assert got["post_merge_active"] is True
+
+    made = call_raw(app_client, "create_project", {
+        "name": "beta", "root": str(tmp_path),
+        "post_merge_command": "make smoke", "post_merge_on_red": "alert",
+    })
+    assert made["post_merge_command"] == "make smoke"
+    assert made["post_merge_on_red"] == "alert"
+    assert made["post_merge_active"] is True
+
+
+def _my_work_setup(client, enable_auth=True):
+    """Coordinators X and Y with one parked story each; a human token for X."""
+    from sqlmodel import Session
+
+    from app.auth import token_hash
+    from app.models import HumanToken, Project, Story, StoryStatus
+
+    with Session(client.app.state.engine) as db:
+        for pid, coord in (("pa", "X"), ("pb", "Y")):
+            db.add(Project(id=pid, name=f"proj-{pid}", root=f"/tmp/{pid}", coordinator=coord))
+            db.add(
+                Story(
+                    id=f"s{pid}",
+                    title=f"title-{pid}",
+                    project_id=pid,
+                    status=StoryStatus.BACKLOG,
+                )
+            )
+        db.add(HumanToken(label="X", token_hash=token_hash("fubal_hx"), hint=""))
+        db.commit()
+    if enable_auth:
+        assert client.patch("/api/v1/settings", json={"api_auth_enabled": True}).status_code == 200
+    return "fubal_hx"
+
+
+def _my_work_call(client, args, bearer=None):
+    res = rpc(client, "tools/call", {"name": "my_work", "arguments": args}, bearer)
+    assert res.status_code == 200, res.text
+    return body_of(res)["result"]
+
+
+def test_my_work_defaults_to_the_human_token_label(app_client):
+    human = _my_work_setup(app_client)
+    explicit = _my_work_call(app_client, {"as": "X", "raw": True}, human)
+    for args in ({"raw": True}, {"as": "", "raw": True}):
+        result = _my_work_call(app_client, args, human)
+        assert not result.get("isError"), result
+        assert json.loads(result["content"][0]["text"])["as"] == "X"
+        assert json.loads(result["content"][0]["text"])["items"] == json.loads(
+            explicit["content"][0]["text"]
+        )["items"]
+
+
+def test_my_work_explicit_as_ignores_the_caller_name(app_client):
+    human = _my_work_setup(app_client)
+    result = _my_work_call(app_client, {"as": "Y", "raw": True}, human)
+    assert json.loads(result["content"][0]["text"])["as"] == "Y"
+
+
+def test_my_work_without_a_human_caller_says_pass_as(app_client):
+    agent = app_client.post("/api/v1/auth/token").json()["token"]
+    _my_work_setup(app_client)
+    result = _my_work_call(app_client, {"raw": True}, agent)
+    assert result["isError"]
+    assert "pass as=" in result["content"][0]["text"]

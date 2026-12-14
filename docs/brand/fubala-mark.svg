@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="5 0 124 130" width="124" height="130"><title>Fubala</title><defs>
+<linearGradient id="fubala-mark-gradient" gradientUnits="userSpaceOnUse" x1="11.5" y1="92" x2="96" y2="12"><stop offset="0" stop-color="#401788"/><stop offset="0.32" stop-color="#1B5CDF"/><stop offset="0.52" stop-color="#0CAFE5"/><stop offset="1" stop-color="#13F698"/></linearGradient>
+</defs>
+<path d="M63.2 36.3L103.1 36.3C116.4 36.3 123.5 27.4 123.5 15.1L86.5 15.1C63.6 15.1 54.3 25.3 54.3 44.8Q54.3 50.7 48.5 56.5L40.8 64.2Q29.5 75.4 20 75.4L13.1 75.4L13.1 54.6L25 54.6" fill="none" stroke="url(#fubala-mark-gradient)" stroke-width="6" stroke-linecap="butt" stroke-linejoin="miter" stroke-miterlimit="8"/>
+<path d="M33.9 71L33.9 41.9C33.9 24.5 40.8 15.1 65.7 15.1L86.5 15.1" fill="none" stroke="url(#fubala-mark-gradient)" stroke-width="6" stroke-linecap="butt" stroke-linejoin="miter" stroke-miterlimit="8"/>
+<path d="M63.2 75.4L78.2 75.4C88.6 75.4 97.3 66.9 97.3 54.4L73 54.4Q67.2 54.4 61.3 60.2L39.7 81.8Q33.9 87.7 33.9 93.5L33.9 115.1C43.3 114.3 53.9 106.8 53.9 96L53.9 78.5" fill="none" stroke="url(#fubala-mark-gradient)" stroke-width="6" stroke-linecap="butt" stroke-linejoin="miter" stroke-miterlimit="8"/>
+</svg>

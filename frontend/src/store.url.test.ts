@@ -29,7 +29,6 @@ vi.mock("@/api", () => ({
     // refreshed by the story-event handler (provider limit holds)
     fetchProviderLimits: vi.fn().mockResolvedValue([]),
   },
-  streamMessage: vi.fn(),
 }));
 
 // keep Web Audio out of the node test env
@@ -107,6 +106,12 @@ function makeStory(overrides: Partial<Story> = {}): Story {
     ai_verdict: null,
     approved_by: null,
     error: null,
+    fail_kind: null,
+    deliberate_fail_count: 0,
+    wait_reason: null,
+    wait_until: null,
+    wait_then: null,
+    last_fail_tokens: null,
     created_at: "2025-01-01T00:00:00Z",
     updated_at: "2025-01-01T00:00:00Z",
     ...overrides,
@@ -179,13 +184,13 @@ describe("parseLocation / buildUrl (pure)", () => {
     expect(parseLocation("/board", "").view).toBe("board");
     expect(parseLocation("/projects", "").view).toBe("projects");
     expect(parseLocation("/settings", "").view).toBe("settings");
-    expect(parseLocation("/chat", "").view).toBe("chat");
+    expect(parseLocation("/chat", "").view).toBe("board");
   });
 
-  it("falls back to chat for unknown or absent segments", () => {
-    expect(parseLocation("/", "").view).toBe("chat");
-    expect(parseLocation("", "").view).toBe("chat");
-    expect(parseLocation("/nope", "").view).toBe("chat");
+  it("falls back to board for unknown or absent segments", () => {
+    expect(parseLocation("/", "").view).toBe("board");
+    expect(parseLocation("", "").view).toBe("board");
+    expect(parseLocation("/nope", "").view).toBe("board");
     expect(parseLocation("/board/extra", "").view).toBe("board");
   });
 
@@ -205,7 +210,7 @@ describe("parseLocation / buildUrl (pure)", () => {
 
   it("buildUrl omits empty params and round-trips with parseLocation", () => {
     expect(buildUrl("board", "s1", "p1", "e1")).toBe("/board?story=s1&project=p1&epic=e1");
-    expect(buildUrl("chat", null, null, null)).toBe("/chat");
+    expect(buildUrl("board", null, null, null)).toBe("/board");
     expect(buildUrl("projects", null, "p1", null)).toBe("/projects?project=p1");
 
     const built = buildUrl("board", "s1", "p1", "e1");
@@ -242,12 +247,12 @@ describe("applyLocation", () => {
     await useStore.getState().applyLocation({ pathname: "/", search: "" });
 
     const st = useStore.getState();
-    expect(st.view).toBe("chat");
+    expect(st.view).toBe("board");
     expect(st.projectFilter).toBeNull();
     expect(st.epicFilter).toBeNull();
     expect(st.openStoryId).toBeNull();
     expect(getStory).not.toHaveBeenCalled();
-    expect(currentUrl()).toBe("/chat");
+    expect(currentUrl()).toBe("/board");
   });
 
   it("ignores a story id that is not in the loaded stories list", async () => {

@@ -1,7 +1,11 @@
+import asyncio
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse
+from sqlalchemy import text
 
 from .. import __version__
 from ..models import utcnow
@@ -10,24 +14,118 @@ from ..schemas import HealthOut, VersionOut
 router = APIRouter(tags=["system"])
 
 # /health and /health/live are probe endpoints (k8s probes, self-update, the
-# menu bar): they must answer from memory only — a DB round-trip would hang
-# exactly when the DB is locked, which is the situation the probes exist to
-# expose. Two endpoints because startup, liveness AND readiness all probe this
-# app; a single endpoint that 503s on a merely stale heartbeat would drop the
-# pod off the ingress (and eventually restart it mid-flush) whenever a tick
-# legitimately runs long — a merge-train flush doing git fetch/merge/push for
-# several members takes tens of seconds:
+# menu bar). Two endpoints because startup, liveness AND readiness all probe
+# this app; a single endpoint that 503s on a merely stale heartbeat would drop
+# the pod off the ingress (and eventually restart it mid-flush) whenever a
+# tick legitimately runs long — a merge-train flush doing git fetch/merge/push
+# for several members takes tens of seconds:
 #
-# - /health answers "is the process serving?" — ALWAYS 200 while HTTP answers.
-#   The scheduler heartbeat rides in the body for the board banner, on a SHORT
-#   stall bound: max(SCHEDULER_BANNER_STALL_GRACE_SECONDS, 3x the observed
-#   poll interval). A banner-visible stall is a warning, not an outage.
-# - /health/live answers "is the scheduler really alive?" — 503 only when the
-#   last COMPLETED tick is older than max(SCHEDULER_LIVE_STALL_GRACE_SECONDS,
-#   10x the poll interval). That bound can never be tripped by a long tick;
-#   only a dead loop (the 26 Oct incident: dead for three hours) crosses it.
+# - /health answers "can the process serve?" (readiness): 200 while HTTP
+#   answers AND the DB answers a SELECT 1 within READY_TIMEOUT_S; 503
+#   "unhealthy" otherwise (12 Nov incident: an exhausted pool must take the
+#   pod off the ingress fast, not after a 30 s pool wait). The SELECT 1 runs
+#   on its own engine (app.state.ready_engine, NullPool), never a shared-pool
+#   connection, so busy API work cannot slow it; a shared pool full for
+#   READY_TIMEOUT_S without a single checkin (stuck, not a momentary burst)
+#   is read from memory and answers 503 at once. The check
+#   runs on its own thread, single-flight: while one is still stuck, the next
+#   probe is 503 at once, so a stuck DB never piles up threads. Probes answer
+#   from the last completed result (app.state.ready_last, written only by the
+#   check's done-callback on completion, failures included): younger than
+#   READY_CACHE_S it is returned with no submit; younger than READY_STALE_S it
+#   is returned at once and starts one background refresh; only a missing or
+#   older result waits for a SELECT 1 (no thread hop per probe). A timed-out
+#   probe stores nothing; the callback records the result when the SELECT
+#   finally ends. The scheduler
+#   heartbeat rides in the body for the board banner, on a SHORT stall
+#   bound: max(SCHEDULER_BANNER_STALL_GRACE_SECONDS, 3x the observed poll
+#   interval). A banner-visible stall is a warning, not an outage.
+# - /health/live answers "is the scheduler really alive?" from memory only —
+#   no DB, so a busy pool never restarts the pod. 503 only when the last
+#   COMPLETED tick is older than max(SCHEDULER_LIVE_STALL_GRACE_SECONDS, 10x
+#   the poll interval). That bound can never be tripped by a long tick; only
+#   a dead loop (the 26 Oct incident: dead for three hours) crosses it.
 SCHEDULER_BANNER_STALL_GRACE_SECONDS = 120.0
 SCHEDULER_LIVE_STALL_GRACE_SECONDS = 600.0
+READY_TIMEOUT_S = 2.0
+READY_CACHE_S = 2.0
+READY_STALE_S = READY_CACHE_S + READY_TIMEOUT_S
+_clock = time.monotonic  # cache logic only, so a test can control time
+
+# one thread: with the single-flight check below at most one readiness
+# query exists, even when it outlives its timeout on a stuck pool
+_READY_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fubala-ready")
+
+
+def _select_one(engine) -> None:
+    with engine.connect() as conn:
+        conn.execute(text("SELECT 1"))
+
+
+def _submit_ready_check(state):
+    """Submit one SELECT 1 on the ready thread; its done-callback is the only
+    writer of state.ready_last."""
+    check = _READY_POOL.submit(_select_one, state.ready_engine)
+    state.ready_check = check
+
+    def record(done) -> None:
+        try:
+            if done.cancelled():
+                return
+            state.ready_last = (done.exception() is None, _clock())
+        except Exception:
+            pass
+
+    check.add_done_callback(record)
+    return check
+
+
+async def _shared_pool_stuck(engine) -> bool:
+    """True when the shared pool has been continuously full for READY_TIMEOUT_S
+    (db.py stamps engine.pool_full_since; any checkin clears it). A pool that
+    is full only for a moment (a burst) is waited out only until its first
+    checkin: the wait follows the stamp it first saw, so a pool that refills
+    after a checkin (a new stamp) ends the wait and never stalls readiness.
+    Reads memory only; engines without the stamp are never stuck."""
+    first = getattr(engine, "pool_full_since", None)
+    while first is not None and getattr(engine, "pool_full_since", None) == first:
+        age = time.monotonic() - first
+        if age >= READY_TIMEOUT_S:
+            return True
+        await asyncio.sleep(min(0.05, READY_TIMEOUT_S - age))
+    return False
+
+
+async def _db_ready(request: Request) -> bool:
+    """Readiness from the last completed SELECT 1 (stale-while-revalidate),
+    single-flight per app."""
+    state = request.app.state
+    if await _shared_pool_stuck(state.engine):
+        return False
+    last = getattr(state, "ready_last", None)
+    pending = getattr(state, "ready_check", None)
+    busy = pending is not None and not pending.done()
+    if last is not None:
+        ok, at = last
+        age = _clock() - at
+        if age < READY_CACHE_S:
+            return ok
+        if age < READY_STALE_S:
+            if not busy:
+                _submit_ready_check(state)
+            return ok
+    if busy:
+        return False
+    check = _submit_ready_check(state)
+    wrapped = asyncio.wrap_future(check)
+    # after a timeout nobody awaits `wrapped`: retrieve its late exception so
+    # asyncio does not log "Future exception was never retrieved"
+    wrapped.add_done_callback(lambda f: f.cancelled() or f.exception())
+    try:
+        await asyncio.wait_for(asyncio.shield(wrapped), READY_TIMEOUT_S)
+    except Exception:  # timeout, pool timeout, sqlite error: not ready
+        return False
+    return True
 
 
 def _scheduler_liveness(request: Request):
@@ -50,22 +148,27 @@ def _stalled(request: Request, *, multiplier: float, floor: float) -> tuple[str 
 
 
 @router.get("/health", response_model=HealthOut)
-async def health(request: Request) -> HealthOut:
-    """Process-serving probe: 200 as long as the process answers, whatever
-    the scheduler is doing (self-update and the menu bar read non-200 as
-    "down"; k8s readiness keeps the board on the ingress during a long tick).
-    The banner's stall signal is in the body, never in the status code."""
+async def health(request: Request) -> HealthOut | Response:
+    """Readiness probe: 200 while the process answers and the DB answers
+    within READY_TIMEOUT_S, whatever the scheduler is doing (k8s readiness
+    keeps the board on the ingress during a long tick); 503 "unhealthy" when
+    the DB does not (self-update and the menu bar read that as "down"). The
+    banner's stall signal is in the body, never in the status code."""
     last_tick, stalled = _stalled(
         request,
         multiplier=3.0,
         floor=SCHEDULER_BANNER_STALL_GRACE_SECONDS,
     )
-    return HealthOut(
-        status="ok",
+    ready = await _db_ready(request)
+    body = HealthOut(
+        status="ok" if ready else "unhealthy",
         version=__version__,
         scheduler_last_tick=last_tick,
         scheduler_stalled=stalled,
     )
+    if not ready:
+        return JSONResponse(status_code=503, content=body.model_dump())
+    return body
 
 
 @router.get("/health/live", response_model=HealthOut)

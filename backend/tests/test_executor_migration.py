@@ -7,12 +7,13 @@ executor=external, and the scheduler silently stopped picking up every
 inheriting story of that project.
 """
 
-import sqlite3
 import subprocess
 
 from fastapi.testclient import TestClient
 
+from app.db import session_scope
 from app.main import create_app
+from app.models import Story
 
 
 def _repo(path) -> str:
@@ -34,8 +35,11 @@ def _project_with_external_story(client, root) -> str:
     story = client.post(
         "/api/v1/stories", json={"title": "s", "project_id": project["id"]}
     ).json()
-    res = client.patch(f"/api/v1/stories/{story['id']}", json={"execution": "external"})
-    assert res.status_code == 200, res.text
+    # no route sets external any more: write the stored value
+    with session_scope(client.app.state.engine) as db:
+        row = db.get(Story, story["id"])
+        row.execution = "external"
+        db.add(row)
     return project["id"]
 
 
@@ -46,19 +50,3 @@ def test_restart_keeps_an_internal_project_internal(tmp_path, monkeypatch):
     with TestClient(create_app(gateway=object())) as client:
         project = next(p for p in client.get("/api/v1/projects").json() if p["id"] == pid)
     assert project["executor"] == "internal", "a reboot must not flip the project executor"
-
-
-def test_legacy_db_backfills_executor_from_external_stories(tmp_path, monkeypatch):
-    """The backfill's real purpose still holds: a DB from before the column
-    existed gets executor=external for projects with external stories."""
-    db_path = tmp_path / "legacy.db"
-    monkeypatch.setenv("FUBALA_DATABASE_PATH", str(db_path))
-    with TestClient(create_app(gateway=object())) as client:
-        pid = _project_with_external_story(client, _repo(tmp_path / "r"))
-    conn = sqlite3.connect(db_path)
-    conn.execute("ALTER TABLE projects DROP COLUMN executor")
-    conn.commit()
-    conn.close()
-    with TestClient(create_app(gateway=object())) as client:
-        project = next(p for p in client.get("/api/v1/projects").json() if p["id"] == pid)
-    assert project["executor"] == "external"

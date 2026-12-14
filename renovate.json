@@ -9,6 +9,11 @@
   },
   "packageRules": [
     {
+      "description": "Owner chose Python 3.14 on 19 Nov 2026; hold Python (Docker tag, .python-version) below 3.15",
+      "matchPackageNames": ["python"],
+      "allowedVersions": "<3.15"
+    },
+    {
       "description": "typescript-eslint 8 supports typescript <6.1; hold TypeScript until it supports 7 (npm ci broke on 16 Oct)",
       "matchPackageNames": ["typescript"],
       "allowedVersions": "<6.1"

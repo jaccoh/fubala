@@ -14,7 +14,7 @@ import re
 
 from sqlmodel import Session, select
 
-from .models import Epic, Project, ProjectBriefVersion
+from .models import Epic, Project, ProjectBriefVersion, ProjectScopeVersion
 from .schemas import as_utc_iso
 
 DEFAULT_BRIEF_TOKEN_BUDGET = 8000
@@ -78,6 +78,79 @@ def brief_version(
             ProjectBriefVersion.version == version,
         )
     ).first()
+
+
+def current_scope(db: Session, project_id: str) -> ProjectScopeVersion | None:
+    return db.exec(
+        select(ProjectScopeVersion)
+        .where(ProjectScopeVersion.project_id == project_id)
+        .order_by(ProjectScopeVersion.version.desc())
+        .limit(1)
+    ).first()
+
+
+def scope_out(row: ProjectScopeVersion | None) -> dict:
+    return {
+        "version": row.version if row is not None else 0,
+        "in_scope": row.in_scope if row is not None else "",
+        "out_of_scope": row.out_of_scope if row is not None else "",
+        "boundaries": row.boundaries if row is not None else "",
+        "author": row.author if row is not None else "",
+        "created_at": as_utc_iso(row.created_at) if row is not None else None,
+    }
+
+
+def scope_prompt_block(db: Session, project_id: str) -> str:
+    """The prompt block for a project's scope; "" without a (non-blank) scope."""
+    if not project_id:
+        return ""
+    row = current_scope(db, project_id)
+    if row is None:
+        return ""
+    fields = [(x or "").strip() for x in (row.in_scope, row.out_of_scope, row.boundaries)]
+    if not any(fields):
+        return ""
+    return "\n".join(
+        [
+            f"## Project scope v{row.version} (boundary: the work must stay within this)",
+            "Anything outside this scope is out of bounds. A broad mission never widens it. "
+            "Work that needs more than this scope must fail with the reason.",
+            "### In scope",
+            fields[0] or "-",
+            "### Out of scope",
+            fields[1] or "-",
+            "### Boundaries",
+            fields[2] or "-",
+        ]
+    )
+
+
+def epic_scope_prompt_block(db: Session, epic_id: str | None) -> str:
+    """The prompt block for an epic's scope; "" without an epic or a non-blank scope."""
+    if not epic_id:
+        return ""
+    epic = db.get(Epic, epic_id)
+    if epic is None:
+        return ""
+    fields = [
+        (x or "").strip()
+        for x in (epic.goal, epic.in_scope, epic.out_of_scope, epic.done_criterion)
+    ]
+    if not any(fields):
+        return ""
+    return "\n".join(
+        [
+            f"## Epic scope: {epic.title} (must lie within the project scope)",
+            "### Goal",
+            fields[0] or "-",
+            "### In scope",
+            fields[1] or "-",
+            "### Out of scope",
+            fields[2] or "-",
+            "### Done when",
+            fields[3] or "-",
+        ]
+    )
 
 
 def brief_out(project: Project, row: ProjectBriefVersion | None) -> dict:

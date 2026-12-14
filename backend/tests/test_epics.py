@@ -2,6 +2,10 @@
 
 import time
 
+from sqlmodel import Session, select
+
+from app.models import EpicProject
+
 
 def create_story(client, **body) -> dict:
     return client.post("/api/v1/stories", json={"title": "S", **body}).json()
@@ -22,7 +26,10 @@ def wait_for_status(client, story_id: str, want: str, timeout: float = 30.0) -> 
 # ---- epics ---------------------------------------------------------------
 
 
-def test_epic_crud_and_story_membership(client):
+def test_epic_crud_and_story_membership(client, tmp_path):
+    root = tmp_path / "alpha"
+    root.mkdir()
+    client.post("/api/v1/projects", json={"name": "alpha", "root": str(root)})
     epic = client.post("/api/v1/epics", json={"title": "Auth overhaul"}).json()
     assert epic["story_count"] == 0
 
@@ -35,10 +42,127 @@ def test_epic_crud_and_story_membership(client):
     patched = client.patch(f"/api/v1/epics/{epic['id']}", json={"title": "Auth v2"}).json()
     assert patched["title"] == "Auth v2"
 
-    # deleting unassigns, keeps stories
+    # deleting keeps stories; they move to the project's maintenance epic
     assert client.delete(f"/api/v1/epics/{epic['id']}").status_code == 204
-    orphan = client.get(f"/api/v1/stories/{story['id']}").json()
-    assert orphan["epic_id"] is None
+    moved = client.get(f"/api/v1/stories/{story['id']}").json()
+    assert moved["epic_id"] and moved["epic_id"] != epic["id"]
+
+
+def _proj(client, tmp_path, name) -> str:
+    root = tmp_path / name
+    root.mkdir()
+    return client.post("/api/v1/projects", json={"name": name, "root": str(root)}).json()["id"]
+
+
+def _links(client, epic_id) -> dict:
+    with Session(client.app.state.engine) as db:
+        rows = db.exec(select(EpicProject).where(EpicProject.epic_id == epic_id)).all()
+    return {r.project_id: r.rank for r in rows}
+
+
+def test_create_with_two_projects_links_at_last_rank(client, tmp_path):
+    a = _proj(client, tmp_path, "alpha")
+    b = _proj(client, tmp_path, "beta")
+    client.post("/api/v1/epics", json={"title": "x", "projects": [a]})
+    client.post("/api/v1/epics", json={"title": "y", "projects": [a]})
+    res = client.post("/api/v1/epics", json={"title": "e", "projects": ["alpha", b, b]})
+    assert res.status_code == 201, res.text
+    epic = res.json()
+    assert epic["state"] == "planned" and epic["is_maintenance"] is False
+    assert _links(client, epic["id"]) == {a: 3, b: 1}
+    assert epic["projects"] == sorted(
+        [
+            {"project_id": a, "rank": 3, "story_count": 0, "done_count": 0},
+            {"project_id": b, "rank": 1, "story_count": 0, "done_count": 0},
+        ],
+        key=lambda p: p["project_id"],
+    )
+    assert client.post("/api/v1/epics", json={"title": "e", "projects": []}).status_code == 422
+
+
+def test_create_without_projects_defaults_only_with_one_project(client, tmp_path):
+    a = _proj(client, tmp_path, "alpha")
+    ok = client.post("/api/v1/epics", json={"title": "e"})
+    assert ok.status_code == 201 and list(_links(client, ok.json()["id"])) == [a]
+    _proj(client, tmp_path, "beta")
+    res = client.post("/api/v1/epics", json={"title": "e"})
+    assert res.status_code == 422
+    assert "alpha" in res.json()["detail"] and "beta" in res.json()["detail"]
+
+
+def test_patch_projects_refuses_removal_with_stories_and_appends(client, tmp_path):
+    a = _proj(client, tmp_path, "alpha")
+    b = _proj(client, tmp_path, "beta")
+    other = client.post("/api/v1/epics", json={"title": "o", "projects": [b]}).json()
+    epic = client.post("/api/v1/epics", json={"title": "e", "projects": [a]}).json()
+    create_story(client, project_id=a, epic_id=epic["id"])
+    res = client.patch(f"/api/v1/epics/{epic['id']}", json={"projects": [b]})
+    assert res.status_code == 409 and "1" in res.json()["detail"]
+    assert _links(client, epic["id"]) == {a: 1}
+    res = client.patch(f"/api/v1/epics/{epic['id']}", json={"projects": [a, b]})
+    assert res.status_code == 200, res.text
+    assert _links(client, epic["id"]) == {a: 1, b: 2}
+    assert other["projects"][0]["rank"] == 1
+
+
+def test_maintenance_epic_projects_are_fixed(client, tmp_path):
+    a = _proj(client, tmp_path, "alpha")
+    b = _proj(client, tmp_path, "beta")
+    story = create_story(client, project_id=a)
+    maint = story["epic_id"]
+    assert client.patch(f"/api/v1/epics/{maint}", json={"projects": [a, b]}).status_code == 409
+
+
+def test_list_epics_carry_state_and_projects(client, tmp_path):
+    a = _proj(client, tmp_path, "alpha")
+    create_story(client, project_id=a)
+    client.post("/api/v1/epics", json={"title": "e"})
+    listed = client.get("/api/v1/epics").json()
+    assert len(listed) == 2
+    for e in listed:
+        assert {"state", "is_maintenance", "projects"} <= set(e)
+
+
+def test_delete_moves_stories_to_maintenance_and_protects_it(client, tmp_path):
+    root = tmp_path / "alpha"
+    root.mkdir()
+    pid = client.post("/api/v1/projects", json={"name": "alpha", "root": str(root)}).json()["id"]
+    epic = client.post("/api/v1/epics", json={"title": "e"}).json()
+    story = create_story(client, project_id=pid, epic_id=epic["id"])
+    assert client.delete(f"/api/v1/epics/{epic['id']}").status_code == 204
+    moved = client.get(f"/api/v1/stories/{story['id']}").json()
+    maint = next(e for e in client.get("/api/v1/epics").json() if e["id"] == moved["epic_id"])
+    assert maint["title"] == "maintenance"
+    res = client.delete(f"/api/v1/epics/{maint['id']}")
+    assert res.status_code == 409 and "cannot be deleted" in res.json()["detail"]
+    for state in ("done", "archived"):
+        res = client.patch(f"/api/v1/epics/{maint['id']}", json={"status": state})
+        assert res.status_code == 409 and "cannot be closed" in res.json()["detail"]
+
+
+def test_delete_epic_removes_epic_projects_rows(client, tmp_path):
+    root = tmp_path / "alpha"
+    root.mkdir()
+    pid = client.post("/api/v1/projects", json={"name": "alpha", "root": str(root)}).json()["id"]
+    b = client.post("/api/v1/epics", json={"title": "b"}).json()
+    k = client.post("/api/v1/epics", json={"title": "k"}).json()
+    story = create_story(client, project_id=pid, epic_id=b["id"])
+    create_story(client, project_id=pid, epic_id=k["id"])
+
+    def links(epic_id):
+        with Session(client.app.state.engine) as db:
+            return db.exec(select(EpicProject).where(EpicProject.epic_id == epic_id)).all()
+
+    assert links(b["id"])
+    k_before = [(r.id, r.rank) for r in links(k["id"])]
+    assert k_before
+    assert client.delete(f"/api/v1/epics/{b['id']}").status_code == 204
+    assert links(b["id"]) == []
+    assert [(r.id, r.rank) for r in links(k["id"])] == k_before
+    moved = client.get(f"/api/v1/stories/{story['id']}").json()
+    maint = next(e for e in client.get("/api/v1/epics").json() if e["id"] == moved["epic_id"])
+    assert maint["title"] == "maintenance"
+    assert links(maint["id"])
 
 
 # ---- dependencies ----------------------------------------------------------
@@ -65,7 +189,7 @@ def test_dependency_validation(client):
 
 
 def test_scheduler_skips_blocked_stories(client):
-    a = create_story(client, title="unblock first")
+    a = create_story(client, title="unblock first", kind="info")
     b = create_story(client, title="blocked one", depends_on=[a["id"]])
     client.post(f"/api/v1/stories/{a['id']}/queue")
     client.post(f"/api/v1/stories/{b['id']}/queue")
@@ -74,7 +198,7 @@ def test_scheduler_skips_blocked_stories(client):
     wait_for_status(client, a["id"], "human_review")
     assert client.get(f"/api/v1/stories/{b['id']}").json()["status"] == "queued"
 
-    # finish a (write tools off -> approve completes) -> b becomes eligible
+    # finish a (info story: approve completes) -> b becomes eligible
     client.post(f"/api/v1/stories/{a['id']}/approve", json={"by": "t"})
     b_done = wait_for_status(client, b["id"], "human_review")
     assert b_done["status"] == "human_review"
@@ -121,10 +245,10 @@ def test_failed_dependency_cascades_to_dependents(client, monkeypatch, tmp_path)
         # the cascade to dependents happens right after the prerequisite's
         # failure lands — poll for it instead of asserting immediately (a
         # slow tick could still be mid-cascade)
-        child = wait_for_status(c, b["id"], "failed")
-        grandchild = wait_for_status(c, d["id"], "failed")
+        child = wait_for_status(c, b["id"], "blocked")
+        grandchild = wait_for_status(c, d["id"], "blocked")
         assert "dependency failed: root" in child["error"]
-        assert grandchild["status"] == "failed"  # transitive cascade
+        assert grandchild["status"] == "blocked"  # transitive cascade
         assert c.get(f"/api/v1/stories/{running['id']}").json()["status"] == "backlog"
 
 
@@ -158,8 +282,8 @@ def test_retry_after_infra_failure_reopens_cascade(client, monkeypatch, tmp_path
 
         root_final = wait_for_status(c, root["id"], "failed")
         assert root_final["error"].startswith("infrastructure: ")
-        child = wait_for_status(c, b["id"], "failed")
-        grandchild = wait_for_status(c, d["id"], "failed")
+        child = wait_for_status(c, b["id"], "blocked")
+        grandchild = wait_for_status(c, d["id"], "blocked")
         assert child["error"] == "dependency failed: root"
         assert grandchild["error"] == "dependency failed: child"
 

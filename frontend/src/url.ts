@@ -8,17 +8,17 @@
  * in the node env; the actual history writing lives in App.tsx.
  */
 
-/** The four top-level views; also the set of routable path segments. */
-export type View = "chat" | "board" | "settings" | "projects";
+/** The top-level views; also the set of routable path segments. */
+export type View = "board" | "settings" | "projects";
 
-const VIEWS: readonly View[] = ["chat", "board", "settings", "projects"];
+const VIEWS: readonly View[] = ["board", "settings", "projects"];
 
 /** View used when the path segment is absent or not one of `VIEWS`. */
-const DEFAULT_VIEW: View = "chat";
+const DEFAULT_VIEW: View = "board";
 
 /** Result of `parseLocation`: only present params are set. */
 export interface ParsedLocation {
-  /** Always resolved (never undefined): unknown/absent segment → `chat`. */
+  /** Always resolved (never undefined): unknown/absent segment → `board`. */
   view: View;
   story?: string;
   project?: string;
@@ -29,7 +29,7 @@ export interface ParsedLocation {
  * Parse a location into view + query params.
  *
  * - `/board` → `{ view: "board" }`
- * - `/nope`, `/`, `` → `{ view: "chat" }`
+ * - `/nope`, `/`, `` → `{ view: "board" }`
  * - unknown/empty query params are simply omitted
  */
 export function parseLocation(pathname: string, search: string): ParsedLocation {
@@ -46,7 +46,7 @@ export function parseLocation(pathname: string, search: string): ParsedLocation 
 
 /**
  * Build the URL for a given state. Empty params are omitted, so the plain
- * default view serialises as `/chat` (no query string).
+ * default view serialises as `/board` (no query string).
  */
 export function buildUrl(
   view: View,

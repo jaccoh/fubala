@@ -14,7 +14,7 @@ keeping and nothing it can use against the cluster.
 
 - **Fubala pod** (backend): creates, execs into and deletes worker pods through the Kubernetes API.
 - **Worker pod**: image `$FUBALA_WORKER_IMAGE_REPO` (for example `registry.example.com/fubala/fubala-worker`) (section 5). Runs as uid/gid 10003 under
-  tini. Contains git, node, uv, Python 3.12 and 3.15, libgomp and the claude CLI. No Fubala code.
+  tini. Contains git, node, uv, Python 3.12, 3.14 and 3.15, libgomp and the claude CLI. No Fubala code.
 - **Gitea**: the only source of truth for project code. Workers reach it for dependency fetches only
   where the story needs it; they never push.
 

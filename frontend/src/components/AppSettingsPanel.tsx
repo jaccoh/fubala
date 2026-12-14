@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 
-import { api } from "@/api";
+import { api, type HumanTokenItem } from "@/api";
 import { useStore } from "@/store";
-import type { AppSettings, ModelsResponse, Tier } from "@/types";
+import type { AppSettings, DiskUsage, ModelsResponse, RetentionPreview, Tier } from "@/types";
 
 function NumberField({
   label,
@@ -51,9 +51,141 @@ type WorkerResourceKey =
   | "worker_cpu_request"
   | "worker_cpu_limit"
   | "worker_memory_request"
-  | "worker_memory_limit";
+  | "worker_memory_limit"
+  | "worker_test_memory_cap";
 
 /** A Kubernetes quantity input: commits on blur, shows the API error. */
+function formatBytes(n: number): string {
+  if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(2)} GiB`;
+  if (n >= 1024 ** 2) return `${(n / 1024 ** 2).toFixed(1)} MiB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  return `${n} B`;
+}
+
+/** Retention settings, disk usage per area and the dry-run preview. */
+function RetentionSection({ settings }: { settings: AppSettings }) {
+  const patch = useStore((s) => s.patchAppSettings);
+  const [usage, setUsage] = useState<DiskUsage | null>(null);
+  const [preview, setPreview] = useState<RetentionPreview | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    api.getDiskUsage().then(setUsage).catch((e) => setError(e instanceof Error ? e.message : String(e)));
+  }, []);
+
+  const rows: [string, number | null][] = usage
+    ? [
+        ...Object.entries(usage.repos.roots).map(([root, n]) => [`repo ${root}`, n] as [string, number | null]),
+        ["repos total", usage.repos.total],
+        ["headless transcripts", usage.headless],
+        ["home caches", usage.home_caches],
+        ["database and backups", usage.db_location === "external" ? null : usage.db],
+      ]
+    : [];
+
+  return (
+    <div className="space-y-3 rounded-xl border border-zinc-800/80 bg-zinc-900/40 p-4">
+      <div className="flex items-center justify-between">
+        <h3 className="text-sm font-medium text-zinc-200">Retention</h3>
+        <span className="text-[10px] text-zinc-600">daily sweep of the data volume</span>
+      </div>
+
+      <label className="flex items-center gap-3 text-xs text-zinc-300">
+        <input
+          type="checkbox"
+          checked={settings.retention_enabled}
+          onChange={(e) => patch({ retention_enabled: e.target.checked })}
+          className="accent-emerald-400"
+        />
+        Run the daily sweep
+      </label>
+
+      <div className="flex flex-wrap gap-x-8 gap-y-3">
+        <NumberField
+          label="Worktree days"
+          value={settings.retention_worktree_days}
+          min={1}
+          max={365}
+          hint="done or superseded stories"
+          onCommit={(v) => patch({ retention_worktree_days: v })}
+        />
+        <NumberField
+          label="Headless days"
+          value={settings.retention_headless_days}
+          min={1}
+          max={365}
+          hint="the served transcript stays"
+          onCommit={(v) => patch({ retention_headless_days: v })}
+        />
+        <NumberField
+          label="Cache limit (GiB)"
+          value={settings.retention_cache_limit_gib}
+          min={0.5}
+          max={100}
+          step={0.5}
+          hint="home tool caches"
+          onCommit={(v) => patch({ retention_cache_limit_gib: v })}
+        />
+        <NumberField
+          label="DB backup days"
+          value={settings.retention_db_backup_days}
+          min={1}
+          max={365}
+          hint=".bak-* copies"
+          onCommit={(v) => patch({ retention_db_backup_days: v })}
+        />
+      </div>
+
+      <table className="w-full max-w-xl text-xs text-zinc-300">
+        <tbody>
+          {rows.map(([name, n]) => (
+            <tr key={name} className="border-b border-zinc-800/60">
+              <td className="py-1 font-mono">{name}</td>
+              <td className="py-1 text-right font-mono">{n === null ? "external database" : formatBytes(n)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {!usage && !error && <p className="text-[11px] text-zinc-600">Measuring disk usage...</p>}
+
+      <button
+        type="button"
+        disabled={busy}
+        onClick={async () => {
+          setBusy(true);
+          setError(null);
+          try {
+            setPreview(await api.getRetentionPreview());
+          } catch (e) {
+            setError(e instanceof Error ? e.message : String(e));
+          } finally {
+            setBusy(false);
+          }
+        }}
+        className="rounded-md border border-zinc-700 bg-zinc-800/60 px-2.5 py-1 text-xs text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+      >
+        {busy ? "Working..." : "Preview"}
+      </button>
+      {error && <p className="text-[11px] text-red-400">{error}</p>}
+      {preview && (
+        <div className="space-y-1">
+          <p className="text-[11px] text-zinc-400">
+            {preview.candidates.length} candidates, {formatBytes(preview.total_bytes)} (nothing deleted)
+          </p>
+          <ul className="max-h-64 space-y-1 overflow-y-auto font-mono text-[11px] text-zinc-400">
+            {preview.candidates.map((c) => (
+              <li key={`${c.area}:${c.path}`}>
+                [{c.area}] {c.path} - {formatBytes(c.bytes)} - {c.reason}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function QuantityField({ label, field, hint }: { label: string; field: WorkerResourceKey; hint: string }) {
   const settings = useStore((s) => s.appSettings);
   const patch = useStore((s) => s.patchAppSettings);
@@ -227,24 +359,127 @@ function OptionalNumberField({
   );
 }
 
+function HumanTokensSection() {
+  const [role, setRole] = useState<string | null>(null);
+  const [items, setItems] = useState<HumanTokenItem[]>([]);
+  const [label, setLabel] = useState("");
+  const [fresh, setFresh] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = async () => setItems(await api.listHumanTokens());
+  useEffect(() => {
+    api
+      .whoami()
+      .then(async (w) => {
+        setRole(w.role);
+        if (w.role === "human") await load();
+      })
+      .catch(() => setRole(null));
+  }, []);
+
+  if (role !== "human") return null;
+
+  const run = async (fn: () => Promise<void>) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await fn();
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-3 rounded-xl border border-emerald-900/40 bg-emerald-950/10 p-4">
+      <h3 className="text-sm font-medium text-zinc-200">Human tokens</h3>
+      <table className="w-full text-left text-xs text-zinc-400">
+        <thead className="text-[11px] text-zinc-500 uppercase">
+          <tr>
+            <th>Label</th>
+            <th>Hint</th>
+            <th>Created</th>
+            <th>Revoked</th>
+            <th />
+          </tr>
+        </thead>
+        <tbody>
+          {items.map((t) => (
+            <tr key={t.id}>
+              <td>{t.label}</td>
+              <td className="font-mono">…{t.hint}</td>
+              <td>{t.created_at}</td>
+              <td>{t.revoked_at ?? ""}</td>
+              <td>
+                {!t.revoked_at && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => run(async () => void (await api.revokeHumanToken(t.id)))}
+                    className="rounded-md border border-zinc-700 bg-zinc-800/60 px-2.5 py-1 text-xs text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+                  >
+                    Revoke
+                  </button>
+                )}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <form
+        className="flex items-center gap-2"
+        onSubmit={(e) => {
+          e.preventDefault();
+          const value = label.trim();
+          if (!value || busy) return;
+          void run(async () => {
+            setFresh((await api.issueHumanToken(value)).token);
+            setLabel("");
+          });
+        }}
+      >
+        <input
+          value={label}
+          onChange={(e) => setLabel(e.target.value)}
+          placeholder="Label"
+          className="flex-1 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 outline-none focus:border-zinc-500"
+        />
+        <button
+          type="submit"
+          disabled={busy || label.trim() === ""}
+          className="rounded-md border border-zinc-700 bg-zinc-800/60 px-2.5 py-1 text-xs text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+        >
+          Issue
+        </button>
+      </form>
+      {fresh && (
+        <div className="space-y-2 rounded-lg border border-emerald-700/50 bg-emerald-950/30 p-2.5">
+          <p className="text-[11px] text-emerald-200">
+            Copy it now — it is never shown again.
+          </p>
+          <code className="block overflow-x-auto rounded bg-zinc-950/60 px-2 py-1 font-mono text-[11px] text-emerald-300">
+            {fresh}
+          </code>
+        </div>
+      )}
+      {error && <p className="text-[11px] text-red-400">{error}</p>}
+    </div>
+  );
+}
+
 export function AppSettingsPanel() {
   const settings = useStore((s) => s.appSettings);
   const models = useStore((s) => s.models);
   const providers = useStore((s) => s.providers);
-  const sessions = useStore((s) => s.sessions);
   const stories = useStore((s) => s.stories);
   const patch = useStore((s) => s.patchAppSettings);
   const refreshSettings = useStore((s) => s.refreshSettings);
-  const [chatPrompt, setChatPrompt] = useState("");
-  const [chatDirty, setChatDirty] = useState(false);
   const [freshToken, setFreshToken] = useState<string | null>(null);
   const [tokenBusy, setTokenBusy] = useState(false);
   const [tokenError, setTokenError] = useState<string | null>(null);
-
-  useEffect(() => {
-    setChatPrompt(settings?.chat_system_prompt ?? "");
-    setChatDirty(false);
-  }, [settings?.chat_system_prompt]);
 
   if (!settings) return null;
   const configured = (models as ModelsResponse).providers.filter((p) => p.configured);
@@ -304,14 +539,6 @@ export function AppSettingsPanel() {
             onCommit={(v) => patch({ story_poll_interval: v })}
           />
           <NumberField
-            label="External WIP / project"
-            value={settings.max_external_wip_per_project}
-            min={1}
-            max={16}
-            hint="claimed external stories in progress per project"
-            onCommit={(v) => patch({ max_external_wip_per_project: v })}
-          />
-          <NumberField
             label="Headless timeout (s)"
             value={settings.headless_timeout_seconds}
             min={30}
@@ -346,6 +573,11 @@ export function AppSettingsPanel() {
             label="Worker memory limit"
             field="worker_memory_limit"
             hint="worker pod, applies to the next run (256Mi-32Gi)"
+          />
+          <QuantityField
+            label="Test memory cap"
+            field="worker_test_memory_cap"
+            hint="per test/mutation process in a worker pod; applies to the next exec"
           />
         </div>
 
@@ -567,6 +799,8 @@ export function AppSettingsPanel() {
         </label>
       </div>
 
+      <RetentionSection settings={settings} />
+
       {/* api access */}
       <div className="space-y-3 rounded-xl border border-emerald-900/40 bg-emerald-950/10 p-4">
         <div className="flex items-center justify-between">
@@ -682,6 +916,8 @@ export function AppSettingsPanel() {
         </div>
       </div>
 
+      <HumanTokensSection />
+
       {/* guardrails */}
       <div className="space-y-3 rounded-xl border border-sky-900/40 bg-sky-950/10 p-4">
         <div className="flex items-center justify-between">
@@ -692,15 +928,6 @@ export function AppSettingsPanel() {
         </div>
 
         <div className="flex flex-wrap gap-x-8 gap-y-3">
-          <label className="flex items-center gap-2 text-xs text-zinc-300">
-            <input
-              type="checkbox"
-              checked={settings.chat_tools_enabled}
-              onChange={(e) => patch({ chat_tools_enabled: e.target.checked })}
-              className="accent-sky-400"
-            />
-            tools in chat
-          </label>
           <label className="flex items-center gap-2 text-xs text-zinc-300">
             <input
               type="checkbox"
@@ -736,25 +963,6 @@ export function AppSettingsPanel() {
             hint="empty = gateway default; raise if specs fail with 'spec phase produced no spec'"
             onCommit={(v) => patch({ spec_max_output_tokens: v })}
           />
-          <OptionalNumberField
-            label="Coder output tokens"
-            value={settings.coder_max_output_tokens}
-            min={256}
-            max={131072}
-            step={256}
-            placeholder="default"
-            hint="empty = gateway default; per-round completion budget for the coder"
-            onCommit={(v) => patch({ coder_max_output_tokens: v })}
-          />
-          <NumberField
-            label="Token escalation cap"
-            value={settings.agent_max_output_tokens_cap}
-            min={1024}
-            max={131072}
-            step={1024}
-            hint="ceiling for automatic cap-hit escalations"
-            onCommit={(v) => patch({ agent_max_output_tokens_cap: v })}
-          />
         </div>
 
         <label className="block space-y-1">
@@ -772,44 +980,6 @@ export function AppSettingsPanel() {
             className="w-full max-w-xl rounded-lg border border-zinc-700/70 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-200 placeholder-zinc-600 outline-none focus:border-zinc-500"
           />
         </label>
-      </div>
-
-      {/* chat */}
-      <div className="space-y-2 rounded-xl border border-zinc-800/80 bg-zinc-900/40 p-4">
-        <div className="flex items-center justify-between">
-          <h3 className="text-sm font-medium text-zinc-200">Chat system prompt</h3>
-          {settings.chat_system_prompt && (
-            <span className="rounded-full bg-amber-950/70 px-2 py-0.5 text-[10px] text-amber-300">
-              customized
-            </span>
-          )}
-        </div>
-        <textarea
-          rows={3}
-          value={chatPrompt}
-          placeholder="(none — models answer plainly)"
-          onChange={(e) => {
-            setChatPrompt(e.target.value);
-            setChatDirty(true);
-          }}
-          className="w-full resize-y rounded-lg border border-zinc-700/70 bg-zinc-950 p-3 font-mono text-[11px] text-zinc-300 placeholder-zinc-600 outline-none focus:border-zinc-500"
-        />
-        <div className="flex gap-2">
-          <button
-            disabled={!chatDirty}
-            onClick={() => patch({ chat_system_prompt: chatPrompt })}
-            className="rounded-lg bg-zinc-100 px-3 py-1.5 text-xs font-medium text-zinc-900 transition hover:bg-white disabled:opacity-30"
-          >
-            Save
-          </button>
-          <button
-            disabled={!settings.chat_system_prompt}
-            onClick={() => patch({ chat_system_prompt: "" })}
-            className="rounded-lg px-3 py-1.5 text-xs text-zinc-400 transition hover:text-zinc-200 disabled:opacity-30"
-          >
-            Clear
-          </button>
-        </div>
       </div>
 
       {/* prompts */}
@@ -837,10 +1007,6 @@ export function AppSettingsPanel() {
           <div>
             <dt className="inline">stories: </dt>
             <dd className="inline text-zinc-300">{stories.length}</dd>
-          </div>
-          <div>
-            <dt className="inline">chat sessions: </dt>
-            <dd className="inline text-zinc-300">{sessions.length}</dd>
           </div>
         </dl>
         <p className="mt-2 text-[10px] text-zinc-600">

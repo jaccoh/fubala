@@ -207,11 +207,18 @@ def test_cancel_kills_registered_group(tmp_path):
         runner._running.add(story_id)
         runner._tasks[story_id] = task
         # wait until the verify child is actually spawned and registered
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline and not procs.registered_groups(story_id):
+        # and the shell has written both pids (shell, child) to the pidfile
+        def _pids_written() -> bool:
+            return pidfile.exists() and len(pidfile.read_text().split()) == 2
+
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and not (
+            procs.registered_groups(story_id) and _pids_written()
+        ):
             await asyncio.sleep(0.05)
         groups = procs.registered_groups(story_id)
-        assert groups, "the verify group was never registered"
+        assert groups, "the verify group was never registered within 30s"
+        assert _pids_written(), "the verify shell never wrote both pids within 30s"
         assert await runner.cancel(story_id)
         task.cancel()
         try:
@@ -352,36 +359,6 @@ def test_sweep_interval_env_override(monkeypatch):
 # ---- 5. ToolBox.run_command gets the same treatment ------------------------
 
 
-def test_run_command_timeout_kills_group(tmp_path):
-    """The coder's run_command times out (default cap 180s, args cap 60s) with
-    the SAME group kill, and its backgrounded grandchild dies with it."""
-    from app.agent_tools import ToolBox
-
-    repo = init_repo(tmp_path / "repo3")
-    ws = repo / ".fubala-worktrees" / "s-tool"
-    ws.mkdir(parents=True)
-    pidfile = ws / "pids"
-    box = ToolBox(
-        project_root=str(repo),
-        workspace=str(ws),
-        writable=True,
-        allow_commands=("sh",),
-        story_id="story-toolbox",
-    )
-    # run_command shlex-splits (no shell), so the spawning script goes to `sh -c`
-    command = "sh -c " + _json_string(
-        "sleep 300 & echo $! > " + str(pidfile) + "; sleep 300"
-    )
-    started = time.monotonic()
-    result = box.execute(
-        "run_command", '{"command": ' + _json_string(command) + ', "timeout": 1}'
-    )
-    elapsed = time.monotonic() - started
-    assert "command timed out after 1s" in result
-    assert elapsed < 15
-    grandchild = int(pidfile.read_text().strip())
-    _wait_gone(lambda: _pid_alive(grandchild))
-    assert not procs.registered_groups("story-toolbox")
 
 
 def _json_string(value: str) -> str:
@@ -390,38 +367,6 @@ def _json_string(value: str) -> str:
     return json.dumps(value)
 
 
-def test_run_command_env_is_marked_for_a_story(tmp_path):
-    """The toolbox child env carries the marker + story id (so /proc can find
-    it) while an unattributed toolbox stays unmarked."""
-    from app.agent_tools import ToolBox
-
-    repo = init_repo(tmp_path / "repo4")
-    ws = repo / ".fubala-worktrees" / "s-mark"
-    ws.mkdir(parents=True)
-    box = ToolBox(
-        project_root=str(repo),
-        workspace=str(ws),
-        writable=True,
-        allow_commands=("printenv",),
-        story_id="story-marker",
-    )
-    result = box.execute(
-        "run_command",
-        '{"command": "printenv ' + procs.MARKER + '"}',
-    )
-    assert "exit=0" in result
-    assert "\n1\n" in result, "the marker value must reach the child"
-
-    plain = ToolBox(
-        project_root=str(repo),
-        workspace=str(ws),
-        writable=True,
-        allow_commands=("printenv",),
-    )
-    unmarked = plain.execute(
-        "run_command", '{"command": "printenv ' + procs.MARKER + '"}'
-    )
-    assert "exit=1" in unmarked, "an unattributed toolbox must stay unmarked"
 
 
 # ---- kill primitive edge cases ---------------------------------------------
@@ -609,31 +554,6 @@ def test_verify_reaps_the_escapee(tmp_path, reports, timeout, reason):
     _assert_reported(reports, "story-esc-verify", reason, pid)
 
 
-@pytest.mark.parametrize("timeout,reason", [(30, "round_end"), (1, "timeout")])
-def test_run_command_reaps_the_escapee(tmp_path, reports, timeout, reason):
-    from app.agent_tools import ToolBox
-
-    repo = init_repo(tmp_path / "repo-rc")
-    ws = repo / ".fubala-worktrees" / "esc"
-    ws.mkdir(parents=True)
-    pidfile = ws / "pid"
-    script = ESCAPEE.format(pidfile=pidfile) + ("; sleep 300" if reason == "timeout" else "")
-    box = ToolBox(
-        project_root=str(repo),
-        workspace=str(ws),
-        writable=True,
-        allow_commands=("sh",),
-        story_id="story-esc-tool",
-    )
-    command = "sh -c " + _json_string(script)
-    box.execute(
-        "run_command",
-        '{"command": ' + _json_string(command) + f', "timeout": {timeout}' + "}",
-    )
-    pid = int(pidfile.read_text())
-    _wait_story_gone("story-esc-tool")
-    assert not _pid_alive(pid)
-    _assert_reported(reports, "story-esc-tool", reason, pid)
 
 
 def _escaping_claude(tmp_path: Path, inner_mode: str, pidfile: Path) -> Path:
@@ -788,3 +708,20 @@ def test_sweep_kills_the_leftovers_of_a_finished_run(tmp_path, reports):
         _assert_reported(reports, story, "sweep", escapee)
     finally:
         procs.kill_group(pgid, wait=False, proc=child)
+
+
+def test_kill_group_does_not_wait_out_the_grace_on_a_zombie_leader(monkeypatch):
+    # without /proc, killpg(pgid, 0) still finds the unreaped leader (macOS)
+    monkeypatch.setattr(procs, "_HAS_PROC", False)
+    child, _pgid = procs.popen(["/bin/sh", "-c", "sleep 30"])
+    start = time.monotonic()
+    assert procs.kill_group(child.pid, wait=True, proc=child) is True
+    assert time.monotonic() - start < 3
+
+
+def test_kill_group_sigkills_a_sigterm_ignoring_grandchild_without_proc(monkeypatch):
+    monkeypatch.setattr(procs, "_HAS_PROC", False)
+    child, _pgid = procs.popen(["/bin/sh", "-c", "(trap '' TERM; sleep 30) & sleep 30"])
+    time.sleep(0.3)
+    assert procs.kill_group(child.pid, grace=0.5, wait=True, proc=child) is True
+    assert not procs.group_alive(child.pid)

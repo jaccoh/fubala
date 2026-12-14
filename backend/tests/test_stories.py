@@ -251,7 +251,7 @@ def test_spec_writer_gets_context_files_injected(client, tmp_path, gateway):
 
 
 def test_approve_completes_and_records_approver(client):
-    story = create_story(client)
+    story = create_story(client, kind="info")
     client.post(f"/api/v1/stories/{story['id']}/queue")
     wait_for_status(client, story["id"], "human_review")
 
@@ -778,7 +778,7 @@ def test_dep_waits_through_transient_backoff_and_cascade(monkeypatch, tmp_path):
         gateway.mode = "permanent"
         not_before, attempt = runner._backoff[b["id"]]
         runner._backoff[b["id"]] = (time.monotonic() - 1, attempt)
-        a_final = wait_for_status(c, a["id"], "failed", timeout=30)
+        a_final = wait_for_status(c, a["id"], "blocked", timeout=30)
         assert "dependency failed: prereq B" in a_final["error"]
         b_error = c.get(f"/api/v1/stories/{b['id']}").json()["error"]
         assert "[echo] kaput for good" in b_error
@@ -792,8 +792,8 @@ def test_dep_waits_through_transient_backoff_and_cascade(monkeypatch, tmp_path):
         c.post(f"/api/v1/stories/{a2['id']}/queue")
         wait_for_status(c, b2["id"], "in_progress", timeout=30)
         assert c.post(f"/api/v1/stories/{b2['id']}/cancel").status_code == 200
-        a2_final = wait_for_status(c, a2["id"], "failed", timeout=30)
-        assert "dependency failed" in a2_final["error"]
+        a2_final = wait_for_status(c, a2["id"], "blocked", timeout=30)
+        assert a2_final["error"] == "dependency cancelled: prereq B2"
 
 
 # ---- retry/requeue re-opens cascade-failed dependents ----------------------
@@ -830,9 +830,12 @@ def _reopen_client(monkeypatch, tmp_path, name: str, gateway):
 
 
 def _fail_root_by_cancel(client, root_id: str) -> dict:
-    """Queue the root, let the runner pick it up, cancel it: the root fails
-    with 'cancelled by ...' and the cascade fires (same _fail path as any
-    other failure)."""
+    """Queue the root, let the runner pick it up, cancel it. The cascade is
+    forced to the plain 'failed' kind: a real cancel cascades the
+    never-auto-resumed 'cancelled' kind (test_failed_lane covers that)."""
+    runner = client.app.state.story_runner
+    cascade = runner._cascade_failure
+    runner._cascade_failure = lambda sid, error, kind="failed": cascade(sid, error, kind="failed")
     client.post(f"/api/v1/stories/{root_id}/queue")
     wait_for_status(client, root_id, "in_progress")
     assert client.post(f"/api/v1/stories/{root_id}/cancel", json={"by": "op"}).status_code == 200
@@ -866,9 +869,21 @@ def test_retry_reopens_cascade_dependents(monkeypatch, tmp_path):
             d["id"]: ("backlog", "dependency failed: c"),
         }
         for sid, (old, error) in expect.items():
-            failed = wait_for_status(client, sid, "failed")
+            failed = wait_for_status(client, sid, "blocked")
             assert failed["error"] == error
             assert old in ("queued", "backlog")  # chain built as documented
+        # the failing story itself stays failed; events name the direct parent
+        assert client.get(f"/api/v1/stories/{root['id']}").json()["status"] == "failed"
+        parents = {b["id"]: root["id"], c["id"]: b["id"], d["id"]: c["id"]}
+        for sid, parent in parents.items():
+            events = client.get(f"/api/v1/stories/{sid}").json()["events"]
+            data = [
+                json.loads(e["data"])
+                for e in events
+                if e["kind"] == "status" and '"blocked"' in e["data"]
+            ]
+            assert data and data[-1]["blocked_on"] == parent
+            assert data[-1]["block_kind"] == "failed"
 
         # scheduler HARD-off: the assertions below must not race a fresh run
         client.portal.call(client.app.state.story_runner.stop)
@@ -903,6 +918,23 @@ def test_retry_reopens_cascade_dependents(monkeypatch, tmp_path):
         client.__exit__(None, None, None)
 
 
+def test_blocked_story_is_never_picked_up(monkeypatch, tmp_path):
+    """A blocked dependent stays blocked while the runner is active."""
+    client = _reopen_client(monkeypatch, tmp_path, "blocked-pickup.db", _HangGateway())
+    try:
+        root = create_story(client, title="root")
+        dep = create_story(client, title="dep", depends_on=[root["id"]])
+        client.post(f"/api/v1/stories/{dep['id']}/queue")
+        _fail_root_by_cancel(client, root["id"])
+        wait_for_status(client, dep["id"], "blocked")
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            assert client.get(f"/api/v1/stories/{dep['id']}").json()["status"] == "blocked"
+            time.sleep(0.05)
+    finally:
+        client.__exit__(None, None, None)
+
+
 def test_requeue_reopens_cascade_dependents(monkeypatch, tmp_path):
     """Same chain, recovered through POST /queue on the failed root instead
     of POST /retry — the second call site of the same helper."""
@@ -916,7 +948,7 @@ def test_requeue_reopens_cascade_dependents(monkeypatch, tmp_path):
 
         _fail_root_by_cancel(client, root["id"])
         for sid in (b["id"], c["id"], d["id"]):
-            wait_for_status(client, sid, "failed")
+            wait_for_status(client, sid, "blocked")
 
         client.portal.call(client.app.state.story_runner.stop)
 
@@ -952,14 +984,22 @@ def test_patched_dependent_stays_failed_plain_note_restored(
 
         _fail_root_by_cancel(client, root["id"])
         for story in (edited, noted, sibling):
-            failed = wait_for_status(client, story["id"], "failed")
+            failed = wait_for_status(client, story["id"], "blocked")
             assert failed["error"] == "dependency failed: root"
 
         # an operator edits one dependent, leaves a plain note on another
-        patched = client.patch(
-            f"/api/v1/stories/{edited['id']}", json={"title": "edited harder"}
-        )
-        assert patched.status_code == 200
+        # (PATCH refuses blocked stories, so the edit marker is written directly)
+        from sqlmodel import Session
+
+        from app.models import Story
+        from app.runner import record_event
+
+        with Session(client.app.state.engine) as db:
+            row = db.get(Story, edited["id"])
+            row.title = "edited harder"
+            db.add(row)
+            record_event(db, edited["id"], "note", {"edited": True})
+            db.commit()
         assert (
             client.post(
                 f"/api/v1/stories/{noted['id']}/notes", json={"body": "watching"}
@@ -971,7 +1011,7 @@ def test_patched_dependent_stays_failed_plain_note_restored(
         client.post(f"/api/v1/stories/{root['id']}/retry", json={"stage": "queued"})
 
         stayed = client.get(f"/api/v1/stories/{edited['id']}").json()
-        assert stayed["status"] == "failed"
+        assert stayed["status"] == "blocked"
         assert stayed["error"] == "dependency failed: root"
         assert stayed["title"] == "edited harder"
         assert not any("re-opened" in t for t in _note_texts(stayed))
@@ -996,7 +1036,7 @@ def test_two_parents_restore_only_when_both_retried(monkeypatch, tmp_path):
         d = create_story(client, title="d", depends_on=[a["id"], b["id"]])
 
         _fail_root_by_cancel(client, a["id"])
-        failed = wait_for_status(client, d["id"], "failed")
+        failed = wait_for_status(client, d["id"], "blocked")
         assert failed["error"] == "dependency failed: parent A"
         _fail_root_by_cancel(client, b["id"])
         # d already failed: the second cascade must not touch (or rename) it
@@ -1008,7 +1048,7 @@ def test_two_parents_restore_only_when_both_retried(monkeypatch, tmp_path):
 
         client.post(f"/api/v1/stories/{a['id']}/retry", json={"stage": "queued"})
         still = client.get(f"/api/v1/stories/{d['id']}").json()
-        assert still["status"] == "failed"
+        assert still["status"] == "blocked"
         assert still["error"] == "dependency failed: parent A"
 
         client.post(f"/api/v1/stories/{b['id']}/retry", json={"stage": "queued"})
@@ -1055,101 +1095,6 @@ def test_cascade_from_unexpected_source_status_left_failed(monkeypatch, tmp_path
         assert not any("re-opened" in t for t in _note_texts(stayed))
     finally:
         client.__exit__(None, None, None)
-
-
-
-def test_transient_error_requeues_coder_stage(tmp_path, monkeypatch):
-    import subprocess
-
-    from fastapi.testclient import TestClient
-
-    from app.main import create_app
-    from app.providers import Delta, GatewayError, ToolCall
-
-    def init_repo() -> str:
-        repo = tmp_path / "project"
-        repo.mkdir()
-        (repo / "README.md").write_text("# demo\n")
-        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-        subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
-        subprocess.run(
-            ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"],
-            cwd=repo,
-            check=True,
-        )
-        return str(repo)
-
-    class CoderFlakyGateway:
-        def __init__(self):
-            self.calls = 0
-
-        async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
-            self.calls += 1
-            if self.calls == 1:  # spec
-                yield Delta(text=MINIMAL_SPEC)
-            elif self.calls == 2:  # ai review of the spec
-                yield Delta(text="fine\n\nVERDICT: APPROVED")
-            elif self.calls == 3:  # coder attempt 1: connection dies mid-run
-                raise GatewayError("APIConnectionError: connection timed out")
-            elif self.calls == 4:  # coder retry actually writes
-                assert any(t["function"]["name"] == "write_file" for t in tools or [])
-                yield ToolCall(
-                    id="w1",
-                    name="write_file",
-                    arguments=json.dumps(
-                        {"path": "feature.py", "content": "VALUE = 'x'\n"}
-                    ),
-                )
-            elif self.calls == 5:  # coder final text
-                yield Delta(text="wrote feature.py")
-            elif self.calls == 6:  # code review
-                yield Delta(text="diff matches spec\n\nVERDICT: APPROVED")
-
-    monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "transient-coder.db"))
-    gateway = CoderFlakyGateway()
-    app = create_app(gateway=gateway)
-    _fast_backoff(monkeypatch)
-    with TestClient(app) as c:
-        c.patch(
-            "/api/v1/settings",
-            json={
-                "story_poll_interval": 0.05,
-                "project_root": init_repo(),
-                "write_tools_enabled": True,
-                "max_tool_calls": 8,
-            },
-        )
-        story = create_story(c)
-        c.post(f"/api/v1/stories/{story['id']}/queue")
-        wait_for_status(c, story["id"], "human_review", timeout=30)
-
-        # approve the spec -> executing; the coder call dies transiently
-        approved = c.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"}).json()
-        assert approved["status"] == "executing"
-
-        # requeued from executing, never failed, then finishes the coder run
-        deadline = time.time() + 30
-        requeued = False
-        while time.time() < deadline and not requeued:
-            s = c.get(f"/api/v1/stories/{story['id']}").json()
-            assert s["status"] != "failed", s.get("error")
-            if gateway.calls >= 3 and s["status"] == "queued":
-                requeued = True
-            time.sleep(0.05)
-        assert requeued, "transient coder error never requeued the story"
-
-        final = wait_for_status(c, story["id"], "human_review", timeout=30)
-        assert final["base_ref"]
-
-        # the requeue is recorded as a status event carrying a note
-        requeue_events = [
-            json.loads(e["data"])
-            for e in final["events"]
-            if "provider error; retry in ~" in e["data"] and "(attempt 1)" in e["data"]
-        ]
-        assert requeue_events, "expected a transient-error requeue note event"
-        assert requeue_events[0]["from"] == "executing"
-        assert requeue_events[0]["to"] == "queued"
 
 
 # ---- story notes (append-only work log) ---------------------------------
@@ -1209,7 +1154,7 @@ def test_story_notes_secret_redaction(client):
 
 
 def test_story_note_on_done_story_allowed(client, gateway):
-    story = create_story(client)
+    story = create_story(client, kind="info")
     client.post(f"/api/v1/stories/{story['id']}/queue")
     wait_for_status(client, story["id"], "human_review")
     client.patch("/api/v1/settings", json={"write_tools_enabled": False})
@@ -1292,7 +1237,8 @@ def test_500_with_rate_limit_prose_is_server_error_and_capped(monkeypatch, tmp_p
 
     def err():
         return GatewayError(
-            "[zai] InternalServerError: rate limit mentioned in prose, key sk-abcdefghijklmnopqrstuvwxyz123456 "
+            "[zai] InternalServerError: rate limit mentioned in prose, "
+            "key sk-abcdefghijklmnopqrstuvwxyz123456 "
             + "x" * 900,
             http_status=500,
             error_type="InternalServerError",
@@ -1358,10 +1304,322 @@ def test_string_only_error_still_requeues_as_legacy():
     from app.providers import GatewayError
     from app.runner import classify_provider_error
 
-    assert classify_provider_error(GatewayError("[zai] RateLimitError: 1302 rate limit")) == "rate_limit"
+    assert (
+        classify_provider_error(GatewayError("[zai] RateLimitError: 1302 rate limit"))
+        == "rate_limit"
+    )
     assert classify_provider_error(GatewayError("[zai] error 429 too many")) == "rate_limit"
     assert classify_provider_error(GatewayError("got 14290 items")) == "hard"
-    assert classify_provider_error(GatewayError("[zai] InternalServerError: boom")) == "server_error"
+    assert (
+        classify_provider_error(GatewayError("[zai] InternalServerError: boom")) == "server_error"
+    )
     assert classify_provider_error(GatewayError("[zai] MidStreamFallbackError: x")) == "timeout"
     assert classify_provider_error(GatewayError("[zai] AuthenticationError: 401")) == "infra"
     assert classify_provider_error(GatewayError("[x] prompt is too long")) == "context_too_large"
+
+
+def _mk_project(client, tmp_path, name):
+    root = tmp_path / name
+    root.mkdir()
+    res = client.post("/api/v1/projects", json={"name": name, "root": str(root)})
+    assert res.status_code in (200, 201), res.text
+    return res.json()["id"]
+
+
+def test_create_story_project_alias(client, tmp_path):
+    pid = _mk_project(client, tmp_path, "alpha")
+    for ref in (pid, pid[:8], "alpha"):
+        assert create_story(client, project=ref)["project_id"] == pid
+    assert create_story(client, project_id=pid)["project_id"] == pid
+    assert create_story(client, project_id=pid, execution_override="internal")["project_id"] == pid
+
+
+def test_create_story_project_alias_errors(client, tmp_path):
+    pid = _mk_project(client, tmp_path, "alpha")
+    res = client.post("/api/v1/stories", json={"title": "t", "project": "nope"})
+    assert res.status_code == 422
+    res = client.post("/api/v1/stories", json={"title": "t", "projekt": pid})
+    assert res.status_code == 422
+    assert "projekt" in json.dumps(res.json()["detail"])
+    res = client.post("/api/v1/stories", json={"title": "t", "project": pid, "project_id": pid})
+    assert res.status_code == 422
+
+
+def test_patch_story_unknown_field_rejected(client):
+    story = create_story(client)
+    res = client.patch(f"/api/v1/stories/{story['id']}", json={"bogus": 1})
+    assert res.status_code == 422
+    assert "bogus" in json.dumps(res.json()["detail"])
+
+
+def test_mcp_create_story_all_optional_args(client, tmp_path):
+    import asyncio
+
+    from app import mcp_tools
+
+    pid = _mk_project(client, tmp_path, "alpha")
+    dep = create_story(client)
+    epic = client.post("/api/v1/epics", json={"title": "e"})
+    kwargs = {}
+    if epic.status_code in (200, 201):
+        kwargs["epic_id"] = epic.json()["id"]
+    out = json.loads(asyncio.run(mcp_tools.create_story(
+        title="t", filed_by="bob", status="backlog", description="d", acceptance="a",
+        model="echo/dev", execution="internal", kind="code", depends_on=[dep["id"]], project=pid,
+        gate_spec="human", gate_code="human", priority="urgent",
+        refs=[f"story:{dep['id']}"], raw=True, **kwargs,
+    )))
+    assert out["project_id"] == pid
+    assert out["model"] == "echo/dev"
+
+
+def test_prep_create_child_still_works(client, tmp_path):
+    from sqlmodel import Session
+
+    from app import prep_children
+    from app.models import Story
+
+    pid = _mk_project(client, tmp_path, "alpha")
+    epic = client.post("/api/v1/epics", json={"title": "e"})
+    epic_id = epic.json()["id"] if epic.status_code in (200, 201) else None
+    body = {"kind": "prep", "project_id": pid}
+    if epic_id:
+        body["epic_id"] = epic_id
+    prep = create_story(client, **body)
+    engine = client.app.state.engine
+    child_id, err = prep_children.create_child(
+        engine, prep["id"], {"title": "child", "description": "d", "depends_on": [prep["id"]]}
+    )
+    assert err is None
+    with Session(engine) as db:
+        child = db.get(Story, child_id)
+        assert child.project_id == pid
+        assert child.epic_id == epic_id
+        assert json.loads(child.depends_on) == [prep["id"]]
+
+
+def test_mcp_update_story_all_fields(client):
+    import asyncio
+
+    from app import mcp_tools
+
+    story = create_story(client)
+    out = asyncio.run(mcp_tools.update_story(
+        story_id=story["id"], title="n", description="d", acceptance="a",
+        gate_spec="auto", gate_code="human", priority="urgent", raw=True,
+    ))
+    assert "failed" not in out
+    assert json.loads(out)["title"] == "n"
+
+
+def test_queued_story_waits_for_unapproved_ref_then_runs(client):
+    c = client
+    c.patch("/api/v1/settings", json={"story_poll_interval": 0.05})
+    target = create_story(c, title="ref target")
+    waiter = create_story(c, title="ref waiter", refs=[f"story:{target['id']}"])
+    assert c.post(f"/api/v1/stories/{waiter['id']}/queue").status_code == 200
+    time.sleep(1.0)
+    got = c.get(f"/api/v1/stories/{waiter['id']}").json()
+    assert got["status"] == "queued" and not got["error"], got
+    waits = [n for n in got["notes"] if n["body"].startswith("waiting for ref ")]
+    assert len(waits) == 1, got["notes"]
+
+    from sqlmodel import Session
+
+    from app.models import Story
+
+    with Session(c.app.state.engine) as db:
+        t = db.get(Story, target["id"])
+        t.status, t.spec = "done", "## Goal\ndesign"
+        db.add(t)
+        db.commit()
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        if c.get(f"/api/v1/stories/{waiter['id']}").json()["status"] != "queued":
+            break
+        time.sleep(0.05)
+    else:
+        pytest.fail("story was never picked up once the ref spec was approved")
+
+
+def test_require_epic_is_ignored_with_a_deprecation(client, tmp_path):
+    pid = _mk_project(client, tmp_path, "alpha")
+    assert "require_epic" not in client.get("/api/v1/projects").json()[0]
+    res = client.patch(f"/api/v1/projects/{pid}", json={"require_epic": True})
+    assert res.status_code == 200, res.text
+    assert "require_epic" not in res.json()
+    assert any("require_epic" in d for d in res.json()["deprecations"])
+    res = client.post(
+        "/api/v1/projects",
+        json={"name": "beta", "root": str(tmp_path), "require_epic": True},
+    )
+    assert res.status_code in (200, 201), res.text
+    assert "require_epic" not in res.json()
+    assert any("require_epic" in d for d in res.json()["deprecations"])
+    for kind in ("code", "prep"):
+        story = create_story(client, project_id=pid, kind=kind)
+        assert story["epic_id"] is not None
+
+def test_create_defaults_to_maintenance_epic(client, tmp_path):
+    from sqlmodel import Session, select
+
+    from app.models import Epic, EpicProject
+
+    pid = _mk_project(client, tmp_path, "alpha")
+    a = create_story(client, project_id=pid)
+    assert a["epic_title"] == "maintenance" and a["epic_defaulted"] is True
+    b = create_story(client, project_id=pid)
+    assert b["epic_id"] == a["epic_id"]
+    with Session(client.app.state.engine) as db:
+        epics = db.exec(select(Epic).where(Epic.is_maintenance == True)).all()  # noqa: E712
+        assert [e.id for e in epics] == [a["epic_id"]]
+        assert (epics[0].status, epics[0].state) == ("open", "active")
+        links = db.exec(select(EpicProject).where(EpicProject.epic_id == a["epic_id"])).all()
+        assert [(link.project_id, link.rank) for link in links] == [(pid, None)]
+    epic_id = client.post("/api/v1/epics", json={"title": "e"}).json()["id"]
+    c = create_story(client, project_id=pid, epic_id=epic_id)
+    assert c["epic_id"] == epic_id and c["epic_defaulted"] is False and c["epic_title"] == "e"
+
+
+def test_create_with_foreign_epic_links_at_last_rank(client, tmp_path):
+    from sqlmodel import Session, select
+
+    from app.models import EpicProject
+
+    alpha = _mk_project(client, tmp_path, "alpha")
+    beta = _mk_project(client, tmp_path, "beta")
+    first = client.post("/api/v1/epics", json={"title": "e1", "projects": [alpha]}).json()["id"]
+    second = client.post("/api/v1/epics", json={"title": "e2", "projects": [alpha]}).json()["id"]
+    create_story(client, project_id=alpha, epic_id=first)
+    create_story(client, project_id=alpha, epic_id=second)
+    create_story(client, project_id=beta, epic_id=first)
+    with Session(client.app.state.engine) as db:
+        ranks = {
+            (link.epic_id, link.project_id): link.rank
+            for link in db.exec(select(EpicProject)).all()
+        }
+    assert ranks[(first, alpha)] == 1
+    assert ranks[(second, alpha)] == 2
+    assert ranks[(first, beta)] == 1
+
+
+def test_one_model_limit_requeues_and_holds_only_that_model(tmp_path, monkeypatch):
+    """"You've reached your Fable limit" in ai_review: the story is requeued
+    (not failed, no fix round), only that model is held, a story on another
+    model of the same provider is picked up meanwhile, and the held story is
+    picked up again once the hold is cleared."""
+    import asyncio
+
+    from sqlmodel import Session, select
+    from test_slots import SlotGateway, make_runner, status_of
+
+    from app.models import Story, StoryEvent, StoryStatus
+    from app.providers import claude_code as cc
+
+    fable, opus = "claude-max/claude-fable-5-1", "claude-max/claude-opus-5-5"
+    runner = make_runner(tmp_path, SlotGateway(), spec_model="", review_model="")
+    with Session(runner.engine) as db:
+        held = Story(title="held", status=StoryStatus.AI_REVIEW, model=fable, spec=MINIMAL_SPEC)
+        other = Story(title="other", status=StoryStatus.QUEUED, model=opus)
+        db.add(held)
+        db.add(other)
+        db.commit()
+        held_id, other_id = held.id, other.id
+
+    error = cc._fail(
+        "claude-max",
+        "You've reached your Fable limit. Switch to another model to continue.",
+        "tok",
+        model=fable,
+    )
+    runner._handle_gateway_error(held_id, error)
+    assert status_of(runner, held_id) == StoryStatus.QUEUED
+    with Session(runner.engine) as db:
+        events = db.exec(select(StoryEvent).where(StoryEvent.story_id == held_id)).all()
+    assert not [e for e in events if e.kind == "round"]
+    status = json.loads([e for e in events if e.kind == "status"][-1].data)
+    assert status["provider_requeue"] is True and status["to"] == StoryStatus.QUEUED
+    assert "provider rate limit" in status["note"]
+    (hold,) = runner.provider_holds()
+    assert (hold["provider_id"], hold["model"]) == ("claude-max", "claude-fable-5-1")
+    assert set(runner._provider_holds) == {fable}
+
+    monkeypatch.setattr(runner.registry, "resolve_usable", lambda _m: (None, None))
+    launched: list[str] = []
+    monkeypatch.setattr(runner, "_launch", lambda payload, _coder: launched.append(payload["id"]))
+    runner._next_proc_sweep = float("inf")
+    runner._backoff.clear()  # the requeue backoff has passed
+
+    asyncio.run(runner._tick(1))
+    assert launched == [other_id]
+    assert status_of(runner, held_id) == StoryStatus.QUEUED
+    with Session(runner.engine) as db:
+        assert db.get(Story, held_id).error.startswith(f"model {fable} limited until ")
+
+    assert runner.clear_provider_hold("claude-max") is True
+    asyncio.run(runner._tick(1))
+    assert held_id in launched
+    assert status_of(runner, held_id) == StoryStatus.IN_PROGRESS
+
+
+def test_unqueue_parks_story_at_spec_gate(tmp_path, monkeypatch, gateway):
+    monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "park.db"))
+    from fastapi.testclient import TestClient
+    from sqlmodel import Session, select
+    from test_my_work import _get, _seed
+
+    from app.main import create_app
+    from app.models import Story, StoryNote, StoryStatus
+
+    with TestClient(create_app(gateway=gateway)) as client:
+        client.portal.call(client.app.state.story_runner.stop)
+        _seed(
+            client,
+            [
+                ("p1", "pa", StoryStatus.HUMAN_REVIEW, {"spec": "SPEC"}),
+                ("p2", "pa", StoryStatus.HUMAN_REVIEW, {"spec": "SPEC"}),
+                ("x1", "pa", StoryStatus.HUMAN_REVIEW, {"spec": "SPEC", "base_ref": "abc"}),
+            ],
+            projects=(("pa", "X"),),
+        )
+        base = "/api/v1/stories"
+        def listed():
+            items = _get(client, "X").json()["items"]
+            return [i["story_id"] for i in items if i["kind"] == "gate"]
+
+        assert "p1" in listed()
+
+        # no or blank reason -> 400, status unchanged
+        assert client.post(f"{base}/p1/unqueue").status_code == 400
+        assert client.post(f"{base}/p1/unqueue", json={"reason": "  "}).status_code == 400
+        assert client.get(f"{base}/p1").json()["status"] == "human_review"
+
+        res = client.post(f"{base}/p1/unqueue", json={"reason": "direction changed", "by": "me"})
+        assert res.status_code == 200
+        assert res.json()["status"] == "backlog"
+        assert res.json()["spec"] == "SPEC"
+        with Session(client.app.state.engine) as db:
+            assert db.get(Story, "p1").spec == "SPEC"
+        with Session(client.app.state.engine) as db:
+            notes = db.exec(select(StoryNote).where(StoryNote.story_id == "p1")).all()
+        assert [(n.author, n.body) for n in notes] == [
+            ("me", "Parked at spec gate: direction changed")
+        ]
+        assert "p1" not in listed()
+        assert client.post(f"{base}/p1/queue").status_code == 200
+
+        # second route back: retry at the gate keeps the spec
+        client.post(f"{base}/p2/unqueue", json={"reason": "later"})
+        res = client.post(f"{base}/p2/retry", json={"stage": "human_review"})
+        assert res.status_code == 200
+        assert res.json()["status"] == "human_review"
+        assert res.json()["spec"] == "SPEC"
+
+        # code gate (executed) is refused
+        res = client.post(f"{base}/x1/unqueue", json={"reason": "nope"})
+        assert res.status_code == 409
+        assert client.get(f"{base}/x1").json()["status"] == "human_review"
+
+        # ai_review is refused
+        _set_status(client, "x1", "ai_review")
+        assert client.post(f"{base}/x1/unqueue", json={"reason": "nope"}).status_code == 409

@@ -16,7 +16,7 @@ export function StoryHeader({
       <div className="min-w-0">
         <h2 className="truncate text-base font-semibold text-zinc-100">{live.title}</h2>
         <p className="mt-1 font-mono text-[11px] text-zinc-500">
-          {live.model ?? `auto:${live.skill ?? "medium"}`} · {live.status}
+          {live.model ?? "default"} · {live.status}
           {live.execution === "external" &&
             ` · external${live.claimed_by ? ` · claimed by ${live.claimed_by}` : ""}`}
           {live.execution === "headless" && " · headless (Claude Code CLI)"}

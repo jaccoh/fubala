@@ -8,10 +8,10 @@ to re-arm the watch. Kept here, in its own file, so the behaviour stays pinned.
 """
 
 from fastapi.testclient import TestClient
+from headless_helpers import use_script_fake
 
 from app import runner as runner_module
 from app.main import create_app
-
 from tests.test_delivery_push import (
     ScriptedGW,
     _fake_gitea,
@@ -33,15 +33,18 @@ def test_approve_at_gate_with_open_pr_relands_without_pushing(tmp_path, monkeypa
     # with a merge conflict, which is exactly the state under test
     server = _fake_gitea(pulls={7: {"merged": False, "mergeable": False, "state": "open"}})
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "reland.db"))
+    monkeypatch.setattr("app.runner.MAX_CONFLICT_ROUNDS", 0)  # pin the gate bounce
     # sweep Gitea every tick; the conflict DWELL still applies (2s), so the
     # bounce-back is the real, patient verdict rather than a fast-poll fluke
     monkeypatch.setattr(runner_module, "LAND_POLL_MIN_INTERVAL", 0.0)
     try:
+        use_script_fake(tmp_path, monkeypatch, ScriptedGW())
         with TestClient(create_app(gateway=ScriptedGW())) as client:
             client.patch(
                 "/api/v1/settings",
                 json={
                     "story_poll_interval": 0.05,
+                    "default_model": "echo/dev",
                     "project_root": repo,
                     "write_tools_enabled": True,
                 },
@@ -60,7 +63,7 @@ def test_approve_at_gate_with_open_pr_relands_without_pushing(tmp_path, monkeypa
             ).json()
             story = client.post(
                 "/api/v1/stories",
-                json={"title": "feature", "project_id": project["id"]},
+                json={"title": "feature", "execution": "headless", "project_id": project["id"]},
             ).json()
             sid = story["id"]
             client.post(f"/api/v1/stories/{sid}/queue")
@@ -124,11 +127,13 @@ def test_retry_stage_landing_resumes_a_failed_story_with_a_pr(tmp_path, monkeypa
     db_path = tmp_path / "reland-retry.db"
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(db_path))
     try:
+        use_script_fake(tmp_path, monkeypatch, ScriptedGW())
         with TestClient(create_app(gateway=ScriptedGW())) as client:
             client.patch(
                 "/api/v1/settings",
                 json={
                     "story_poll_interval": 0.05,
+                    "default_model": "echo/dev",
                     "project_root": repo,
                     "write_tools_enabled": True,
                 },
@@ -147,7 +152,7 @@ def test_retry_stage_landing_resumes_a_failed_story_with_a_pr(tmp_path, monkeypa
             ).json()
             story = client.post(
                 "/api/v1/stories",
-                json={"title": "feature", "project_id": project["id"]},
+                json={"title": "feature", "execution": "headless", "project_id": project["id"]},
             ).json()
             sid = story["id"]
 
@@ -165,11 +170,13 @@ def test_retry_stage_landing_resumes_a_failed_story_with_a_pr(tmp_path, monkeypa
             # without a pull request the same call must refuse first
             bare = tmp_path / "bare.db"
             monkeypatch.setenv("FUBALA_DATABASE_PATH", str(bare))
+            use_script_fake(tmp_path, monkeypatch, ScriptedGW())
             with TestClient(create_app(gateway=ScriptedGW())) as client2:
                 client2.patch(
                     "/api/v1/settings",
                     json={
                         "story_poll_interval": 0.05,
+                        "default_model": "echo/dev",
                         "project_root": repo,
                         "write_tools_enabled": True,
                     },
@@ -188,7 +195,11 @@ def test_retry_stage_landing_resumes_a_failed_story_with_a_pr(tmp_path, monkeypa
                 ).json()
                 story2 = client2.post(
                     "/api/v1/stories",
-                    json={"title": "feature", "project_id": project2["id"]},
+                    json={
+                        "title": "feature",
+                        "execution": "headless",
+                        "project_id": project2["id"],
+                    },
                 ).json()
                 sid2 = story2["id"]
                 _force_story_row(bare, story_id=sid2, status="failed")
@@ -236,18 +247,21 @@ def test_approve_of_a_main_moved_gate_story_updates_the_branch_and_lands(
     )
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "moved.db"))
     try:
+        use_script_fake(tmp_path, monkeypatch, ScriptedGW())
         with TestClient(create_app(gateway=ScriptedGW())) as client:
             client.patch(
                 "/api/v1/settings",
                 json={
                     "story_poll_interval": 0.05,
+                    "default_model": "echo/dev",
                     "project_root": repo,
                     "write_tools_enabled": True,
                 },
             )
             pid = _push_project(client, repo, server, token_file)
             sid = client.post(
-                "/api/v1/stories", json={"title": "feature", "project_id": pid}
+                "/api/v1/stories",
+                json={"title": "feature", "execution": "headless", "project_id": pid},
             ).json()["id"]
             _force_story_row(
                 str(tmp_path / "moved.db"),

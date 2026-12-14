@@ -1,10 +1,11 @@
 """Database models (SQLModel + SQLite)."""
 
-import hashlib
-from datetime import UTC, datetime
+from collections.abc import Mapping
+from datetime import UTC, date, datetime
 from uuid import uuid4
 
-from sqlalchemy import UniqueConstraint
+from sqlalchemy import Index, UniqueConstraint, event, text
+from sqlalchemy import inspect as sa_inspect
 from sqlmodel import Field, SQLModel
 
 
@@ -14,33 +15,6 @@ def utcnow() -> datetime:
 
 def new_id() -> str:
     return uuid4().hex
-
-
-class ChatSession(SQLModel, table=True):
-    __tablename__ = "chat_sessions"
-
-    id: str = Field(default_factory=new_id, primary_key=True, description="Hex uuid")
-    title: str = Field(default="New chat")
-    model: str = Field(description="Canonical model id: provider/model")
-    project_id: str | None = Field(default=None, index=True)
-    created_at: datetime = Field(default_factory=utcnow)
-    updated_at: datetime = Field(default_factory=utcnow)
-
-
-class ChatMessage(SQLModel, table=True):
-    __tablename__ = "chat_messages"
-
-    id: int | None = Field(default=None, primary_key=True)
-    session_id: str = Field(foreign_key="chat_sessions.id", index=True)
-    role: str = Field(description="user | assistant")
-    content: str
-    model: str | None = Field(default=None, description="Model that produced this message")
-    prompt_tokens: int | None = None
-    completion_tokens: int | None = None
-    finish_reason: str | None = Field(
-        default=None, description="null when complete; 'error' | 'stopped' otherwise"
-    )
-    created_at: datetime = Field(default_factory=utcnow)
 
 
 class StoryStatus:
@@ -63,15 +37,25 @@ class StoryStatus:
     LANDING = "landing"
     DONE = "done"
     FAILED = "failed"
+    # parked by a failed dependency, never picked up
+    BLOCKED = "blocked"
     # operator-owned terminal state: this story's work was made irrelevant by
     # another one (a duplicate, a hand-landed fix, an abandoned direction).
     # Kept OUT of the failed lane and every pickup/retry set — it exists so
     # the failed lane holds only actionable failures.
     SUPERSEDED = "superseded"
+    # Made by intake; waits for the project coordinator to accept it.
+    UNREFINED = "unrefined"
+    # Parked proposal: only a human releases (-> backlog) or declines
+    # (-> superseded). In NO pickup, retry, resume or claim set.
+    PROPOSED = "proposed"
+    # Parked with a reason and a UTC end date; the scheduler sweep moves it to
+    # wait_then when the date passes. In NO pickup, retry, resume or claim set.
+    WAITING = "waiting"
 
     ALL = (
         BACKLOG, QUEUED, IN_PROGRESS, AI_REVIEW, HUMAN_REVIEW, EXECUTING,
-        LANDING, DONE, FAILED, SUPERSEDED,
+        LANDING, DONE, FAILED, BLOCKED, SUPERSEDED, UNREFINED, PROPOSED, WAITING,
     )
 
 
@@ -90,9 +74,11 @@ class StoryExecution:
     # owned by the server runner (the scheduler still picks it up).
     HEADLESS = "headless"
     ALL = (INTERNAL, EXTERNAL, HEADLESS)
+    # what clients may set; EXTERNAL stays only for rows already stored
+    SETTABLE = (INTERNAL, HEADLESS)
 
 
-def effective_execution(story: "Story", project_executor: str | None) -> str:
+def effective_execution(story: Story, project_executor: str | None) -> str:
     """Resolve who runs a story: the story's explicit override wins, else the
     project's executor, else internal.
 
@@ -107,28 +93,21 @@ def effective_execution(story: "Story", project_executor: str | None) -> str:
     return project_executor or StoryExecution.INTERNAL
 
 
-def headless_assignment(story_id: str, share: float) -> bool:
-    """Deterministic A/B: does this story id land in the headless bucket?
-
-    `int(sha256(story_id), 16) % 1000 / 1000 < share` — stable per story id
-    across restarts and processes (no RNG state), so the same story always
-    resolves the same way no matter how often the server reboots or how many
-    workers evaluate it. share <= 0 never assigns; share >= 1 always does.
-    """
-    if share <= 0:
-        return False
-    if share >= 1:
-        return True
-    bucket = int(hashlib.sha256(story_id.encode("utf-8")).hexdigest(), 16) % 1000
-    return (bucket / 1000) < share
-
-
 class StoryPriority:
     """Queue priority: urgent stories go ahead of all normal ones."""
 
     NORMAL = "normal"
     URGENT = "urgent"
     ALL = (NORMAL, URGENT)
+
+
+class StoryChangeType:
+    """What kind of change the story makes: normal work, a pure move or a refactor."""
+
+    NORMAL = "normal"
+    MOVE_ONLY = "move_only"
+    REFACTOR = "refactor"
+    ALL = (NORMAL, MOVE_ONLY, REFACTOR)
 
 
 class StoryGate:
@@ -166,12 +145,20 @@ class StoryKind:
     info — the spec/document IS the deliverable; approval finishes the story,
     no worktree is ever created.
     prep — the deliverable is child stories; approval finishes the story only
-    once at least one child links back via depends_on."""
+    once at least one child links back via depends_on.
+    task — coordinator-only work; no pipeline, closed with complete_story."""
 
     CODE = "code"
     INFO = "info"
     PREP = "prep"
-    ALL = (CODE, INFO, PREP)
+    TASK = "task"
+    ALL = (CODE, INFO, PREP, TASK)
+
+
+# the diff scope verdicts stored in Story.scope_verdict
+SCOPE_IN = "in_scope"
+SCOPE_VERDICTS_HUMAN_ONLY = ("out_of_scope", "scope_growth")
+SCOPE_VERDICTS = (SCOPE_IN, *SCOPE_VERDICTS_HUMAN_ONLY)
 
 
 class Story(SQLModel, table=True):
@@ -182,10 +169,30 @@ class Story(SQLModel, table=True):
     description: str = Field(default="")
     acceptance: str = Field(default="", description="Acceptance criteria")
     status: str = Field(default=StoryStatus.BACKLOG, index=True)
+    landed_sha: str | None = Field(
+        default=None, description="Commit on main recorded when the merge was reported done"
+    )
+    live_at: datetime | None = Field(
+        default=None, description="Set once production runs landed_sha (a mark, not a status)"
+    )
     project_id: str | None = Field(default=None, index=True)
     epic_id: str | None = Field(default=None, index=True)
+    promote_of_epic: str | None = Field(
+        default=None, index=True, description="prototype epic this promote story files for"
+    )
     depends_on: str = Field(
         default="[]", description="JSON list of story ids this story waits on"
+    )
+    refs: str | None = Field(
+        default="[]",
+        description=(
+            "JSON list of read-only refs: <project>:<path> or story:<id>; "
+            "unblocks:<id> is a link, not a file"
+        ),
+    )
+    repo_pins: str | None = Field(
+        default="{}",
+        description="JSON {repo name: sha} pinned by the first stage of a repo:<name> ref",
     )
     model: str | None = Field(
         default=None, description="Canonical model id; stamped when skill routing resolves"
@@ -200,7 +207,24 @@ class Story(SQLModel, table=True):
         sa_column_kwargs={"server_default": StoryPriority.NORMAL},
         description="normal | urgent; urgent queued stories are picked up first",
     )
+    change_type: str = Field(
+        default=StoryChangeType.NORMAL,
+        sa_column_kwargs={"server_default": StoryChangeType.NORMAL},
+        description="normal | move_only | refactor",
+    )
     created_by: str = Field(default="local", description="Client identity; tokens in phase 3")
+    filed_by: str | None = Field(default=None, description="Who filed the story (free text)")
+    schedule_id: str | None = Field(
+        default=None, index=True, description="The schedule that filed this story"
+    )
+    tier: int | None = Field(default=None, description="1|2|3; NULL on legacy rows")
+    tier_reason: str | None = Field(default=None, description="Why the story has this tier")
+    tier_decided_by: str | None = Field(default=None, description="Who decided a tier-2 story")
+    proposal_grows: str | None = Field(default=None, description="Proposal: what grows")
+    proposal_why: str | None = Field(default=None, description="Proposal: why it grows")
+    proposal_unlocks: str | None = Field(
+        default=None, description="Proposal: JSON list of story ids it unlocks"
+    )
     execution: str | None = Field(
         default=None,
         index=True,
@@ -238,6 +262,9 @@ class Story(SQLModel, table=True):
         "deliverable, approval finishes it; prep = child stories, approval "
         "finishes it once a child links via depends_on",
     )
+    assignee: str | None = Field(default=None, max_length=100)
+    due: date | None = Field(default=None)
+    parent_story_id: str | None = Field(default=None, index=True)
     claimed_by: str | None = Field(
         default=None,
         max_length=100,
@@ -267,6 +294,10 @@ class Story(SQLModel, table=True):
     base_ref: str | None = Field(
         default=None, description="Worktree base commit once execution started"
     )
+    post_merge_state: str | None = Field(
+        default=None,
+        description="Post-merge check mark: NULL | 'pending' | 'red'",
+    )
     code_reject_head: str | None = Field(
         default=None,
         description=(
@@ -292,6 +323,15 @@ class Story(SQLModel, table=True):
             "the app default"
         ),
     )
+    # The spec writer's proposed budget (FUBALA_BUDGET line); applied on a
+    # spec-gate approve without an explicit value, only to an empty budget.
+    proposed_max_tool_calls: int | None = Field(
+        default=None,
+        description="Coder tool budget proposed by the spec writer; None = no proposal",
+    )
+    proposed_max_tool_calls_reason: str | None = Field(
+        default=None, description="The spec writer's one-line reason for the proposed budget"
+    )
     evidence: str | None = Field(
         default=None,
         description=(
@@ -300,9 +340,61 @@ class Story(SQLModel, table=True):
         ),
     )
     ai_review: str | None = Field(default=None, description="Latest AI reviewer output (markdown)")
+    coder_note: str | None = Field(
+        default=None,
+        description="The coder's final completion text from the newest headless round "
+        "(empty string = the coder wrote nothing)",
+    )
     ai_verdict: str | None = Field(default=None, description="approved | rejected | incomplete")
+    scope_verdict: str | None = Field(
+        default=None, description="Diff scope verdict: in_scope | out_of_scope | scope_growth"
+    )
+    scope_verdict_reason: str | None = Field(
+        default=None, description="Reason of the diff scope verdict (cut to 2000 chars)"
+    )
+    scope_verdict_at: datetime | None = Field(
+        default=None, description="When the code review stored the diff scope verdict"
+    )
     approved_by: str | None = None
     error: str | None = None
+    fail_kind: str | None = Field(
+        default=None,
+        description=(
+            "'deliberate' when the session ended the run on purpose, "
+            "'headless_crash' when the coder CLI exited non-zero unexplained; else null"
+        ),
+    )
+    waiting_on: str | None = Field(
+        default=None, description="Who the story waits on (owner or a coordinator name)"
+    )
+    waiting_question: str | None = Field(
+        default=None, description="One-line question the story waits on"
+    )
+    waiting_since: datetime | None = Field(
+        default=None, description="When waiting_on was set"
+    )
+    wait_reason: str | None = Field(
+        default=None, description="One-line reason the story is in the waiting queue"
+    )
+    wait_until: datetime | None = Field(
+        default=None, description="UTC date and time the waiting story comes back"
+    )
+    wait_then: str | None = Field(
+        default=None, description="Status it returns to: queued or backlog"
+    )
+    asked_by: str | None = Field(default=None, max_length=100)
+    asked_at: date | None = Field(default=None)
+    asked_words: str | None = Field(default=None, max_length=500)
+    done_when: str | None = Field(default=None, max_length=300)
+    fulfilled_at: datetime | None = Field(default=None)
+    fulfilled_note: str | None = Field(default=None, max_length=300)
+    # nullable (NULL reads as 0) so rows inserted without it stay valid
+    deliberate_fail_count: int | None = Field(
+        default=0, description="How many deliberate fails this story has had"
+    )
+    last_fail_tokens: int | None = Field(
+        default=None, description="Tokens spent by the last deliberate-fail run"
+    )
     # ---- push+PR delivery (landing) ------------------------------------
     # Stamped at approve, read by the land poller on every restart. All
     # nullable: legacy rows never read as landing.
@@ -332,8 +424,42 @@ class Story(SQLModel, table=True):
         default=None,
         description="Train batch this story was batched into (push delivery only)",
     )
+    # land ordering: the base head the last re-land was judged against and
+    # how many re-lands another merge caused (budget evidence, see runner)
+    land_base_sha: str | None = Field(
+        default=None,
+        description="Base branch head seen at this story's last re-land",
+    )
+    land_other_merges: int | None = Field(
+        default=None,
+        description="Re-lands caused by another merge moving the base (not budgeted)",
+    )
+    consumer_story_id: str | None = Field(
+        default=None,
+        description="Story that uses the capability this story provides (any project)",
+    )
+    no_consumer_reason: str | None = Field(
+        default=None,
+        max_length=300,
+        description="Why a story that provides a capability has no consumer yet",
+    )
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)
+
+
+class PostMergeRun(SQLModel, table=True):
+    """One post-merge check run against a project's main head."""
+
+    __tablename__ = "post_merge_runs"
+
+    id: str = Field(default_factory=new_id, primary_key=True)
+    project_id: str = Field(foreign_key="projects.id", index=True)
+    head_sha: str
+    status: str  # running | green | red | interrupted
+    exit_code: int | None = Field(default=None)
+    started_at: datetime = Field(default_factory=utcnow)
+    finished_at: datetime | None = Field(default=None)
+    output_tail: str | None = Field(default=None)
 
 
 class TrainBatchState:
@@ -367,6 +493,7 @@ class TrainBatch(SQLModel, table=True):
     # member story ids as a JSON list, in gate-approval order. A snapshot on
     # purpose: the split during a bisect must not be re-ordered by reads.
     story_ids: str = Field(default="[]", description="JSON list of member story ids")
+    target_branch: str | None = Field(default=None)
     pr_index: int | None = Field(
         default=None, description="Gitea PR number of the batch pull request"
     )
@@ -423,6 +550,10 @@ class TrainBatch(SQLModel, table=True):
         description="JSON list of failing pytest test ids from the CI log",
     )
     created_at: datetime = Field(default_factory=utcnow)
+    state_changed_at: datetime | None = Field(
+        default=None,
+        description="When `state` last changed; NULL (legacy rows) reads as created_at",
+    )
 
 
 class StoryNote(SQLModel, table=True):
@@ -465,6 +596,17 @@ class ProviderModel(SQLModel, table=True):
     enabled: bool = Field(default=True)
 
 
+# epic statuses that count as closed: a new story in such an epic is at least tier 2
+CLOSED_EPIC_STATUSES = ("done", "archived")
+
+
+def effective_tier(tier: int, coordinator: str | None) -> int:
+    """Tier 2 needs a project coordinator; without one it becomes tier 3."""
+    if tier == 2 and not (coordinator or "").strip():
+        return 3
+    return tier
+
+
 class Epic(SQLModel, table=True):
     __tablename__ = "epics"
 
@@ -472,8 +614,65 @@ class Epic(SQLModel, table=True):
     title: str = Field(max_length=200)
     description: str = Field(default="")
     status: str = Field(default="open")  # open | done | archived
+    goal: str = Field(default="")
+    in_scope: str = Field(default="")
+    out_of_scope: str = Field(default="")
+    done_criterion: str = Field(default="")
+    # planned | active while open, NULL otherwise
+    state: str | None = Field(default=None)
+    is_maintenance: bool = Field(default=False)
+    # prototype branch ("proto/..."); NULL = the epic lands on the default branch
+    target_branch: str | None = Field(default=None)
+    asked_by: str | None = Field(default=None, max_length=100)
+    asked_at: date | None = Field(default=None)
+    asked_words: str | None = Field(default=None, max_length=500)
+    done_when: str | None = Field(default=None, max_length=300)
+    fulfilled_at: datetime | None = Field(default=None)
+    fulfilled_note: str | None = Field(default=None, max_length=300)
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)
+
+
+def planned_epic_blocks_queue(story: Story, epic: Epic | None) -> bool:
+    """True when an open, planned, non-maintenance epic blocks queueing a non-urgent story."""
+    return (
+        epic is not None
+        and bool(story.epic_id)
+        and story.priority != StoryPriority.URGENT
+        and epic.status == "open"
+        and epic.state == "planned"
+        and not epic.is_maintenance
+    )
+
+
+def epic_counts_ready_to_close(status_counts: Mapping[str, int]) -> bool:
+    """True when an epic has non-superseded stories and all of them are done."""
+    non_superseded = sum(n for k, n in status_counts.items() if k != StoryStatus.SUPERSEDED)
+    return non_superseded > 0 and non_superseded == status_counts.get(StoryStatus.DONE, 0)
+
+
+class EpicProject(SQLModel, table=True):
+    """Links an epic to a project it has stories in, with a per-project rank."""
+
+    __tablename__ = "epic_projects"
+    __table_args__ = (UniqueConstraint("epic_id", "project_id"),)
+
+    id: int | None = Field(default=None, primary_key=True)
+    epic_id: str = Field(index=True)
+    project_id: str = Field(index=True)
+    rank: int | None = Field(default=None)
+
+
+class EpicEvent(SQLModel, table=True):
+    """An epic write; no FK so the events survive the epic's delete."""
+
+    __tablename__ = "epic_events"
+
+    id: int | None = Field(default=None, primary_key=True)
+    epic_id: str = Field(index=True)
+    kind: str = Field(description="created | updated | deleted")
+    data: str = Field(default="", description="JSON payload")
+    created_at: datetime = Field(default_factory=utcnow)
 
 
 class ProjectDelivery:
@@ -488,6 +687,9 @@ class ProjectDelivery:
     ALL = (MERGE, PUSH)
 
 
+DEFAULT_ACTIVE_LIMIT = 2
+
+
 class Project(SQLModel, table=True):
     __tablename__ = "projects"
 
@@ -496,6 +698,15 @@ class Project(SQLModel, table=True):
     root: str = Field(description="Absolute path to the project directory")
     extra_paths: str = Field(
         default="[]", description="JSON list of additional allowed absolute paths"
+    )
+    live_namespaces: str | None = Field(
+        default=None, description="JSON list of namespaces read for running images (NULL = [])"
+    )
+    live_grace_h: int = Field(default=24, sa_column_kwargs={"server_default": "24"})
+    live_check: str | None = Field(
+        default=None,
+        description="JSON {checked_at, repos: {<repo>: {status, reason, running_commits, "
+        "running_image}}} written by the live sweep",
     )
     verify_command: str | None = Field(
         default=None,
@@ -510,7 +721,29 @@ class Project(SQLModel, table=True):
         description="Test command the coder may run via the run_tests tool "
         "(empty = the tool is not exposed)",
     )
+    # Post-merge check settings. NULL or blank command = off; there is NO
+    # fallback to verify_command. NULL on-red reads as "alert".
+    post_merge_command: str | None = Field(default=None)
+    post_merge_on_red: str | None = Field(default=None)
+    # Set by a red post-merge run with on_red "pause_landing", cleared by a
+    # green one; NULL reads as not paused.
+    landing_paused: bool | None = Field(default=None)
+    landing_pause_reason: str | None = Field(default=None)
+    landing_paused_at: datetime | None = Field(default=None)
+    landing_pause_head: str | None = Field(default=None)
+    # Epic priority settings: NULL active_limit reads as
+    # DEFAULT_ACTIVE_LIMIT (see effective_active_limit), NULL
+    # maintenance_rank as 0.
+    active_limit: int | None = Field(default=None)
+    maintenance_rank: int | None = Field(default=None)
     enabled: bool = Field(default=True)
+    # Which forge hosts the project's PRs: NULL or "gitea" = Gitea. Nothing
+    # writes it yet; legacy rows stay NULL.
+    forge: str | None = Field(default=None)
+    # per-project land lock: the story between update_branch and merge.
+    # Row state so a restart keeps the order; see runner._land_turn.
+    land_lock_story_id: str | None = Field(default=None)
+    land_lock_at: datetime | None = Field(default=None)
     # Nullable on purpose: legacy DBs get the column via ALTER TABLE (NULL
     # until the backfill below stamps a concrete value), and the v0.10
     # backfill only flips projects that already own external stories. Every
@@ -551,17 +784,6 @@ class Project(SQLModel, table=True):
         default=None,
         description="Path to a file holding the Gitea API token (read at use)",
     )
-    # A/B split for NEW stories entering queued with no explicit execution
-    # override: 0 = never (default), 1 = always headless, else the share of
-    # stories routed to the headless CODE executor. Deterministic per story
-    # id (see models.headless_assignment) so restarts never flip a story.
-    ab_headless_share: float | None = Field(
-        default=0.0,
-        ge=0.0,
-        le=1.0,
-        description="Share of this project's new stories A/B'd to the "
-        "headless CODE executor (0..1, default 0)",
-    )
     # ---- auto gates (per-project defaults + the checks' inputs) ---------
     # Nullable + backfilled to 'human' like executor above.
     default_gate_spec: str | None = Field(
@@ -582,6 +804,11 @@ class Project(SQLModel, table=True):
     frozen_globs: str = Field(
         default="", description="Comma-separated globs no gate may ever touch"
     )
+    # JSON list of {"glob","command"}: land-conflict files matching a glob are
+    # regenerated by the command on the merged tree instead of hand-merged.
+    regenerate_on_conflict: str = Field(
+        default="[]", description="JSON list of {glob, command} regenerate rules"
+    )
     # Hard cap on the diff an auto code gate may land (added+removed lines
     # vs base_ref); 0 disables the cap.
     auto_max_diff_lines: int = Field(
@@ -597,6 +824,11 @@ class Project(SQLModel, table=True):
         default=False,
         description="Batch gate-approved stories into one batch PR per window",
     )
+    land_job: bool | None = Field(
+        default=True,
+        description="false = the repo has no CI land job; Fubala merges a green, "
+        "up-to-date PR at once (Gitea only)",
+    )
     train_window_s: int | None = Field(
         default=300,
         ge=1,
@@ -606,6 +838,13 @@ class Project(SQLModel, table=True):
         default=6,
         ge=1,
         description="Members at which a forming batch flushes immediately",
+    )
+    # NULL means weight 1 and no slot cap
+    weight: int | None = Field(
+        default=None, ge=1, description="Fair-share weight (NULL reads as 1)"
+    )
+    max_slots: int | None = Field(
+        default=None, ge=1, description="Cap on concurrent slots (NULL = no cap)"
     )
     # operator pause of the train's forming flush (joining and judging go on)
     train_paused: bool | None = Field(
@@ -632,9 +871,155 @@ class Project(SQLModel, table=True):
         default=None,
         description="code-review-graph for this project's stories (NULL = off)",
     )
+    # Free text naming who coordinates this project (an agent or session);
+    # NULL = not set. Never a token.
+    coordinator: str | None = Field(
+        default=None,
+        description="Who coordinates this project (free text; NULL = not set)",
+    )
+    primary_repo_id: str | None = Field(default=None, foreign_key="repos.id")
+    # Review cadence: landed first-parent commits between reviews (0 = off;
+    # only a human may turn it off or raise it). The baseline is the head
+    # stamped when the setting was first enabled.
+    review_every: int = Field(default=15, sa_column_kwargs={"server_default": "15"})
+    review_baseline_sha: str | None = Field(default=None)
+    review_methods: str | None = Field(
+        default=None,
+        description="JSON object of review methods ({method: {enabled, thresholds}}); "
+        "NULL = the defaults (review_methods.DEFAULTS)",
+    )
+    extra_repo_ids: str | None = Field(
+        default="[]",
+        description="JSON list of Repo ids staged read-only for every story",
+    )
 
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)
+
+
+def effective_active_limit(project: Project | None) -> int:
+    if project is None or project.active_limit is None:
+        return DEFAULT_ACTIVE_LIMIT
+    return project.active_limit
+
+
+class RepoCredKind:
+    NONE = "none"
+    TOKEN = "token"
+    SSH = "ssh"
+
+
+class RepoStatus:
+    ACTIVE = "active"
+    CREDENTIALS_UNREADABLE = "credentials_unreadable"
+    DEFAULT_BRANCH_MISSING = "default_branch_missing"
+
+
+class Repo(SQLModel, table=True):
+    __tablename__ = "repos"
+
+    id: str = Field(default_factory=new_id, primary_key=True, description="Hex uuid")
+    name: str = Field(unique=True, index=True)
+    clone_url: str
+    default_branch: str = Field(default="main")
+    write_allowed: bool = Field(default=False)
+    path_filter: str = Field(default="[]", description="JSON list of globs")
+    cred_kind: str = Field(default=RepoCredKind.NONE)
+    # Fernet ciphertext (app/secretbox.py); never serialized
+    cred_blob: str | None = Field(default=None, exclude=True, repr=False)
+    status: str = Field(default=RepoStatus.ACTIVE)
+    # Backfilled primary repos only: the project's checkout on this host
+    local_path: str | None = Field(default=None)
+    created_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime = Field(default_factory=utcnow)
+
+
+class Build(SQLModel, table=True):
+    """One pushed image per (repo, tag), reported by the build workflow."""
+
+    __tablename__ = "builds"
+    __table_args__ = (UniqueConstraint("repo", "tag"),)
+
+    id: int | None = Field(default=None, primary_key=True)
+    project_id: str = Field(foreign_key="projects.id")
+    repo: str = Field(index=True, description="Fubala Repo.name")
+    commit_sha: str
+    image: str
+    tag: str
+    built_at: datetime
+    received_at: datetime = Field(default_factory=utcnow)
+
+
+class ReviewCycle(SQLModel, table=True):
+    """One review window of a project: from_sha..to_sha, open until done."""
+
+    __tablename__ = "review_cycles"
+    # only one open cycle per project (partial unique index)
+    __table_args__ = (
+        Index(
+            "uq_review_cycles_one_open",
+            "project_id",
+            unique=True,
+            sqlite_where=text("status = 'open'"),
+            postgresql_where=text("status = 'open'"),
+        ),
+    )
+
+    id: str = Field(default_factory=new_id, primary_key=True)
+    project_id: str = Field(foreign_key="projects.id", index=True)
+    from_sha: str
+    to_sha: str
+    review_story_id: str | None = Field(default=None)
+    status: str = Field(default="open", description="open | done | abandoned")
+    postponed_at: datetime | None = Field(default=None)
+    postponed_by: str | None = Field(default=None)
+    postpone_reason: str | None = Field(default=None)
+    opened_at: datetime = Field(default_factory=utcnow)
+    completed_at: datetime | None = Field(default=None)
+
+
+class Schedule(SQLModel, table=True):
+    """A cron-driven story template: each cron match files one urgent story."""
+
+    __tablename__ = "schedules"
+
+    id: str = Field(default_factory=new_id, primary_key=True)
+    name: str = Field(max_length=100)
+    project_id: str = Field(index=True)
+    cron: str = Field(description="5-field cron expression, in `timezone`")
+    timezone: str = Field(default="UTC")
+    title: str = Field(max_length=200)
+    description: str = Field(default="")
+    acceptance: str = Field(default="")
+    kind: str = Field(default=StoryKind.CODE)
+    enabled: bool = Field(default=True)
+    anchor_at: datetime = Field(
+        default_factory=utcnow, description="UTC; the next firing is the first match after it"
+    )
+    input_block: str | None = Field(
+        default=None,
+        description='JSON {"kind": "open_pull_requests", "head_prefix": ...}; NULL = no input',
+    )
+    # stamped on every story the schedule files; the runner's auto-gate
+    # checks still decide each story
+    gate_spec: str = Field(default=StoryGate.HUMAN)
+    gate_code: str = Field(default=StoryGate.HUMAN)
+    created_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime = Field(default_factory=utcnow)
+
+
+class ScheduleFiring(SQLModel, table=True):
+    """One cron match of a schedule: a filed story, a recorded skip, or a
+    failed firing (the forge input could not be fetched)."""
+
+    __tablename__ = "schedule_firings"
+
+    id: str = Field(default_factory=new_id, primary_key=True)
+    schedule_id: str = Field(index=True)
+    fired_at: datetime = Field(default_factory=utcnow)
+    outcome: str = Field(description="filed | skipped | failed")
+    story_id: str | None = Field(default=None)
+    reason: str | None = Field(default=None)
 
 
 class ProjectBriefVersion(SQLModel, table=True):
@@ -655,19 +1040,23 @@ class ProjectBriefVersion(SQLModel, table=True):
     created_at: datetime = Field(default_factory=utcnow)
 
 
-class PermissionRequest(SQLModel, table=True):
-    __tablename__ = "permission_requests"
+class ProjectScopeVersion(SQLModel, table=True):
+    """One saved version of a project's scope (append-only, human-written).
 
-    id: str = Field(default_factory=new_id, primary_key=True)
-    kind: str = Field(default="path")
-    value: str = Field(description="The path (or command) being requested")
-    reason: str = Field(default="")
-    status: str = Field(default="pending", index=True)  # pending|approved|denied
-    story_id: str | None = Field(default=None, index=True)
-    session_id: str | None = Field(default=None, index=True)
-    project_id: str | None = Field(default=None)
+    Same shape as ProjectBriefVersion: the current scope is the row with the
+    highest version and the unique constraint refuses a stale writer."""
+
+    __tablename__ = "project_scope_versions"
+    __table_args__ = (UniqueConstraint("project_id", "version"),)
+
+    id: int | None = Field(default=None, primary_key=True)
+    project_id: str = Field(index=True)
+    version: int
+    in_scope: str = Field(default="")
+    out_of_scope: str = Field(default="")
+    boundaries: str = Field(default="")
+    author: str = Field(default="")
     created_at: datetime = Field(default_factory=utcnow)
-    decided_at: datetime | None = None
 
 
 class AppSetting(SQLModel, table=True):
@@ -675,6 +1064,17 @@ class AppSetting(SQLModel, table=True):
 
     key: str = Field(primary_key=True)
     value: str = Field(description="JSON blob of the settings it stores")
+
+
+class HumanToken(SQLModel, table=True):
+    __tablename__ = "human_tokens"
+
+    id: int | None = Field(default=None, primary_key=True)
+    label: str
+    token_hash: str = Field(unique=True, description="sha256 hex of the token")
+    hint: str = Field(description="last 4 characters of the token")
+    created_at: datetime = Field(default_factory=utcnow)
+    revoked_at: datetime | None = None
 
 
 class StoryEvent(SQLModel, table=True):
@@ -688,3 +1088,41 @@ class StoryEvent(SQLModel, table=True):
     )
     data: str = Field(default="", description="JSON payload")
     created_at: datetime = Field(default_factory=utcnow)
+
+
+@event.listens_for(TrainBatch, "before_insert")
+def _stamp_batch_state_insert(mapper, connection, batch: TrainBatch) -> None:
+    if batch.state_changed_at is None:
+        batch.state_changed_at = utcnow()
+
+
+@event.listens_for(TrainBatch, "before_update")
+def _stamp_batch_state_change(mapper, connection, batch: TrainBatch) -> None:
+    if sa_inspect(batch).attrs.state.history.has_changes():
+        batch.state_changed_at = utcnow()
+
+
+@event.listens_for(Story, "before_update")
+def _clear_fail_kind(mapper, connection, story: Story) -> None:
+    """fail_kind only describes a story that sits in `failed`: any ORM update
+    that moves it elsewhere (retry, requeue, _finish) drops it. The count stays."""
+    if story.status != "failed" and story.fail_kind is not None:
+        story.fail_kind = None
+
+
+@event.listens_for(Story, "before_update")
+def _clear_waiting(mapper, connection, story: Story) -> None:
+    """waiting_* belongs to the status the story was in: any status change drops it."""
+    if sa_inspect(story).attrs.status.history.has_changes():
+        story.waiting_on = None
+        story.waiting_question = None
+        story.waiting_since = None
+
+
+@event.listens_for(Story, "before_update")
+def _clear_wait(mapper, connection, story: Story) -> None:
+    """wait_* belongs to the waiting status: any status change away from it drops it."""
+    if story.status != StoryStatus.WAITING and sa_inspect(story).attrs.status.history.has_changes():
+        story.wait_reason = None
+        story.wait_until = None
+        story.wait_then = None

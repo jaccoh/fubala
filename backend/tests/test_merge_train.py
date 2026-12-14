@@ -7,6 +7,7 @@ and ancestry judgements are real git answers, not stubs.
 
 import fnmatch
 import json
+import os
 import subprocess
 import threading
 import time
@@ -16,7 +17,9 @@ from pathlib import Path
 
 import pytest
 from conftest import MINIMAL_SPEC
+from db_rows import read_rows, write_sql
 from fastapi.testclient import TestClient
+from headless_helpers import install_fake_claude, use_script_fake
 
 from app.main import create_app
 
@@ -60,23 +63,18 @@ def _git(repo: str, *args: str) -> str:
 
 
 class ScriptedGW:
-    """spec -> ai review approve -> coder write -> code review approve.
+    """App gateway: spec -> ai review approve -> code review approve.
 
-    `content` may be a constant or a callable of the CODE-round counter, so a
-    test can make two stories write genuinely different bytes to the same
-    file (an add/add conflict at the flush).
+    Answers only the spec, AI review and code review phases. The coder rounds
+    run through the fake claude CLI in `script` mode (env from `script_env`):
+    round 1 writes `write_content`; from code round 2 on it writes
+    `rewrite_content` when set, so two stories can write different bytes to
+    the same file (an add/add conflict at the flush).
     """
 
-    def __init__(self, filename: str = "feature.py", content="VALUE = 1\n"):
-        self.filename = filename
-        self._content = content
-        self.code_rounds = 0
-
-    @property
-    def content(self):
-        if callable(self._content):
-            return self._content(self.code_rounds)
-        return self._content
+    def __init__(self, write_content="VALUE = 1\n", rewrite_content=None):
+        self.write_content = write_content
+        self.rewrite_content = rewrite_content
 
     @staticmethod
     def _last_user_text(messages) -> str:
@@ -85,28 +83,29 @@ class ScriptedGW:
                 return str(message.get("content") or "")
         return ""
 
+    def script_env(self) -> dict[str, str]:
+        """The fake CLI's `script` env: what the code rounds write."""
+        env = {
+            "FAKE_CLAUDE_WRITE_PATH": "feature.py",
+            "FAKE_CLAUDE_WRITE_CONTENT": self.write_content,
+        }
+        if self.rewrite_content is not None:
+            env["FAKE_CLAUDE_REWRITE_CONTENT"] = self.rewrite_content
+        return env
+
     async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
         from app.providers import Delta as D
-        from app.providers import ToolCall as TC
         from app.providers import Usage as U
 
         prompt = self._last_user_text(messages)
-        after_tool_round = any(m.get("role") == "tool" for m in messages)
         if "=== SPEC REQUEST ===" in prompt:
             yield D(text=MINIMAL_SPEC)
         elif "=== AI REVIEW REQUEST ===" in prompt:
             yield D(text="fine\n\nVERDICT: APPROVED")
-        elif "=== CODE REQUEST ===" in prompt and not after_tool_round:
-            self.code_rounds += 1
-            yield TC(
-                id="w1",
-                name="write_file",
-                arguments=json.dumps({"path": self.filename, "content": self.content}),
-            )
-        elif "=== CODE REQUEST ===" in prompt:
-            yield D(text="implemented")
-        else:
+        elif "=== CODE REVIEW REQUEST ===" in prompt:
             yield D(text="diff matches spec\n\nVERDICT: APPROVED")
+        else:
+            yield D(text="ack")
         yield U(prompt_tokens=1, completion_tokens=1)
 
 
@@ -461,9 +460,15 @@ def _make_train(
     from app import train as train_module
 
     monkeypatch.setattr(train_module, "TRAIN_HOLD_FORMING", hold_forming)
-    client = TestClient(
-        create_app(gateway=gw or ScriptedGW())
-    )
+    gw = gw or ScriptedGW()
+    # Concurrent stories get no prompt log: many fakes appending to and
+    # re-reading one JSONL at once can read a half-written line.
+    if gw.rewrite_content is not None:
+        use_script_fake(tmp_path, monkeypatch, gw)
+    else:
+        bindir = install_fake_claude(tmp_path, "script", env=gw.script_env())
+        monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}")
+    client = TestClient(create_app(gateway=gw))
     client.__enter__()
     client.patch(
         "/api/v1/settings",
@@ -471,6 +476,7 @@ def _make_train(
             "story_poll_interval": 0.05,
             "project_root": repo,
             "write_tools_enabled": True,
+            "default_model": "echo/dev",
         },
     )
     project = client.post(
@@ -493,7 +499,12 @@ def _make_train(
 
 def _run_story(client, project_id: str) -> str:
     story = client.post(
-        "/api/v1/stories", json={"title": "feature", "project_id": project_id}
+        "/api/v1/stories",
+        json={
+            "title": "feature",
+            "project_id": project_id,
+            "execution": "headless",
+        },
     ).json()
     sid = story["id"]
     client.post(f"/api/v1/stories/{sid}/queue")
@@ -538,7 +549,12 @@ def _run_stories_together(client, project_id: str, count: int) -> list[str]:
     sids: list[str] = []
     for _ in range(count):
         story = client.post(
-            "/api/v1/stories", json={"title": "feature", "project_id": project_id}
+            "/api/v1/stories",
+            json={
+                "title": "feature",
+                "project_id": project_id,
+                "execution": "headless",
+            },
         ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
         sids.append(story["id"])
@@ -584,7 +600,7 @@ def _story_land_state(path: Path, sid: str) -> str | None:
     return _read_db(path, "SELECT land_state FROM stories WHERE id=?", (sid,))[0][0]
 
 
-def _count_train_ticks(monkeypatch) -> "list[int]":
+def _count_train_ticks(monkeypatch) -> list[int]:
     """Observe scheduler ticks directly: runner calls train_module.train_tick
     on every tick, so a counting wrapper (module attribute, looked up at call
     time) is the honest "a tick ran" signal — a forming batch makes no HTTP
@@ -654,35 +670,23 @@ def _wait_one_batch(t, want: int, *, what: str) -> dict:
     )
 
 
-def _write_db(db_path: Path, sql: str, params: tuple) -> None:
-    """Stage a crash shape directly in SQLite (the runner's engine is live
-    in another thread, so retry the write while it holds the lock)."""
-    import sqlite3
+def _named(sql: str, params: tuple) -> tuple[str, dict]:
+    """Turn `?` placeholders into :p0, :p1... for the engine."""
+    parts = sql.split("?")
+    named = parts[0] + "".join(f":p{i}{part}" for i, part in enumerate(parts[1:]))
+    return named, {f"p{i}": v for i, v in enumerate(params)}
 
-    deadline = time.time() + 10
-    while True:
-        conn = sqlite3.connect(db_path, timeout=5)
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            conn.execute(sql, params)
-            conn.commit()
-            return
-        except sqlite3.OperationalError:
-            if time.time() > deadline:
-                raise
-            time.sleep(0.05)
-        finally:
-            conn.close()
+
+def _write_db(db_path: Path, sql: str, params: tuple) -> None:
+    """Stage a crash shape directly in the DB, through the app engine (the
+    runner's engine is live in another thread)."""
+    named, bound = _named(sql, params)
+    write_sql(db_path, named, **bound)
 
 
 def _read_db(db_path: Path, sql: str, params: tuple):
-    import sqlite3
-
-    conn = sqlite3.connect(db_path, timeout=5)
-    try:
-        return conn.execute(sql, params).fetchall()
-    finally:
-        conn.close()
+    named, bound = _named(sql, params)
+    return read_rows(db_path, named, **bound)
 
 
 def _batch_state(db_path: Path, batch_id: str) -> str | None:
@@ -1291,7 +1295,11 @@ def test_busy_pipeline_departure_is_bounded_by_train_max_hold_s(
         # so only the TRAIN_MAX_HOLD_S bound can release the batch.
         filler = client.post(
             "/api/v1/stories",
-            json={"title": "parked", "project_id": project["id"]},
+            json={
+                "title": "parked",
+                "project_id": project["id"],
+                "execution": "headless",
+            },
         ).json()
         _write_db(
             tmp_path / "train.db",
@@ -1907,6 +1915,10 @@ def test_a_project_runs_one_train_ci_at_a_time(tmp_path, monkeypatch):
 def test_conflicting_story_is_left_out_and_the_rest_still_batch(
     tmp_path, monkeypatch
 ):
+    from app import runner as runner_module
+
+    # no automatic conflict round: this test pins the park-at-the-gate path
+    monkeypatch.setattr(runner_module, "MAX_CONFLICT_ROUNDS", 0)
     server = _fake_train_gitea()
     client = None
     try:
@@ -1918,7 +1930,7 @@ def test_conflicting_story_is_left_out_and_the_rest_still_batch(
             server,
             window=1,
             tmax=6,
-            gw=ScriptedGW(content=lambda n: f"VALUE = {n + 1}\n"),
+            gw=ScriptedGW(write_content="VALUE = 1\n", rewrite_content="VALUE = 2\n"),
         )
         t = Train(client, server, project["id"])
         clean = _run_story(client, project["id"])
@@ -2076,3 +2088,214 @@ def test_unland_pulls_an_open_train_batch_back_to_the_gate(tmp_path, monkeypatch
         if client:
             _close_clients(client)
         _stop_server(server)
+
+
+# ---- CI failure classification from the job log text ------------------------
+
+CI_LOGS = Path(__file__).parent / "fixtures" / "ci_logs"
+
+
+@pytest.mark.parametrize(
+    ("failure", "logs", "want"),
+    [
+        ("f", (CI_LOGS / "run_timeout_output.log").read_text(), "infra"),
+        (
+            "f",
+            (CI_LOGS / "run_timeout_output.log")
+            .read_text()
+            .replace("Timeout waiting for test pod", "timeout waiting for land pod"),
+            "infra",
+        ),
+        ("f", (CI_LOGS / "run_timeout_echo_only.log").read_text(), "code"),
+        ("f", (CI_LOGS / "run_4327.log").read_text(), "code"),
+        ("f", "Container started\nFAIL lint\nProcess completed with exit code 1\n", "code"),
+    ],
+)
+def test_classify_timeout_phrase_only_on_output_lines(failure, logs, want):
+    from app import train
+
+    assert train._classify_ci_failure(failure, logs) == want
+
+
+@pytest.mark.parametrize("name", ["run_4327.log", "run_4327_timeout_text.log"])
+def test_started_container_with_nonzero_exit_is_a_code_failure(
+    tmp_path, monkeypatch, name
+):
+    server = _fake_train_gitea()
+    client = None
+    try:
+        client, project, _repo, _bare = _make_train(
+            tmp_path, monkeypatch, server, window=1
+        )
+        t = Train(client, server, project["id"])
+        sid = _run_story(client, project["id"])
+        batch = _depart(t, 1, what="the batch to open")
+        _fail_job_log(server, batch["head_sha"], (CI_LOGS / name).read_text())
+        t.seed_batch_pr("failure", "Failing after 15s")
+        wait_for(
+            lambda: client.get(f"/api/v1/stories/{sid}").json()["status"]
+            == "human_review",
+            what="the bounce",
+        )
+        error = client.get(f"/api/v1/stories/{sid}").json()["error"]
+        assert error.startswith("land failed: CI code failure in ")
+        assert "/actions/runs/1000" in error
+        assert "invalid-syntax" in error
+        row = next(b for b in t.batches() if b["id"] == batch["id"])
+        assert row["infra_retries"] == 0
+        assert server.update_calls == 0
+    finally:
+        if client:
+            _close_clients(client)
+        _stop_server(server)
+
+
+@pytest.mark.parametrize("name", ["pending_0_2_nodes.log", "imagepullbackoff.log"])
+def test_hard_infra_signals_stay_infra_retries(tmp_path, monkeypatch, name):
+    server = _fake_train_gitea()
+    client = None
+    try:
+        client, project, _repo, _bare = _make_train(
+            tmp_path, monkeypatch, server, window=1
+        )
+        t = Train(client, server, project["id"])
+        _run_stories_together(client, project["id"], 2)
+        original = _depart(t, 2, what="the batch to open")
+        _fail_job_log(server, original["head_sha"], (CI_LOGS / name).read_text())
+        t.seed_batch_pr("failure", "Failing after 61s")
+        wait_for(
+            lambda: any(
+                b["state"] == "forming" and b["id"] != original["id"]
+                for b in t.batches()
+            ),
+            what="the infra replacement",
+        )
+        repl = next(
+            b
+            for b in t.batches()
+            if b["state"] == "forming" and b["id"] != original["id"]
+        )
+        assert repl["infra_retries"] == 1 and repl["red_runs"] == 0
+    finally:
+        if client:
+            _close_clients(client)
+        _stop_server(server)
+
+
+def _conflict_rounds_fixture(tmp_path):
+    from sqlmodel import create_engine
+
+    from app.db import init_db, session_scope
+    from app.models import Project, Story, StoryEvent, TrainBatch
+
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'rounds.db'}", connect_args={"check_same_thread": False}
+    )
+    init_db(engine)
+
+    def note(db, sid, data):
+        db.add(StoryEvent(story_id=sid, kind="note", data=json.dumps(data)))
+
+    with session_scope(engine) as db:
+        db.add(Project(id="p1", name="p", root="/tmp/p"))
+        for sid, land_state in (("a", "conflict_round:2"), ("b", None), ("c", None), ("d", None)):
+            db.add(Story(id=sid, title=sid, land_state=land_state))
+        db.add(TrainBatch(id="b1", project_id="p1", story_ids=json.dumps(["a", "b", "c", "d"])))
+        note(db, "a", {"conflict_round": True, "round": 1, "files": ["x.py"],
+                       "landed_ids": ["z"], "mode": "clean merge",
+                       "reason": "conflict ... -> re-landing",
+                       "outcome": "re-landing", "park_reason": None})
+        note(db, "a", {"reason": "no more automatic conflict rounds"})
+        note(db, "a", {"conflict_round_pending": 2, "files": ["y.py"], "landed_ids": ["z"]})
+        note(db, "b", {"conflict_round": True, "round": 1, "files": ["x.py"],
+                       "landed_ids": [], "mode": "coder",
+                       "reason": "conflict ... -> land failed: verify red",
+                       "outcome": "parked", "park_reason": "land failed: verify red"})
+        note(db, "b", {"conflict_round": True, "round": 2, "files": ["w.py"],
+                       "landed_ids": [], "mode": "regenerate",
+                       "reason": "conflict ... -> re-landing"})
+        note(db, "d", {"conflict_round": True, "round": 1, "files": ["v.py"],
+                       "landed_ids": [], "mode": "coder",
+                       "reason": "conflict ... -> verify red: 2 tests"})
+    return engine, session_scope
+
+
+def test_train_report_lists_conflict_rounds_per_member(tmp_path):
+    from app.train import train_report
+
+    engine, session_scope = _conflict_rounds_fixture(tmp_path)
+    with session_scope(engine) as db:
+        members = {m["id"]: m for m in train_report(db, "p1")[0]["members"]}
+    a, b, c = (members[k]["conflict_rounds"] for k in "abc")
+    assert [(r["round"], r["outcome"], r["mode"]) for r in a] == [
+        (1, "re-landing", "clean merge"), (2, "running", None)
+    ]
+    assert a[0]["max_rounds"] == 2 and a[1]["files"] == ["y.py"]
+    assert [(r["outcome"], r["park_reason"]) for r in b] == [
+        ("parked", "land failed: verify red"), ("re-landing", None)
+    ]
+    assert c == []
+
+
+def test_old_conflict_note_without_outcome_is_classified(tmp_path):
+    from app.train import _member_conflict_rounds
+
+    engine, session_scope = _conflict_rounds_fixture(tmp_path)
+    with session_scope(engine) as db:
+        old = _member_conflict_rounds(db, ["b"])["b"]
+    assert old[1]["outcome"] == "re-landing" and old[1]["park_reason"] is None
+    with session_scope(engine) as db:
+        (parked,) = _member_conflict_rounds(db, ["d"])["d"]
+    assert parked["outcome"] == "parked" and parked["park_reason"] == "verify red: 2 tests"
+
+
+def test_mcp_train_text_prints_conflict_rounds(monkeypatch, tmp_path):
+    import asyncio
+
+    from app import mcp_tools
+    from app.train import train_report
+
+    engine, session_scope = _conflict_rounds_fixture(tmp_path)
+    with session_scope(engine) as db:
+        data = train_report(db, "p1")
+
+    async def fake_call(*a, **k):
+        return data, None
+
+    async def fake_get(*a, **k):
+        return []
+
+    monkeypatch.setattr(mcp_tools, "_call", fake_call)
+    monkeypatch.setattr(mcp_tools, "_get", fake_get)
+    text = asyncio.run(mcp_tools.get_project_train("p1"))
+    assert "round 1/2: x.py (clean merge) -> re-landing" in text
+    assert "round 2/2: y.py (?) -> running" in text
+    assert "round 1/2: x.py (coder) -> parked: land failed: verify red" in text
+
+
+def test_mcp_train_text_keeps_batch_line_fields(monkeypatch):
+    import asyncio
+
+    from app import mcp_tools
+
+    batch = {
+        "id": "b9", "state": "OPEN", "pr_index": 7, "head_sha": "abc", "ci_status": "pending",
+        "ci_contexts": {"ci / test": "pending"}, "red_runs": 1, "infra_retries": 2,
+        "age_s": 90, "members": [{"id": "m1", "conflict_rounds": []}],
+    }
+    out = {"data": [batch]}
+
+    async def fake_call(*a, **k):
+        return out["data"], None
+
+    async def fake_get(*a, **k):
+        return []
+
+    monkeypatch.setattr(mcp_tools, "_call", fake_call)
+    monkeypatch.setattr(mcp_tools, "_get", fake_get)
+    text = asyncio.run(mcp_tools.get_project_train("p1"))
+    for part in ("[OPEN]", "pr #7", "ci pending", "ci / test", "red_runs 1",
+                 "infra_retries 2", "age 90s", "m1"):
+        assert part in text
+    out["data"] = []
+    assert asyncio.run(mcp_tools.get_project_train("p1")) == "(empty)"

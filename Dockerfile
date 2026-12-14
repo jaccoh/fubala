@@ -2,8 +2,10 @@
 # One process: API + built UI + the story pipeline. The pipeline runs git,
 # uv (verify downloads its own Pythons) and npm inside story worktrees, so the
 # runtime carries git, uv and node.
-ARG NODE_IMAGE=node:24.22.1-bookworm-slim
-ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.6
+ARG NODE_IMAGE=node:24.24.0-bookworm-slim
+# 0.13.15 is the first uv release that lists CPython 3.15.3 ("Add CPython 3.14.11 and
+# 3.15.3"): https://github.com/astral-sh/uv/releases/tag/0.13.15
+ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.15
 
 FROM ${UV_IMAGE} AS uv
 
@@ -22,31 +24,40 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends git ca-certificates tini \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=uv /uv /uvx /usr/local/bin/
-# proof the pinned uv can download the CPython that project verifies pin (3.15.2);
+# proof the pinned uv can download the CPython that project verifies pin (3.15.3):
 # grep alone decides the exit code (dash, no pipefail)
 RUN uv --version \
  && uv python list --all-versions > /tmp/pylist \
- && grep -q cpython-3.15.2 /tmp/pylist \
+ && grep -q cpython-3.15.3 /tmp/pylist \
  && rm /tmp/pylist
 WORKDIR /app/backend
 COPY backend/pyproject.toml backend/uv.lock ./
 # the coder's allowlisted `python`/`python3` commands need one on PATH
-RUN uv python install 3.12 && uv sync --locked --no-dev --no-install-project \
- && ln -s "$(uv python find 3.12)" /usr/local/bin/python3 \
+RUN uv python install 3.12 3.14 3.15.3 && uv sync --locked --no-dev --no-install-project \
+ && ln -s "$(uv python find 3.14)" /usr/local/bin/python3 \
  && ln -s /usr/local/bin/python3 /usr/local/bin/python
-COPY backend/app ./app
-COPY backend/prompts ./prompts
-COPY docs/mcp-instructions.md /app/docs/mcp-instructions.md
+# smoke: the pinned interpreter runs; grep on a file alone decides the exit code
+# (dash, no pipefail). stdout only: uv's error on a missing interpreter also names
+# 3.15.3, so stderr must not reach the file, and the grep is anchored to the exact line.
+RUN uv run --no-project --python 3.15.3 python -V > /tmp/pyver; \
+    cat /tmp/pyver && grep -q '^Python 3\.15\.3$' /tmp/pyver && rm /tmp/pyver
 
 # Tests run inside the build: a red test means no image (house pattern, ems).
-# --reruns: CI-only stopgap for the four known timing flakes (CLAUDE.md
-# "Known flaky tests"); -rR prints named "RERUN test..." summary lines without
+# --reruns: CI-only stopgap for the three known timing flakes (CLAUDE.md
+# "Known flaky tests"); -rR prints named "RERUN test..." and ERROR summary lines without
 # shell gymnastics (the base /bin/sh is dash, no pipefail — never pipe pytest
 # through grep: dash would lose the exit code and a red suite would ship).
 FROM base AS test
+# the fixture test (test_sandbox_python_pin.py) must run here, never skip
+ENV FUBALA_EXPECT_PYTHON=3.15.3
 # SKIP_TESTS=1 is set by build.yaml only when CI already verified this exact
 # tree; the default (empty) always runs the suite.
 ARG SKIP_TESTS=
+COPY backend/app ./app
+COPY backend/prompts ./prompts
+COPY docs/mcp-instructions.md /app/docs/mcp-instructions.md
+COPY docs/README.md docs/process-guard-rails.md /app/docs/
+COPY backend/tools ./tools
 COPY backend/tests ./tests
 # The CI guard tests (test_ci_timeout_dump.py) read the workflow at
 # <repo>/.gitea/workflows/ci.yml, i.e. /app/.gitea here. Test stage only: the
@@ -63,11 +74,12 @@ RUN if [ "${SKIP_TESTS}" = "1" ]; then \
       uv sync --locked \
       && git config --global user.name test && git config --global user.email test@local \
       && tini -s -- uv run --locked pytest -q -p no:cacheprovider -n auto --maxprocesses=4 \
-           --reruns 2 --reruns-delay 2 -rR \
+           --reruns 2 --reruns-delay 2 -rER \
       && touch /tests-passed; \
     fi
 
-FROM base AS runtime
+# sysdeps: every heavy, source-independent layer, so a source-only change reuses them.
+FROM base AS sysdeps
 # LightGBM (project verify suites, e.g. the ems learner tests) dlopens
 # libgomp.so.1 at import time; bookworm-slim ships none, so those tests
 # silently skip inside story verify. Install and load-proof it in ONE layer:
@@ -114,9 +126,14 @@ RUN mkdir -p /opt/claude-code /data/home /data/cache \
 # mcp<2 while the backend runs mcp 2. PIN: backend/pyproject.toml [tool.fubala].
 RUN mkdir -p /opt/uv-tools && chown 10003:10003 /opt/uv-tools \
  && su -s /bin/sh fubala -c \
-      'UV_TOOL_DIR=/opt/uv-tools UV_TOOL_BIN_DIR=/opt/uv-tools/bin uv tool install code-review-graph==2.3.9 \
+      'UV_PYTHON=3.12 UV_TOOL_DIR=/opt/uv-tools UV_TOOL_BIN_DIR=/opt/uv-tools/bin uv tool install code-review-graph==2.3.9 \
        && /opt/uv-tools/bin/code-review-graph --version'
 ENV PATH=/opt/claude-code/bin:/opt/uv-tools/bin:$PATH DISABLE_AUTOUPDATER=1
+
+FROM sysdeps AS runtime
+COPY backend/app ./app
+COPY backend/prompts ./prompts
+COPY docs/mcp-instructions.md /app/docs/mcp-instructions.md
 COPY --from=test /tests-passed /tests-passed
 COPY --from=frontend /src/frontend/dist /app/frontend/dist
 COPY docker/entrypoint.sh /usr/local/bin/fubala-entrypoint

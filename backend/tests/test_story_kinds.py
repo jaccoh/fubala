@@ -9,12 +9,13 @@ import json
 import time
 from pathlib import Path
 
+import legacy_schema
 import pytest
 from fastapi.testclient import TestClient
+from headless_helpers import TakeInGW, cli_prompts, use_script_fake
+from sqlalchemy import inspect as sa_inspect
 
 from app import workspaces
-
-from conftest import MINIMAL_SPEC
 from app.main import create_app
 
 
@@ -68,32 +69,35 @@ def test_legacy_db_migrates_kind_and_survives_the_rebuild(tmp_path, monkeypatch)
 
     db_path = tmp_path / "legacy.db"
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(db_path))
-    import sqlite3
-
-    conn = sqlite3.connect(db_path)
-    conn.executescript(
-        """
-        CREATE TABLE stories (
-            id VARCHAR NOT NULL PRIMARY KEY,
-            title VARCHAR(200) NOT NULL,
-            description TEXT NOT NULL,
-            acceptance TEXT NOT NULL,
-            status VARCHAR NOT NULL,
-            model VARCHAR NOT NULL,
-            created_by VARCHAR NOT NULL DEFAULT 'local',
-            spec TEXT,
-            spec_version INTEGER NOT NULL DEFAULT 0,
-            created_at DATETIME NOT NULL,
-            updated_at DATETIME NOT NULL
-        );
-        INSERT INTO stories (id, title, description, acceptance, status, model,
-                             spec_version, created_at, updated_at)
-        VALUES ('legacy1', 'Old story', '', '', 'backlog', 'm', 0,
-                '2024-01-01', '2024-01-01');
-        """
-    )
-    conn.commit()
-    conn.close()
+    eng = legacy_schema.engine()
+    try:
+        date = legacy_schema.dt(eng)
+        with eng.begin() as conn:
+            conn.execute(text(f"""
+                CREATE TABLE stories (
+                    id VARCHAR NOT NULL PRIMARY KEY,
+                    title VARCHAR(200) NOT NULL,
+                    description TEXT NOT NULL,
+                    acceptance TEXT NOT NULL,
+                    status VARCHAR NOT NULL,
+                    model VARCHAR NOT NULL,
+                    created_by VARCHAR NOT NULL DEFAULT 'local',
+                    spec TEXT,
+                    spec_version INTEGER NOT NULL DEFAULT 0,
+                    created_at {date} NOT NULL,
+                    updated_at {date} NOT NULL
+                )"""))
+            if eng.dialect.name != "sqlite":
+                # only the SQLite rebuild adds these two, so a legacy Postgres table has them
+                conn.execute(text("ALTER TABLE stories ADD COLUMN approved_by VARCHAR"))
+                conn.execute(text("ALTER TABLE stories ADD COLUMN error TEXT"))
+            conn.execute(text(
+                "INSERT INTO stories (id, title, description, acceptance, status, model, "
+                "spec_version, created_at, updated_at) VALUES ('legacy1', 'Old story', '', '', "
+                "'backlog', 'm', 0, '2024-01-01', '2024-01-01')"
+            ))
+    finally:
+        eng.dispose()
 
     with TestClient(create_app(gateway=None)) as client:
         legacy = client.get("/api/v1/stories/legacy1").json()
@@ -102,11 +106,21 @@ def test_legacy_db_migrates_kind_and_survives_the_rebuild(tmp_path, monkeypatch)
         fresh = create_story(client)  # new rows are code too
         assert fresh["kind"] == "code"
 
-        with client.app.state.engine.begin() as sql:
-            rows = sql.exec_driver_sql("PRAGMA table_info(stories)").fetchall()
-        cols = {r[1] for r in rows}
-        # the rebuild (triggered by the NOT NULL model column) must keep kind
+        cols = legacy_schema.columns("stories")
+        # the migration (rebuild on SQLite) must keep kind
         assert "kind" in cols
+        engine = client.app.state.engine
+        if engine.dialect.name == "sqlite":
+            # the rebuild ran: model lost its NOT NULL and kept kind
+            with engine.begin() as sql:
+                info = sql.exec_driver_sql("PRAGMA table_info(stories)").fetchall()
+            assert {r[1]: r[3] for r in info}["model"] == 0
+        else:
+            # the rebuild is SQLite-only: it was skipped, model is still NOT NULL
+            model_col = next(
+                c for c in sa_inspect(engine).get_columns("stories") if c["name"] == "model"
+            )
+            assert model_col["nullable"] is False
         with client.app.state.engine.begin() as sql:
             kinds = sql.execute(text("SELECT kind FROM stories")).fetchall()
         assert all(k[0] == "code" for k in kinds)
@@ -166,7 +180,8 @@ def test_rejected_info_story_reruns_spec_pipeline(client):
     assert second["base_ref"] is None
     assert second["verify_result"] == {"applicable": False}
 
-    assert client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"}).json()["status"] == "done"
+    r = client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
+    assert r.json()["status"] == "done"
 
 
 # ---- prep: child stories are the deliverable ----------------------------
@@ -256,44 +271,22 @@ def test_code_story_still_walks_the_full_pipeline(tmp_path, monkeypatch):
     repo = init_repo(tmp_path)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "kinds-code.db"))
 
-    class ScriptedGateway:
-        def __init__(self):
-            self.calls = 0
+    gw = TakeInGW(write_path="feature.py", write_content="VALUE = 1\n")
+    log = use_script_fake(tmp_path, monkeypatch, gw)
 
-        async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
-            from app.providers import Delta as D
-            from app.providers import ToolCall as TC
-            from app.providers import Usage as U
-
-            self.calls += 1
-            if self.calls == 1:  # spec
-                yield D(text=MINIMAL_SPEC)
-            if self.calls == 2:  # ai review of spec
-                yield D(text="fine\n\nVERDICT: APPROVED")
-            if self.calls == 3:  # coder: write a file
-                yield TC(
-                    id="w1",
-                    name="write_file",
-                    arguments=json.dumps(
-                        {"path": "feature.py", "content": "VALUE = 1\n"}
-                    ),
-                )
-            if self.calls == 4:  # coder final text
-                yield D(text="implemented feature.py")
-            if self.calls == 5:  # code review
-                yield D(text="diff matches spec\n\nVERDICT: APPROVED")
-            yield U(prompt_tokens=1, completion_tokens=1)
-
-    with TestClient(create_app(gateway=ScriptedGateway())) as client:
+    with TestClient(create_app(gateway=gw)) as client:
         client.patch(
             "/api/v1/settings",
             json={
                 "story_poll_interval": 0.05,
                 "project_root": repo,
                 "write_tools_enabled": True,
+                "default_model": "echo/dev",
             },
         )
-        story = client.post("/api/v1/stories", json={"title": "feature X"}).json()
+        story = client.post(
+            "/api/v1/stories", json={"title": "feature X", "execution": "headless"}
+        ).json()
         assert story["kind"] == "code"
         client.post(f"/api/v1/stories/{story['id']}/queue")
 
@@ -318,6 +311,7 @@ def test_code_story_still_walks_the_full_pipeline(tmp_path, monkeypatch):
         reviewed = settle(30)
         assert reviewed["base_ref"], "code story must have a worktree base"
         assert "feature.py" in (reviewed.get("code_diff") or "")
+        assert len(cli_prompts(log, "code")) == 1
 
         diff = client.get(f"/api/v1/stories/{story['id']}/diff")
         assert diff.status_code == 200, diff.text
@@ -329,87 +323,44 @@ def test_code_story_still_walks_the_full_pipeline(tmp_path, monkeypatch):
         assert not (Path(repo) / ".fubala-worktrees" / story["id"]).exists()
 
 
-def test_prep_spec_writer_creates_children_and_approval_passes(tmp_path, monkeypatch):
-    from conftest import FakeGateway
-
-    from app.providers import ToolCall
-
-    class PrepGateway(FakeGateway):
-        prep_id = ""
-        schemas: list = []
-
-        async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
-            last = messages[-1]
-            first_msg = messages[1].get("content") if len(messages) > 1 else ""
-            if (
-                isinstance(first_msg, str)
-                and first_msg.startswith("=== SPEC REQUEST ===")
-                and last.get("role") != "tool"
-            ):
-                self.schemas = tools or []
-                yield ToolCall(
-                    id="c1",
-                    name="create_story",
-                    arguments=json.dumps(
-                        {
-                            "title": "Child one",
-                            "description": "do it",
-                            "depends_on": [self.prep_id],
-                        }
-                    ),
-                )
-                return
-            async for item in super().stream_chat(
-                model=model, messages=messages, tools=tools,
-                max_output_tokens=max_output_tokens,
-            ):
-                yield item
-
-    gw = PrepGateway()
-    monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "prep.db"))
-    with TestClient(create_app(gateway=gw)) as client:
-        client.patch("/api/v1/settings", json={"story_poll_interval": 0.05})
-        epic = client.post("/api/v1/epics", json={"title": "e"}).json()
-        project = client.post(
-            "/api/v1/projects", json={"name": "p", "root": str(tmp_path)}
-        ).json()
-        prep = create_story(
-            client, kind="prep", epic_id=epic["id"], project_id=project["id"]
-        )
-        gw.prep_id = prep["id"]
-        client.post(f"/api/v1/stories/{prep['id']}/queue")
-        done = wait_for_status(client, prep["id"], "human_review")
-        assert "create_story" in [t["function"]["name"] for t in gw.schemas]
-
-        children = [
-            s
-            for s in client.get("/api/v1/stories").json()
-            if prep["id"] in (s.get("depends_on") or [])
-        ]
-        assert len(children) == 1
-        assert children[0]["epic_id"] == epic["id"]
-        assert children[0]["project_id"] == project["id"]
-        assert children[0]["id"] in done["spec"]
-
-        final = client.post(f"/api/v1/stories/{prep['id']}/approve", json={"by": "t"})
-        assert final.status_code == 200, final.text
-        assert final.json()["status"] == "done"
+# ---- approve at the spec gate needs write tools for code stories ----------
 
 
-def test_code_story_spec_writer_has_no_create_story(client, gateway, monkeypatch):
-    from app.agent_tools import ToolBox
-
-    seen: list[dict] = []
-    real = ToolBox.schemas
-
-    def spy(self):
-        out = real(self)
-        seen.append({"prep": self.prep_parent_id, "names": [t["function"]["name"] for t in out]})
-        return out
-
-    monkeypatch.setattr(ToolBox, "schemas", spy)
+def test_code_spec_approve_with_write_tools_off_is_refused(client):
     story = create_story(client)
     client.post(f"/api/v1/stories/{story['id']}/queue")
     wait_for_status(client, story["id"], "human_review")
-    assert seen and all("create_story" not in s["names"] for s in seen)
-    assert all(s["prep"] is None for s in seen)
+    client.patch("/api/v1/settings", json={"write_tools_enabled": False})
+
+    res = client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
+    assert res.status_code == 409
+    assert "write_tools_enabled" in res.json()["detail"]
+    detail = client.get(f"/api/v1/stories/{story['id']}").json()
+    assert detail["status"] == "human_review"
+    assert "spec_approved" not in [e["kind"] for e in detail["events"]]
+
+
+def test_code_spec_approve_with_write_tools_on_executes(client):
+    story = create_story(client)
+    client.post(f"/api/v1/stories/{story['id']}/queue")
+    wait_for_status(client, story["id"], "human_review")
+    client.patch("/api/v1/settings", json={"write_tools_enabled": True})
+
+    res = client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
+    assert res.status_code == 200
+    assert res.json()["status"] == "executing"
+
+
+def test_info_and_prep_approve_with_write_tools_off_finish(client):
+    client.patch("/api/v1/settings", json={"write_tools_enabled": False})
+    info = create_story(client, kind="info")
+    prep = create_story(client, kind="prep")
+    for s in (info, prep):
+        client.post(f"/api/v1/stories/{s['id']}/queue")
+        wait_for_status(client, s["id"], "human_review")
+    create_story(client, title="Child step", depends_on=[prep["id"]])
+
+    for s in (info, prep):
+        res = client.post(f"/api/v1/stories/{s['id']}/approve", json={"by": "t"})
+        assert res.status_code == 200
+        assert res.json()["status"] == "done"

@@ -254,3 +254,21 @@ def test_judge_stores_ci_status_from_gitea(client, tmp_path):
         assert ci_status() == "success"
     finally:
         server.shutdown()
+
+
+def test_disabled_project_queued_story_is_not_picked_up(client, tmp_path, monkeypatch):
+    runner, project, _ = _setup(client, tmp_path)
+    _no_judge(monkeypatch)
+    client.patch(f"/api/v1/projects/{project['id']}", json={"enabled": False})
+    with runner_session(runner) as db:
+        for b in db.exec(select(TrainBatch)).all():
+            b.ci_status = "success"
+            db.add(b)
+        db.commit()
+    sid = _queue(client, project["id"])
+    for _ in range(2):
+        _tick(client, runner)
+        assert _status(runner, sid) == "queued"
+    client.patch(f"/api/v1/projects/{project['id']}", json={"enabled": True})
+    _tick(client, runner)
+    assert _status(runner, sid) != "queued"

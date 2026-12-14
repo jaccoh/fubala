@@ -16,6 +16,8 @@ class Settings(BaseSettings):
     )
 
     database_path: Path = BACKEND_ROOT / "data" / "fubala.db"
+    # Empty = SQLite at database_path; else a postgresql+psycopg URL.
+    database_url: str = ""
     # Bind host for uvicorn (FUBALA_HOST). A self-update restart reuses this
     # so the server always comes back on the interface it was started with.
     host: str = "127.0.0.1"

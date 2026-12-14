@@ -5,8 +5,8 @@ is progress ticks / status-change info lines pushed through the SDK Context
 object, which must never surface failures in the return string. Calls with no
 ctx (direct coroutines, as the rest of the suite does) keep working.
 
-Uses the same direct-call mechanics as test_external_execution.py's
-_mcp_setup: monkeypatch app.mcp_tools._get, then asyncio.run the tool.
+Uses direct-call mechanics: monkeypatch app.mcp_tools._get, then
+asyncio.run the tool.
 """
 
 import asyncio

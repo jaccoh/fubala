@@ -5,7 +5,11 @@ import { DiffViewer } from "@/components/DiffViewer";
 import { Markdown } from "@/components/MessageItem";
 import { verdictBadge } from "@/components/boardColumns";
 import { BADGE, FIELD_LABEL, PANEL } from "@/components/ui";
-import { OUTCOME_STATUSES, OutcomeSection } from "@/components/story/OutcomeSection";
+import {
+  DeliberateFailSection,
+  OUTCOME_STATUSES,
+  OutcomeSection,
+} from "@/components/story/OutcomeSection";
 import { StoryForm } from "@/components/story/StoryForm";
 import { StoryHistory, StoryNotes } from "@/components/story/StoryTimeline";
 import type { Epic, Project, Story, StoryActivityEvent, StoryDetail, StoryProgress } from "@/types";
@@ -84,6 +88,21 @@ export function StoryBody({
           projects={projects}
           patchStory={patchStory}
         />
+      )}
+
+      {!EDITABLE_STATUSES.includes(live.status) && (live.refs ?? []).length > 0 && (
+        <section>
+          <h3 className={`mb-1 ${FIELD_LABEL}`}>References (read-only)</h3>
+          <ul className="space-y-0.5 font-mono text-[11px] text-zinc-400">
+            {(live.refs ?? []).map((ref) => (
+              <li key={ref}>{ref}</li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {live.status === "failed" && live.fail_kind === "deliberate" && (
+        <DeliberateFailSection live={live} />
       )}
 
       {isOutcome && <OutcomeSection live={live} detail={detail} verify={outcomeVerify} />}

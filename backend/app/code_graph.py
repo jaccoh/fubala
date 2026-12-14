@@ -45,6 +45,7 @@ import shlex
 import shutil
 import sqlite3
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -266,7 +267,10 @@ def _callers(db: Path, qualified: str) -> list[tuple[str, str, bool]]:
 
 
 def render_report(
-    changes: dict[str, Any], impact: dict[str, Any] | None, db: Path, worktree: Path
+    changes: dict[str, Any],
+    impact: dict[str, Any] | None,
+    callers_of: Callable[[str], list[tuple[str, str, bool]]],
+    worktree: Path,
 ) -> str:
     lines: list[str] = []
     functions = [
@@ -279,7 +283,7 @@ def render_report(
     for fn in functions[:60]:
         rel = _rel(str(fn.get("file_path", "")), worktree)
         lines.append(f"- {fn.get('name')} ({rel}:{fn.get('line_start')})")
-        callers = _callers(db, str(fn.get("qualified_name", "")))
+        callers = callers_of(str(fn.get("qualified_name", "")))
         if not callers:
             lines.append("  - no callers in the graph")
         for name, file_path, covered in callers[:30]:
@@ -321,9 +325,88 @@ def impact_report(worktree: Path, base_ref: str, out_dir: Path) -> str | None:
         impact = _json(
             _run(worktree, out_dir, "impact", "--base", base_ref, timeout=REPORT_TIMEOUT)
         )
-        return render_report(changes, impact, out_dir / "graph.db", worktree)
+        db = out_dir / "graph.db"
+        return render_report(changes, impact, lambda qn: _callers(db, qn), worktree)
     except Exception:  # noqa: BLE001 - fail open
         log.warning("code graph impact report failed", exc_info=True)
+        return None
+
+
+_POD_REPORT_PY = """\
+import json, sys
+d = sys.argv[1]
+
+
+def load(name):
+    try:
+        text = open(d + "/" + name).read()
+        data, _ = json.JSONDecoder().raw_decode(text[text.find("{"):])
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+changes, impact = load("changes.json"), load("impact.json")
+callers = {}
+for f in (changes.get("changed_functions") or [])[:60]:
+    if isinstance(f, dict) and not f.get("is_test"):
+        qn = str(f.get("qualified_name", ""))
+        try:
+            callers[qn] = _callers(d + "/graph.db", qn)[:30]
+        except Exception:
+            callers[qn] = []
+print(json.dumps({"changes": changes, "impact": impact, "callers": callers}))
+"""
+
+
+def pod_impact_command(repo_dir: str, base_ref: str) -> str:
+    """One shell command for the worker pod: build the graph, bring it to the
+    story's HEAD, run detect-changes and impact, then print one JSON object
+    `{changes, impact, callers}` (the `_callers` lookups run on the pod's graph)."""
+    import inspect
+
+    def cmd(sub: str, *args: str, limit: float) -> str:
+        line = shlex.join(argv(sub, "--repo", repo_dir, *args, local=False))
+        return f"timeout {int(limit)} {line}"
+
+    d = POD_DATA_DIR
+    py = "from __future__ import annotations\nimport sqlite3\n" + inspect.getsource(_callers)
+    py = py + "\n" + _POD_REPORT_PY
+    base = ("--base", base_ref)
+    steps = [
+        f"mkdir -p {d}",
+        f"export CRG_DATA_DIR={d} CRG_HOME={d}/_home",
+        f"{cmd('build', limit=POD_BUILD_TIMEOUT)} >/dev/null 2>&1 || exit 1",
+        f"{cmd('update', *base, limit=REPORT_TIMEOUT)} >/dev/null 2>&1 || exit 1",
+        f"{cmd('detect-changes', *base, limit=REPORT_TIMEOUT)} "
+        f">{d}/changes.json 2>/dev/null || exit 1",
+        f"{cmd('impact', *base, limit=REPORT_TIMEOUT)} >{d}/impact.json 2>/dev/null || true",
+        f"python3 -I -c {shlex.quote(py)} {d}",
+    ]
+    return "\n".join(steps)
+
+
+def parse_pod_impact(out: str, repo_dir: str) -> str | None:
+    """The report from `pod_impact_command` output (its last JSON line), or
+    None. Fails open."""
+    try:
+        lines = [ln.strip() for ln in (out or "").splitlines() if ln.strip().startswith("{")]
+        if not lines:
+            return None
+        data = json.loads(lines[-1])
+        changes = data.get("changes")
+        if not isinstance(changes, dict) or not changes:
+            return None
+        impact = data.get("impact")
+        table = data.get("callers") if isinstance(data.get("callers"), dict) else {}
+        return render_report(
+            changes,
+            impact if isinstance(impact, dict) and impact else None,
+            lambda qn: [(str(n), str(f), bool(c)) for n, f, c in table.get(qn) or []],
+            Path(repo_dir),
+        )
+    except Exception:  # noqa: BLE001 - fail open
+        log.warning("code graph pod report unparseable", exc_info=True)
         return None
 
 

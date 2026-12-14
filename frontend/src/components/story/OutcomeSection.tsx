@@ -8,6 +8,7 @@ import type {
   VerifyLaneCounts,
 } from "@/types";
 import { verdictBadge } from "@/components/boardColumns";
+import { Markdown } from "@/components/MessageItem";
 import { BADGE, badgeTone, PANEL } from "@/components/ui";
 
 /** Statuses where the story is finished enough to lead with the outcome. */
@@ -42,6 +43,41 @@ export function reviewTeaser(review: string | null | undefined, maxChars = 240):
 /** `N passed · M failed · K skipped · E errors` for one lane or the totals. */
 export function countsLine(c: VerifyLaneCounts): string {
   return `${c.passed ?? 0} passed · ${c.failed ?? 0} failed · ${c.skipped ?? 0} skipped · ${c.errors ?? 0} errors`;
+}
+
+/** Split `deliberate: <reason> | missing: <m> | unblock: <u>` (runner._fail_deliberate). */
+export function parseDeliberateError(error: string | null | undefined): {
+  reason: string;
+  missing: string;
+  unblock: string;
+} {
+  const m = /^deliberate: (.*) \| missing: (.*) \| unblock: (.*)$/s.exec(error ?? "");
+  return m
+    ? { reason: m[1], missing: m[2], unblock: m[3] }
+    : { reason: error ?? "", missing: "(not stated)", unblock: "(not stated)" };
+}
+
+/** Failed-by-choice block: why the session stopped, what is missing, what unblocks it. */
+export function DeliberateFailSection({ live }: { live: Story }) {
+  const fail = parseDeliberateError(live.error);
+  return (
+    <section className={PANEL}>
+      <div className="mb-2 flex flex-wrap items-center gap-2">
+        <h3 className="text-[11px] font-semibold tracking-wide text-zinc-200 uppercase">
+          Deliberate fail
+        </h3>
+        <span className="font-mono text-[11px] text-zinc-400">
+          fail #{live.deliberate_fail_count}
+          {live.last_fail_tokens != null && ` · ${live.last_fail_tokens} tokens`}
+        </span>
+      </div>
+      <dl className="space-y-1 text-sm text-zinc-200">
+        <div><dt className="inline text-zinc-500">Reason: </dt><dd className="inline">{fail.reason}</dd></div>
+        <div><dt className="inline text-zinc-500">Missing: </dt><dd className="inline">{fail.missing}</dd></div>
+        <div><dt className="inline text-zinc-500">Unblock: </dt><dd className="inline">{fail.unblock}</dd></div>
+      </dl>
+    </section>
+  );
 }
 
 /**
@@ -106,11 +142,38 @@ export function OutcomeSection({
           ))}
         </ul>
       )}
+      {live.scope_verdict && (
+        <p className="mb-2 font-mono text-[11px] text-zinc-400">
+          <span
+            className={`${BADGE} ${
+              live.scope_verdict === "in_scope"
+                ? "border-zinc-700/70 bg-zinc-800/40 text-zinc-400"
+                : "border-amber-700/50 bg-amber-950/30 text-amber-400"
+            }`}
+          >
+            scope: {live.scope_verdict}
+          </span>{" "}
+          {live.scope_verdict_reason}
+          {live.scope_verdict_at && ` · ${new Date(live.scope_verdict_at).toLocaleString()}`}
+        </p>
+      )}
       {summary ? (
         <p className="text-sm leading-relaxed text-zinc-200">{summary}</p>
       ) : (
         <p className="font-mono text-[11px] text-zinc-600">no summary yet</p>
       )}
+      <div className="mt-3">
+        <span className="text-[10px] font-semibold tracking-wide text-zinc-500 uppercase">
+          Coder&apos;s note
+        </span>
+        {live.coder_note?.trim() ? (
+          <Markdown content={live.coder_note} />
+        ) : (
+          <p className="font-mono text-[11px] text-zinc-600">
+            (no completion note: the coder ended without a summary)
+          </p>
+        )}
+      </div>
       {verify && !notApplicable && (
         <div className="mt-3">
           <div className="mb-1.5 flex flex-wrap items-center gap-2">

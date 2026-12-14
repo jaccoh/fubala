@@ -5,7 +5,8 @@ from __future__ import annotations
 import logging
 import sys
 
-from app import __main__, config, main as app_main
+from app import __main__, config
+from app import main as app_main
 
 
 def _fake_uvicorn_run(monkeypatch, calls: dict) -> None:
@@ -84,7 +85,7 @@ def test_cli_host_mismatch_warns_exactly_once(monkeypatch, caplog):
 def test_cli_host_equals_form_mismatch_warns(monkeypatch, caplog):
     """--host=X spelling is parsed the same way."""
     monkeypatch.setattr(app_main, "_HOST_MISMATCH_WARNED", False)
-    monkeypatch.setattr(sys, "argv", ["uvicorn", "--host=10.0.0.5", "app.main:app"])
+    monkeypatch.setattr(sys, "argv", ["uvicorn", "--host=203.0.113.5", "app.main:app"])
     _patch_default_settings(monkeypatch)
 
     with caplog.at_level(logging.WARNING, logger="app.main"):
@@ -92,7 +93,7 @@ def test_cli_host_equals_form_mismatch_warns(monkeypatch, caplog):
 
     records = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(records) == 1
-    assert "10.0.0.5" in records[0].getMessage()
+    assert "203.0.113.5" in records[0].getMessage()
     assert "127.0.0.1" in records[0].getMessage()
 
 

@@ -1,25 +1,35 @@
 import type {
   AppSettings,
+  DiskUsage,
   BriefSaveResult,
-  DoneEvent,
   Epic,
-  PermissionRequestInfo,
   Project,
+  ProjectForge,
+  RegenerateRule,
   ProjectBrief,
+  ProjectDigest,
+  ProjectReviewStatus,
+  ProjectScope,
+  ScopeSaveResult,
   ProjectBriefVersionInfo,
+  PostMergeOnRed,
   ProjectDelivery,
   ModelsResponse,
+  MyWorkResponse,
+  RetentionPreview,
   PresetInfo,
   ProviderInfo,
   ProviderLimit,
-  SessionDetail,
-  SessionInfo,
   Story,
   StoryDetail,
   StoryExecution,
   StoryGate,
   StoryNote,
   Tier,
+  ReviewCycle,
+  Schedule,
+  ScheduleInput,
+  ProjectEpicList,
   TrainBatch,
 } from "@/types";
 
@@ -49,6 +59,22 @@ export class UnauthorizedError extends Error {
     super(message);
     this.name = "UnauthorizedError";
   }
+}
+
+export interface HumanTokenItem {
+  id: number;
+  label: string;
+  hint: string;
+  created_at: string;
+  revoked_at: string | null;
+}
+
+export interface HumanTokenIssued {
+  id: number;
+  label: string;
+  hint: string;
+  created_at: string;
+  token: string;
 }
 
 /** POST the API token once to mint the `fubala_session` cookie.
@@ -100,39 +126,23 @@ export const api = {
     return (await res.json()) as HealthStatus;
   },
   models: () => req<ModelsResponse>("/models"),
-  listSessions: () => req<SessionInfo[]>("/chat/sessions"),
-  createSession: (body: { title?: string; model?: string; project_id?: string }) =>
-    req<SessionInfo>("/chat/sessions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    }),
-  getSession: (id: string) => req<SessionDetail>(`/chat/sessions/${id}`),
-  patchSession: (id: string, body: { title?: string; model?: string; project_id?: string | null }) =>
-    req<SessionInfo>(`/chat/sessions/${id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    }),
-  deleteSession: async (id: string) => {
-    const res = await fetch(`${BASE}/chat/sessions/${id}`, { method: "DELETE" });
-    if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
-  },
 
   // ---- stories -------------------------------------------------------
 
   listStories: () => req<Story[]>("/stories"),
+  myWork: (name: string) =>
+    req<MyWorkResponse>(`/my_work?as=${encodeURIComponent(name)}`),
   createStory: (body: {
     title: string;
     description?: string;
     acceptance?: string;
     model?: string;
-    skill?: string;
     project_id?: string;
     epic_id?: string;
     depends_on?: string[];
+    refs?: string[];
     /** Explicit per-story override; omit the key to inherit Project.executor. */
-    execution?: "internal" | "external";
+    execution?: "internal" | "headless";
     kind?: string;
     gate_spec?: StoryGate;
     gate_code?: StoryGate;
@@ -170,6 +180,7 @@ export const api = {
     acceptance?: string;
     epic_id?: string | null;
     depends_on?: string[];
+    refs?: string[];
     /** Explicit per-story executor; null clears the override (inherit project). */
     execution?: StoryExecution | null;
     kind?: string;
@@ -189,7 +200,7 @@ export const api = {
   },
   storyAction: (
     id: string,
-    action: "queue" | "unqueue" | "approve" | "reject" | "discard" | "claim" | "complete" | "release",
+    action: "queue" | "unqueue" | "approve" | "reject" | "discard",
     /** JSON body; `max_tool_calls` (number) is accepted on the spec-gate approve. */
     body?: Record<string, string | number>,
   ) =>
@@ -201,11 +212,44 @@ export const api = {
   /** Close a FAILED or HUMAN_REVIEW story as superseded (work made irrelevant by another).
    * Gate stories get their worktree discarded and an open PR commented + closed, best-effort.
    * Throws Error with the server's `detail` on 409 (still running, done, backlog or queued). */
-  supersedeStory: (id: string, by: string, supersededBy: string) =>
+  supersedeStory: (id: string, by: string, supersededBy: string, reason: string) =>
     req<Story>(`/stories/${id}/supersede`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ by, superseded_by: supersededBy }),
+      body: JSON.stringify({ by, superseded_by: supersededBy, reason }),
+    }),
+  /** Intake triage: move an unrefined story to backlog, optionally editing
+   * title/description/acceptance. 403 when `by` is not the coordinator, 409 when
+   * the story is not unrefined. */
+  acceptStory: (
+    id: string,
+    by: string,
+    edits?: { title?: string; description?: string; acceptance?: string },
+  ) => {
+    const body: Record<string, string> = { by };
+    for (const k of ["title", "description", "acceptance"] as const) {
+      const v = edits?.[k];
+      if (v !== undefined) body[k] = v;
+    }
+    return req<Story>(`/stories/${id}/accept`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  },
+  /** Intake triage: decline an unrefined story. 422 on a blank reason. */
+  declineStory: (id: string, by: string, reason: string) =>
+    req<Story>(`/stories/${id}/decline`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ by, reason }),
+    }),
+  /** Intake triage: merge an unrefined story into another story. */
+  mergeIntoStory: (id: string, by: string, target: string) =>
+    req<Story>(`/stories/${id}/merge_into`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ by, target }),
     }),
   /** Re-arm the landing poller for a failed push+PR story (POST /retry with
    * stage "landing"). 409 when the story has no pull request. */
@@ -215,8 +259,16 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ stage: "landing", by }),
     }),
+  /** Retry at stage "queued" on a fresh branch from the target tip (POST
+   * /retry with fresh_branch). 400/409 when the story state forbids it. */
+  retryFresh: (id: string, by: string) =>
+    req<Story>(`/stories/${id}/retry`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ stage: "queued", fresh_branch: true, by }),
+    }),
 
-  // ---- projects & permissions -------------------------------------------
+  // ---- projects -------------------------------------------------------
 
   browseFolders: (path?: string) =>
     req<{ path: string; parent: string | null; dirs: { name: string; path: string }[]; home: string }>(
@@ -230,12 +282,15 @@ export const api = {
     verify_command?: string;
     executor?: StoryExecution;
     delivery?: ProjectDelivery;
+    forge?: ProjectForge;
     default_gate_spec?: StoryGate;
     default_gate_code?: StoryGate;
     protected_globs?: string;
     frozen_globs?: string;
+    regenerate_on_conflict?: RegenerateRule[] | null;
     auto_max_diff_lines?: number;
     merge_train?: boolean;
+    land_job?: boolean;
     train_window_s?: number;
     train_max?: number;
     pr_api_base?: string;
@@ -256,16 +311,20 @@ export const api = {
       root?: string;
       extra_paths?: string[];
       verify_command?: string;
+      post_merge_command?: string;
+      post_merge_on_red?: PostMergeOnRed;
       enabled?: boolean;
       executor?: StoryExecution;
       delivery?: ProjectDelivery;
+      forge?: ProjectForge;
       default_gate_spec?: StoryGate;
       default_gate_code?: StoryGate;
       protected_globs?: string;
       frozen_globs?: string;
+      regenerate_on_conflict?: RegenerateRule[] | null;
       auto_max_diff_lines?: number;
-      ab_headless_share?: number;
       merge_train?: boolean;
+      land_job?: boolean;
       train_window_s?: number;
       train_max?: number;
       brief_token_budget?: number;
@@ -280,6 +339,12 @@ export const api = {
   ) =>
     req<Project>(`/projects/${id}`, {
       method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  resumeLanding: (id: string, body: { by: string; reason: string }) =>
+    req<Project>(`/projects/${id}/landing/resume`, {
+      method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     }),
@@ -316,33 +381,126 @@ export const api = {
   },
   listProjectBriefVersions: (id: string) =>
     req<ProjectBriefVersionInfo[]>(`/projects/${id}/brief/versions`),
-  /** The project's merge-train batches (board train panel). */
-  projectTrain: (id: string) => req<TrainBatch[]>(`/projects/${id}/train`),
-  pendingPermissions: () => req<PermissionRequestInfo[]>("/permissions/pending"),
-  decidePermission: (id: string, decision: "approve" | "deny", remember = true) =>
-    req<{ id: string; status: string }>(`/permissions/${id}/decide`, {
+  getProjectDigest: (id: string, since?: string) =>
+    req<ProjectDigest>(
+      `/projects/${id}/digest${since ? `?since=${encodeURIComponent(since)}` : ""}`,
+    ),
+  getProjectReviewStatus: (id: string) =>
+    req<ProjectReviewStatus>(`/projects/${id}/review-status`),
+  listProjectReviewCycles: (id: string) =>
+    req<ReviewCycle[]>(`/projects/${id}/review-cycles`),
+  /** Human only: a 403 throws with the server's detail. */
+  releaseProposal: (id: string) =>
+    req<unknown>(`/stories/${id}/proposal/release`, { method: "POST" }),
+  declineProposal: (id: string, reason: string) =>
+    req<unknown>(`/stories/${id}/proposal/decline`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ decision, remember }),
+      body: JSON.stringify({ reason }),
     }),
+  getProjectScope: (id: string) => req<ProjectScope>(`/projects/${id}/scope`),
+  /** Save a new scope version (human only); a 409 comes back as `ok: false`,
+   *  a 403 throws with the server's detail. */
+  putProjectScope: async (
+    id: string,
+    body: {
+      in_scope: string;
+      out_of_scope: string;
+      boundaries: string;
+      base_version: number;
+      author: string;
+    },
+  ): Promise<ScopeSaveResult> => {
+    const init: RequestInit = {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    };
+    let res = await fetch(`${BASE}/projects/${id}/scope`, init);
+    if (res.status === 401) {
+      await fetch(`${BASE}/auth/session`, { method: "POST" }).catch(() => undefined);
+      res = await fetch(`${BASE}/projects/${id}/scope`, init);
+    }
+    if (res.status === 409) {
+      const detail = (await res.json()).detail as { message: string; current: ProjectScope };
+      return { ok: false, current: detail.current, message: detail.message };
+    }
+    if (res.status === 403) {
+      const detail = (await res.json().catch(() => ({}))).detail;
+      throw new Error(typeof detail === "string" ? detail : "403 Forbidden");
+    }
+    return { ok: true, scope: await json<ProjectScope>(res) };
+  },
+  /** The project's merge-train batches (board train panel). */
+  projectTrain: (id: string) => req<TrainBatch[]>(`/projects/${id}/train`),
 
   // ---- epics -------------------------------------------------------------
 
   listEpics: () => req<Epic[]>("/epics"),
-  createEpic: (body: { title: string; description?: string }) =>
+  listProjectEpics: (projectId: string) =>
+    req<ProjectEpicList>(`/projects/${projectId}/epics`),
+  rankEpic: (projectId: string, epicId: string, rank: number) =>
+    req<ProjectEpicList>(`/projects/${projectId}/epics/${epicId}/rank`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ rank }),
+    }),
+  activateEpic: (id: string) => req<unknown>(`/epics/${id}/activate`, { method: "POST" }),
+  createEpic: (body: {
+    title: string;
+    description?: string;
+    projects?: string[];
+    target_branch?: string;
+  }) =>
     req<Epic>("/epics", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     }),
-  patchEpic: (id: string, body: { title?: string; description?: string; status?: string }) =>
+  patchEpic: (
+    id: string,
+    body: { title?: string; description?: string; status?: string; target_branch?: string },
+  ) =>
     req<Epic>(`/epics/${id}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     }),
+  syncEpicMain: (id: string, project?: string) =>
+    req<unknown>(`/epics/${id}/sync-main`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(project ? { project } : {}),
+    }),
+  promoteEpic: (id: string, by: string, project?: string) =>
+    req<unknown>(`/epics/${id}/promote`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ by, ...(project ? { project } : {}) }),
+    }),
+  abandonEpic: (id: string) => req<unknown>(`/epics/${id}/abandon`, { method: "POST" }),
   deleteEpic: async (id: string) => {
     const res = await fetch(`${BASE}/epics/${id}`, { method: "DELETE" });
+    if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  },
+
+  // ---- schedules ---------------------------------------------------------
+
+  listSchedules: () => req<Schedule[]>("/schedules"),
+  createSchedule: (body: ScheduleInput) =>
+    req<Schedule>("/schedules", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  patchSchedule: (id: string, body: Partial<ScheduleInput>) =>
+    req<Schedule>(`/schedules/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  deleteSchedule: async (id: string) => {
+    const res = await fetch(`${BASE}/schedules/${id}`, { method: "DELETE" });
     if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
   },
 
@@ -414,6 +572,8 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     }),
+  getRetentionPreview: () => req<RetentionPreview>("/settings/retention/preview"),
+  getDiskUsage: () => req<DiskUsage>("/settings/disk-usage"),
   getPromptDefaults: () =>
     req<{ spec_writer_prompt: string; ai_reviewer_prompt: string }>("/settings/prompt_defaults"),
 
@@ -426,21 +586,19 @@ export const api = {
     }),
   deleteApiToken: () =>
     req<{ hint: string | null }>("/auth/token", { method: "DELETE" }),
+  whoami: () => req<{ role: string; bootstrap: boolean }>("/auth/whoami"),
+  listHumanTokens: () => req<HumanTokenItem[]>("/auth/human-tokens"),
+  /** The token value appears exactly once, in this response. */
+  issueHumanToken: (label: string) =>
+    req<HumanTokenIssued>("/auth/human-tokens", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ label }),
+    }),
+  revokeHumanToken: (id: number) =>
+    req<HumanTokenItem>(`/auth/human-tokens/${id}`, { method: "DELETE" }),
   /** Ask the server to set the HttpOnly session cookie (loopback only). */
   mintSession: () => req<{ ok: boolean; cookie: string }>("/auth/session", { method: "POST" }),
-  listRemoteModels: (id: string) =>
-    req<{ model_id: string; skill: "low" | "medium" | "high"; cost: "low" | "medium" | "high" }[]>(
-      `/providers/${id}/remote_models`,
-    ),
-  refreshProviderModels: (id: string, removeMissing = false) =>
-    req<ProviderInfo & { sync?: { added: number; removed: number; seen: number } }>(
-      `/providers/${id}/refresh_models`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ remove_missing: removeMissing }),
-      },
-    ),
   deleteProviderModel: async (id: string, rowId: number) => {
     const res = await fetch(`${BASE}/providers/${id}/models/${rowId}`, { method: "DELETE" });
     if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
@@ -456,61 +614,3 @@ export const api = {
     }
   },
 };
-
-export interface StreamHandlers {
-  onDelta: (text: string) => void;
-  onTool?: (event: { name: string; arguments: string; preview: string }) => void;
-  onDone: (event: DoneEvent) => void;
-  onError: (message: string) => void;
-}
-
-/** POST a chat message and consume the SSE reply stream. */
-export async function streamMessage(
-  sessionId: string,
-  content: string,
-  model: string | null | undefined,
-  handlers: StreamHandlers,
-  signal?: AbortSignal,
-): Promise<void> {
-  const res = await fetch(`${BASE}/chat/sessions/${sessionId}/messages`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ content, ...(model ? { model } : {}) }),
-    signal,
-  });
-  if (!res.ok || !res.body) {
-    const body = await res.json().catch(() => ({}) as { detail?: string });
-    throw new Error(body.detail ?? `${res.status} ${res.statusText}`);
-  }
-
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-
-  const dispatch = (block: string) => {
-    let event = "";
-    let data = "";
-    for (const line of block.split("\n")) {
-      if (line.startsWith("event: ")) event = line.slice(7);
-      else if (line.startsWith("data: ")) data += line.slice(6);
-    }
-    if (!event) return;
-    const payload = data ? JSON.parse(data) : {};
-    if (event === "delta") handlers.onDelta(payload.text as string);
-    else if (event === "tool") handlers.onTool?.(payload);
-    else if (event === "done") handlers.onDone(payload as DoneEvent);
-    else if (event === "error") handlers.onError(payload.message as string);
-  };
-
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let idx: number;
-    while ((idx = buffer.indexOf("\n\n")) !== -1) {
-      dispatch(buffer.slice(0, idx));
-      buffer = buffer.slice(idx + 2);
-    }
-  }
-  if (buffer.trim()) dispatch(buffer);
-}

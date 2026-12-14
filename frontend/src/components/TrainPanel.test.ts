@@ -12,8 +12,8 @@ import { describe, expect, it } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
-import { FailedTests, visibleBatches } from "@/components/TrainPanel";
-import type { TrainBatch } from "@/types";
+import { ConflictRounds, FailedTests, visibleBatches } from "@/components/TrainPanel";
+import type { ConflictRound, TrainBatch } from "@/types";
 
 const batch = (over: Partial<TrainBatch>): TrainBatch =>
   ({
@@ -80,5 +80,47 @@ describe("FailedTests", () => {
 
   it("renders nothing without ids", () => {
     expect(renderToStaticMarkup(createElement(FailedTests, { ids: [] }))).toBe("");
+  });
+});
+
+describe("ConflictRounds", () => {
+  const round = (over: Partial<ConflictRound>): ConflictRound => ({
+    round: 1,
+    max_rounds: 2,
+    files: ["a.py"],
+    landed_ids: [],
+    mode: "coder",
+    outcome: "re-landing",
+    park_reason: null,
+    ...over,
+  });
+  const html = (rounds: ConflictRound[]) =>
+    renderToStaticMarkup(createElement(ConflictRounds, { rounds }));
+
+  it("renders nothing without rounds", () => {
+    expect(html([])).toBe("");
+  });
+
+  it("shows a re-landed round", () => {
+    const out = html([round({})]);
+    expect(out).toContain("round 1/2");
+    expect(out).toContain("a.py");
+    expect(out).toContain("coder");
+    expect(out).toContain("re-landing");
+  });
+
+  it("shows a parked round with its reason in amber", () => {
+    const out = html([
+      round({ outcome: "parked", park_reason: "verify red", mode: "clean merge" }),
+    ]);
+    expect(out).toContain("clean merge");
+    expect(out).toContain("parked: verify red");
+    expect(out).toContain("text-amber-400");
+  });
+
+  it("shows a running round", () => {
+    const out = html([round({ round: 2, outcome: "running", mode: null })]);
+    expect(out).toContain("round 2/2");
+    expect(out).toContain("running");
   });
 });

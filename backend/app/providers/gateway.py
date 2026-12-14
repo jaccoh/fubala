@@ -1,19 +1,18 @@
 """Model gateway: one streaming interface over every provider.
 
 All chat traffic goes through ProviderGateway.stream_chat — nothing else in the
-app is allowed to know how a provider is reached. LiteLLM is an implementation
-detail of LiteLLMGateway, imported lazily so startup (and tests) stay fast.
+app is allowed to know how a provider is reached. Every model call goes through
+the Claude Code CLI; `echo` streams locally.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Protocol
 
-from ..registry import ProviderRegistry, ResolvedModel
+from ..registry import ProviderRegistry
 
 # Events yielded by stream_chat, in order. Usage (when the provider reports it)
 # arrives as the final event.
@@ -80,30 +79,6 @@ class StreamIdleTimeout(GatewayError):
     agent's round retries run out."""
 
 
-def _provider_code(exc: Exception) -> str | None:
-    """Best-effort provider error code from the exception body, e.g. z.ai
-    `{"error": {"code": "1302"}}` or Anthropic `{"error": {"type":
-    "rate_limit_error"}}`. Falls back to the exception's own `code`."""
-    candidates: list = [getattr(exc, "body", None)]
-    text = str(exc)
-    start = text.find("{")
-    if start != -1:
-        try:
-            candidates.append(json.loads(text[start : text.rfind("}") + 1]))
-        except ValueError:
-            pass
-    for body in candidates:
-        if not isinstance(body, dict):
-            continue
-        err = body.get("error", body)
-        if isinstance(err, dict):
-            for key in ("code", "type"):
-                if err.get(key) not in (None, ""):
-                    return str(err[key])
-    code = getattr(exc, "code", None)
-    return str(code) if code not in (None, "") else None
-
-
 class ProviderGateway(Protocol):
     def stream_chat(
         self,
@@ -154,6 +129,11 @@ _ECHO_CODE_REVIEW = """### Code review
 
 VERDICT: APPROVED"""
 
+_ECHO_CODER_SUMMARY = """Implemented the spec.
+
+- no files changed (echo coder is text-only)
+- verified: nothing to verify"""
+
 _ECHO_USAGE = Usage(prompt_tokens=12, completion_tokens=150)
 
 _ECHO_SPEC = """## Goal
@@ -185,7 +165,7 @@ token-by-token into the live log while the board watched.
 
 
 class LiteLLMGateway:
-    """Routes models through LiteLLM; `echo` providers stream locally."""
+    """Routes models through the Claude Code CLI; `echo` providers stream locally."""
 
     def __init__(
         self,
@@ -197,7 +177,7 @@ class LiteLLMGateway:
         # max seconds between chunks (Settings.stream_idle_timeout_seconds);
         # None or <= 0 disables the bound
         self.stream_idle_timeout = stream_idle_timeout
-        # sent as max_tokens on every litellm call (see Settings.max_output_tokens)
+        # default output budget (see Settings.max_output_tokens)
         self.max_output_tokens = max_output_tokens
 
     async def stream_chat(
@@ -219,27 +199,7 @@ class LiteLLMGateway:
             elif last.startswith("=== CODE REVIEW REQUEST ==="):
                 text = _ECHO_CODE_REVIEW
             elif last.startswith("=== CODE REQUEST ==="):
-                # a real tool-calling coder demo: write one file, then summarize
-                if any(m.get("role") == "tool" for m in messages):
-                    summary = (
-                        "Implemented the spec.\n\n- wrote echo-feature.md\n"
-                        "- verified: file content matches acceptance checks"
-                    )
-                    for word in summary.split(" "):
-                        yield Delta(word + " ")
-                        await asyncio.sleep(0.01)
-                    yield _ECHO_USAGE
-                    return
-                yield ToolCall(
-                    id="echo_write",
-                    name="write_file",
-                    arguments='{"path": "echo-feature.md", "content": '
-                    '"# Executed by the echo coder\\n\\nThis file was written by a '
-                    'tool-calling agent inside an isolated git worktree.\\n\\n'
-                    '- [x] spec implemented\\n- [x] diff generated\\n"}',
-                )
-                yield _ECHO_USAGE
-                return
+                text = _ECHO_CODER_SUMMARY
             else:
                 text = _ECHO_REPLY
             for word in text.split(" "):
@@ -247,8 +207,11 @@ class LiteLLMGateway:
                 await asyncio.sleep(0.01)
             yield _ECHO_USAGE
             return
-        if resolved.provider.kind == "claude_code":
-            # a Max OAuth token only works through the Claude Code CLI
+        from .claude_code import is_cli_provider
+
+        if is_cli_provider(resolved.provider):
+            # a Max OAuth token or an Anthropic-compatible endpoint (z.ai
+            # plan) runs through the Claude Code CLI
             from .claude_code import stream_claude_code
 
             key = self.registry.effective_key(resolved.provider)
@@ -258,138 +221,7 @@ class LiteLLMGateway:
             ):
                 yield event
             return
-        async for event in self._stream_litellm(
-            resolved, messages, tools, max_output_tokens=max_output_tokens
-        ):
-            yield event
-
-    async def _stream_litellm(
-        self,
-        resolved: ResolvedModel,
-        messages: list[dict],
-        tools: list[dict] | None = None,
-        max_output_tokens: int | None = None,
-    ) -> AsyncIterator[StreamEvent]:
-        import litellm  # lazy: heavy import, not needed for echo/tests
-
-        provider = resolved.provider
-        kwargs: dict = {}
-        if provider.kind == "litellm":
-            lm_model = f"{provider.litellm_prefix or provider.id}/{resolved.model_id}"
-        elif provider.kind == "openai_compatible":
-            lm_model = f"openai/{resolved.model_id}"
-            base_url = provider.base_url
-            if not base_url:
-                raise GatewayError(f"provider {provider.id}: missing base_url")
-            kwargs["api_base"] = base_url
-        else:  # pragma: no cover - guarded by registry kinds
-            raise GatewayError(f"provider {provider.id}: unsupported kind {provider.kind}")
-
-        # a custom base_url always wins, for either kind (e.g. an "openai"
-        # preset pointed at a proxy); keys resolve DB-first, env fallback
-        if provider.base_url:
-            kwargs["api_base"] = provider.base_url
-        key = self.registry.effective_key(provider)
-        if key:
-            kwargs["api_key"] = key
-
-        try:
-            call_kwargs = dict(kwargs)
-            if tools:
-                call_kwargs["tools"] = tools
-            # per-call budget (the agent escalates it on a cap hit) wins; else
-            # the gateway default (Settings.max_output_tokens)
-            budget = max_output_tokens or self.max_output_tokens
-            if budget:
-                call_kwargs["max_tokens"] = budget
-            idle = self.stream_idle_timeout
-            if idle is not None and idle <= 0:
-                idle = None
-
-            def _stalled() -> StreamIdleTimeout:
-                return StreamIdleTimeout(
-                    f"[{provider.id}] MidStreamIdleTimeout: no chunk for {idle:g}s",
-                    error_type="MidStreamIdleTimeout",
-                    model=resolved.canonical,
-                )
-
-            try:
-                response = await asyncio.wait_for(
-                    litellm.acompletion(
-                        model=lm_model,
-                        messages=messages,
-                        stream=True,
-                        stream_options={"include_usage": True},
-                        **call_kwargs,
-                    ),
-                    idle,
-                )
-            except TimeoutError:
-                raise _stalled() from None
-            iterator = response.__aiter__()
-            # streamed tool calls arrive as argument fragments per index
-            pending: dict[int, dict] = {}
-            finish_reason: str | None = None
-            while True:
-                try:
-                    chunk = await asyncio.wait_for(iterator.__anext__(), idle)
-                except StopAsyncIteration:
-                    break
-                except TimeoutError:
-                    aclose = getattr(response, "aclose", None)
-                    if aclose is not None:
-                        try:
-                            await aclose()
-                        except Exception:  # noqa: BLE001 - a dead stream may raise on close
-                            pass
-                    raise _stalled() from None
-                if chunk.choices:
-                    choice = chunk.choices[0]
-                    delta = choice.delta
-                    text = delta.content
-                    if text:
-                        yield Delta(text)
-                    for tc in getattr(delta, "tool_calls", None) or []:
-                        slot = pending.setdefault(tc.index, {"id": "", "name": "", "args": ""})
-                        if tc.id:
-                            slot["id"] = tc.id
-                        if tc.function and tc.function.name:
-                            slot["name"] = tc.function.name
-                        if tc.function and tc.function.arguments:
-                            slot["args"] += tc.function.arguments
-                    # the LAST streamed chunk carries the provider's stop
-                    # reason for the round; keep overwriting so it survives
-                    reason = getattr(choice, "finish_reason", None)
-                    if reason:
-                        finish_reason = reason
-                usage = getattr(chunk, "usage", None)
-                if usage:
-                    yield Usage(
-                        prompt_tokens=usage.prompt_tokens or 0,
-                        completion_tokens=usage.completion_tokens or 0,
-                        finish_reason=finish_reason,
-                    )
-            for slot in sorted(pending.values(), key=lambda x: x["id"]):
-                if slot["name"]:
-                    yield ToolCall(
-                        id=slot["id"] or f"call_{slot['name']}",
-                        name=slot["name"],
-                        arguments=slot["args"] or "{}",
-                    )
-        except GatewayError:
-            raise
-        except Exception as e:  # litellm raises many provider-specific types
-            prompt_tokens: int | None = None
-            try:
-                prompt_tokens = int(litellm.token_counter(model=lm_model, messages=messages))
-            except Exception:  # noqa: BLE001 - tokenizer missing/offline: None is fine
-                pass
-            status = getattr(e, "status_code", None)
-            raise GatewayError(
-                f"[{provider.id}] {type(e).__name__}: {e}",
-                http_status=status if isinstance(status, int) else None,
-                error_type=type(e).__name__,
-                provider_code=_provider_code(e),
-                model=resolved.canonical,
-                prompt_tokens=prompt_tokens,
-            ) from e
+        raise GatewayError(
+            f"provider {resolved.provider.id}: kind {resolved.provider.kind} "
+            "is no longer supported (headless-only)"
+        )

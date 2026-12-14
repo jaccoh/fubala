@@ -2,31 +2,38 @@
 diff, never against a slice of it.
 
 Incident (merge train 50a9f97c): a rework whose fix lived in an earlier
-chunk was marked "not in this chunk" -> NOT ADDRESSED. Chunking is gone: the
-review is ONE read-only session whose prompt carries the reasons, the capped
-diff and a list of the changed files the cap cut (read from the worktree),
+chunk was marked "not in this chunk" -> NOT ADDRESSED. The reviewer always
+gets the whole diff: one prompt up to the size threshold, one prompt per file
+(each with the reasons and the full list of changed files) plus a summary
+above it. The reasons are answered in the verdict turn, against all files,
 and a point that only frames the others answers 'framing - see reasons n-m'
 with no file:line required.
 
-Reuses the test_execution harness (spec -> approve -> coder -> human gate
--> reject -> rerun -> code review); the capped-diff shape follows
-test_reviewer_diff_cap.py.
+Code rounds run through the fake claude CLI in script mode via
+headless_helpers (spec -> approve -> coder -> human gate -> reject -> rerun
+-> code review); the spec and review phases stay on the app gateway. The
+per-file shape follows test_reviewer_diff_cap.py.
 """
 
 import json
 
 from fastapi.testclient import TestClient
-from test_execution import (
+from headless_helpers import (
     ReasonedRetryGW,
     _takein_story_to_review_gate,
+    cli_prompts,
+    use_script_fake,
+)
+from test_execution import (
     _takein_wait_terminal,
     init_repo,
 )
 
 from app.main import create_app
+from app.runner import StoryRunner
 
-# written into big.py, whose diff alone exceeds the patched 2000-char chunk
-# cap, so big.py opens chunk 1 — anything written after it lands in chunk 2
+# written into big.py, whose diff alone exceeds the patched 2000-char
+# threshold, so the review goes one file per prompt
 BIG_MARKER = "BIG_FILE_MARKER_5DF7"
 CANCEL_MARKER = "CANCELLED = True"
 REASON = "add the cancel flag to cancel.py"
@@ -34,11 +41,11 @@ REASON_HEAD = "add the cancel flag to cancel.py"
 
 
 class _ChunkedReasonGW(ReasonedRetryGW):
-    """Marker-routed gateway for a rework diff past the prompt's diff cap.
+    """Marker-routed gateway for a rework diff past the per-file threshold.
 
     Round 1's coder writes big.py (~2.4k chars); the post-reject rerun adds
-    cancel.py, the change the human asked for. With the cap patched to 2000
-    chars, cancel.py is cut from the prompt's diff and listed as not shown.
+    cancel.py, the change the human asked for. With the threshold patched to
+    2000 chars, big.py and cancel.py each get their own review prompt.
 
     `judgement_replies` is consumed in order by the reviews that carry the
     reasons section.
@@ -49,47 +56,26 @@ class _ChunkedReasonGW(ReasonedRetryGW):
         self.judgement_replies = list(judgement_replies)
         self.judgements = 0
 
+    def script_env(self) -> dict[str, str]:
+        return {
+            **super().script_env(),
+            "FAKE_CLAUDE_WRITE_PATH": "big.py",
+            # round 1: only the big file -> the first review is already
+            # per file, and nothing addresses the human's reason yet
+            "FAKE_CLAUDE_WRITE_CONTENT": (
+                f"# big file\nMARKER = '{BIG_MARKER}'\n" + "VALUE = 1\n" * 320
+            ),
+            # the rerun adds the change the human asked for; git orders
+            # big.py before cancel.py, so cancel.py is file 2/2
+            "FAKE_CLAUDE_REWRITE_PATH": "cancel.py",
+            "FAKE_CLAUDE_REWRITE_CONTENT": f"{CANCEL_MARKER}  # the cancel flag\n",
+        }
+
     async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
         from app.providers import Delta as D
-        from app.providers import ToolCall as TC
         from app.providers import Usage as U
 
         prompt = (messages[-1].get("content") or "")
-        if prompt.startswith("=== CODE REQUEST ==="):
-            self.calls += 1
-            self.prompts.append(prompt)
-            seen = sum(1 for p in self.prompts if p.startswith("=== CODE REQUEST ==="))
-            if seen == 1:
-                # round 1: only the big file -> the first review is already
-                # chunked, and nothing addresses the human's reason yet
-                yield TC(
-                    id="w1",
-                    name="write_file",
-                    arguments=json.dumps(
-                        {
-                            "path": "big.py",
-                            "content": (
-                                f"# big file\nMARKER = '{BIG_MARKER}'\n"
-                                + "VALUE = 1\n" * 320
-                            ),
-                        }
-                    ),
-                )
-            else:
-                # the rerun adds the change the human asked for; git orders
-                # big.py before cancel.py, so cancel.py sits in chunk 2
-                yield TC(
-                    id="w2",
-                    name="write_file",
-                    arguments=json.dumps(
-                        {
-                            "path": "cancel.py",
-                            "content": f"{CANCEL_MARKER}  # the cancel flag\n",
-                        }
-                    ),
-                )
-            yield U(prompt_tokens=1, completion_tokens=1)
-            return
         if prompt.startswith("=== CODE REVIEW REQUEST"):
             self.calls += 1
             self.prompts.append(prompt)
@@ -122,24 +108,34 @@ def _reason_notes(client, sid):
     ]
 
 
-def test_reason_fixed_in_a_file_the_cap_cuts_is_still_judged_against_the_worktree(
+def test_reason_fixed_in_another_file_is_still_judged_against_the_whole_diff(
     tmp_path, monkeypatch, legacy_review
 ):
-    """AC: the fix lives in a file the prompt's diff cap cuts. The ONE review
-    prompt carries the reasons section and names the cut file in a list of
-    changed files not shown (the reviewer reads it from the worktree); the
-    reviewer's ADDRESSED answer is accepted and the story reaches the human
-    gate approved."""
+    """AC: the fix lives in the second file of a diff over the threshold.
+    Every per-file prompt carries the reasons section and the list of all
+    changed files, each file's diff is in its own prompt, and the verdict
+    turn (reasons, no diff) answers once: the reviewer's ADDRESSED answer is
+    accepted and the story reaches the human gate approved."""
     repo = init_repo(tmp_path)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "rwd1.db"))
     monkeypatch.setattr("app.runner.DIFF_CHUNK_SIZE", 2000)
+    turns: list[str] = []
+    review_turn = StoryRunner._review_turn
+
+    async def spy(self, story_id, messages, **kw):
+        turns.append(messages[-1]["content"])
+        return await review_turn(self, story_id, messages, **kw)
+
+    monkeypatch.setattr(StoryRunner, "_review_turn", spy)
 
     gw = _ChunkedReasonGW(["Reason 1: ADDRESSED — cancel.py:1"])
+    log = use_script_fake(tmp_path, monkeypatch, gw)
     with TestClient(create_app(gateway=gw)) as client:
         sid = _takein_story_to_review_gate(
             client, repo, "whole diff reason", verify_command=""
         )
-        pre_prompts = len(gw.prompts)
+        assert cli_prompts(log, "code"), "no code round reached the fake CLI"
+        pre_prompts, pre_turns = len(gw.prompts), len(turns)
         client.post(f"/api/v1/stories/{sid}/reject", json={"reason": REASON})
 
         final = _takein_wait_terminal(client, sid, timeout=60)
@@ -154,11 +150,27 @@ def test_reason_fixed_in_a_file_the_cap_cuts_is_still_judged_against_the_worktre
         assert "## Human reject reasons to verify" in prompt
         assert REASON_HEAD in prompt
         assert "Points to check, one by one:" in prompt
-        # big.py's diff is shown; cancel.py is cut and listed instead
-        assert BIG_MARKER in prompt
-        assert CANCEL_MARKER not in prompt
-        assert "## Changed files not shown above" in prompt
-        assert "- cancel.py" in prompt
+        # the verdict turn's request: reasons and changed files, no diff
+        assert BIG_MARKER not in prompt and CANCEL_MARKER not in prompt
+        assert "- big.py" in prompt and "- cancel.py" in prompt
+
+        # each file's whole diff went to its own prompt, reasons included
+        per_file = [
+            p for p in turns[pre_turns:] if p.startswith("=== CODE REVIEW REQUEST (file ")
+        ]
+        assert [p.splitlines()[0] for p in per_file] == [
+            "=== CODE REVIEW REQUEST (file 1/2: big.py) ===",
+            "=== CODE REVIEW REQUEST (file 2/2: cancel.py) ===",
+        ]
+        assert BIG_MARKER in per_file[0] and CANCEL_MARKER not in per_file[0]
+        assert CANCEL_MARKER in per_file[1] and BIG_MARKER not in per_file[1]
+        for p in per_file:
+            assert "## Human reject reasons to verify" in p
+            assert "- big.py" in p and "- cancel.py" in p
+        assert not any("not shown" in p for p in turns)
+        assert sum(
+            p.startswith("=== CODE REVIEW SUMMARY ===") for p in turns[pre_turns:]
+        ) == 1
 
         assert gw.judgements == 1
         assert "Reason 1: ADDRESSED — cancel.py:1" in (final["ai_review"] or "")
@@ -180,10 +192,12 @@ def test_reason_absent_from_the_diff_is_not_addressed(tmp_path, monkeypatch, leg
             "Reason 1: ADDRESSED — cancel.py:1",
         ]
     )
+    log = use_script_fake(tmp_path, monkeypatch, gw)
     with TestClient(create_app(gateway=gw)) as client:
         sid = _takein_story_to_review_gate(
             client, repo, "absent reason", verify_command=""
         )
+        assert cli_prompts(log, "code"), "no code round reached the fake CLI"
         pre_events = len(client.get(f"/api/v1/stories/{sid}").json()["events"])
         client.post(f"/api/v1/stories/{sid}/reject", json={"reason": REASON})
 
@@ -302,10 +316,12 @@ def test_framing_point_reaches_the_human_gate(tmp_path, monkeypatch, legacy_revi
         "Reason 2: ADDRESSED — feature.py:1\n\n"
         "VERDICT: APPROVED"
     )
+    log = use_script_fake(tmp_path, monkeypatch, gw)
     with TestClient(create_app(gateway=gw)) as client:
         sid = _takein_story_to_review_gate(
             client, repo, "framing point", verify_command=""
         )
+        assert cli_prompts(log, "code"), "no code round reached the fake CLI"
         pre_events = len(client.get(f"/api/v1/stories/{sid}").json()["events"])
         client.post(f"/api/v1/stories/{sid}/reject", json={"reason": FRAMING_REASON})
 

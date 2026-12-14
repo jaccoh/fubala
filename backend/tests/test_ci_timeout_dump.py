@@ -39,6 +39,11 @@ def extract_dump_fn(text: str) -> str:
     return _block(text, "dump_pod_logs() {", "          }")
 
 
+def extract_exits_fn(text: str) -> str:
+    """The print_container_exits() body (defined twice; identical)."""
+    return _block(text, "print_container_exits() {", "          }")
+
+
 def extract_test_timeout(text: str) -> str:
     """The test job's post-loop timeout branch."""
     return _block(text, "dump_pod_logs \"${POD}\"", "          exit 1")
@@ -53,6 +58,7 @@ def write_stub_kubectl(
     bindir: Path,
     log_by_container: dict[str, str],
     containers: tuple[str, ...] = ("git-clone", "backend", "frontend"),
+    exits: str | None = "backend|OOMKilled|137\\nfrontend|Completed|0",
 ) -> Path:
     """A stub kubectl that serves canned pod data and records every call."""
     calls = bindir / "kubectl-calls.txt"
@@ -62,6 +68,11 @@ def write_stub_kubectl(
         bodies.append(
             f"  '{container}') printf '%s\\n' '{escaped}' ;;\n"
         )
+    exits_case = (
+        f"      *containerStatuses*)\n        printf '{exits}\\n' ;;\n"
+        if exits is not None
+        else ""
+    )
     script = f"""#!/bin/sh
 echo "$*" >> "{calls}"
 case "$1" in
@@ -71,7 +82,7 @@ case "$1" in
         echo "{' '.join(containers)}" ;;
       *jsonpath=*.status.phase*)
         echo "Running" ;;
-      *)
+{exits_case}      *)
         echo "stub: unexpected get $*" >&2
         exit 1 ;;
     esac ;;
@@ -98,8 +109,12 @@ esac
     return calls
 
 
-def run_sh(script: str, bindir: Path, set_e: bool) -> subprocess.CompletedProcess:
+def run_sh(
+    script: str, bindir: Path, set_e: bool, summary: Path | None = None
+) -> subprocess.CompletedProcess:
     env = dict(os.environ, PATH=f"{bindir}{os.pathsep}{os.environ['PATH']}")
+    if summary is not None:
+        env["GITEA_STEP_SUMMARY"] = str(summary)
     body = ("set -e\n" if set_e else "") + script + "\necho EXITED_CLEANLY\n"
     return subprocess.run(
         ["/bin/sh", "-c", body],
@@ -111,10 +126,12 @@ def run_sh(script: str, bindir: Path, set_e: bool) -> subprocess.CompletedProces
     )
 
 
-def make_script(dump_fn: str, branch: str, pod: str) -> str:
+def make_script(dump_fn: str, branch: str, pod: str, exits_fn: str = "") -> str:
     return (
         f'POD="{pod}"\nSECRET="{SECRET}"\n\n'
         + dump_fn
+        + "\n\n"
+        + exits_fn
         + "\n\n"
         + branch
     )
@@ -155,12 +172,18 @@ def test_test_job_timeout_dumps_then_cleans_up(tmp_path: Path) -> None:
         },
     )
     script = make_script(
-        extract_dump_fn(text), extract_test_timeout(text), POD_TEST
+        extract_dump_fn(text),
+        extract_test_timeout(text),
+        POD_TEST,
+        extract_exits_fn(text),
     )
-    result = run_sh(script, tmp_path / "bin", set_e=False)
+    summary = tmp_path / "summary.md"
+    result = run_sh(script, tmp_path / "bin", set_e=False, summary=summary)
 
     assert result.returncode == 1, result.stdout + result.stderr
     assert "EXITED_CLEANLY" not in result.stdout
+    assert "ci_timeout" in result.stdout
+    assert "ci_timeout" in summary.read_text()
     assert_dump_output(result.stdout, ("git-clone", "backend", "frontend"))
     assert "Timeout waiting for test pod (pod and secret cleaned)" in result.stdout
     call_log = calls.read_text()
@@ -169,6 +192,9 @@ def test_test_job_timeout_dumps_then_cleans_up(tmp_path: Path) -> None:
     assert f"delete secret {SECRET}" in call_log
     # Dump happens BEFORE the deletes: once the pod is gone, so is the log.
     assert call_log.index("logs ") < call_log.index("delete pod")
+    assert "container backend terminated: OOMKilled exit 137" in result.stdout
+    assert "container frontend terminated: Completed exit 0" in result.stdout
+    assert call_log.index("containerStatuses") < call_log.index("delete pod")
 
 
 def test_land_job_timeout_dumps_then_cleans_up_under_set_e(tmp_path: Path) -> None:
@@ -180,22 +206,31 @@ def test_land_job_timeout_dumps_then_cleans_up_under_set_e(tmp_path: Path) -> No
             "frontend": long_log("frontend"),
         },
         containers=("land", "frontend"),
+        exits="land|OOMKilled|137\\nfrontend|Completed|0",
     )
     script = make_script(
-        extract_dump_fn(text), extract_land_timeout(text), POD_LAND
+        extract_dump_fn(text),
+        extract_land_timeout(text),
+        POD_LAND,
+        extract_exits_fn(text),
     )
     # The land job run block starts with `set -e`: a dump that trips on a
     # failing kubectl/grep would abort mid-way and never reach the deletes.
-    result = run_sh(script, tmp_path / "bin", set_e=True)
+    summary = tmp_path / "summary.md"
+    result = run_sh(script, tmp_path / "bin", set_e=True, summary=summary)
 
     assert result.returncode == 1, result.stdout + result.stderr
     assert "EXITED_CLEANLY" not in result.stdout
+    assert "ci_timeout" in result.stdout
+    assert "ci_timeout" in summary.read_text()
     assert_dump_output(result.stdout, ("land", "frontend"))
     assert "Timeout waiting for land pod (pod and secret cleaned)" in result.stdout
     call_log = calls.read_text()
     assert f"delete pod {POD_LAND}" in call_log
     assert f"delete secret {SECRET}" in call_log
     assert call_log.index("logs ") < call_log.index("delete pod")
+    assert "container land terminated: OOMKilled exit 137" in result.stdout
+    assert call_log.index("containerStatuses") < call_log.index("delete pod")
 
 
 def test_dump_survives_a_container_whose_log_is_empty(tmp_path: Path) -> None:
@@ -210,9 +245,13 @@ def test_dump_survives_a_container_whose_log_is_empty(tmp_path: Path) -> None:
     calls = write_stub_kubectl(
         tmp_path / "bin",
         {"backend": "", "frontend": long_log("frontend")},
+        exits=None,
     )
     script = make_script(
-        extract_dump_fn(text), extract_test_timeout(text), POD_TEST
+        extract_dump_fn(text),
+        extract_test_timeout(text),
+        POD_TEST,
+        extract_exits_fn(text),
     )
     result = run_sh(script, tmp_path / "bin", set_e=True)
 
@@ -255,3 +294,16 @@ def test_workflow_defines_dump_and_uses_it_in_both_timeout_branches() -> None:
     # The Failed-phase branches keep the pod on purpose.
     assert "KEEPING the failed pod" in text
     assert "branch update or retest is RED; keeping" in text
+
+
+def test_exits_fn_copies_do_not_drift() -> None:
+    text = CI.read_text()
+    blocks = text.split("print_container_exits() {")
+    assert len(blocks) == 3, "expected exactly two print_container_exits definitions"
+    first = blocks[1].split("          }")[0]
+    second = blocks[2].split("          }")[0]
+    assert first == second, "the two print_container_exits copies have drifted"
+
+
+def test_print_container_exits_called_in_all_four_branches() -> None:
+    assert CI.read_text().count('print_container_exits "${POD}"') == 4

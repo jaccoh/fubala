@@ -1,27 +1,24 @@
-"""Tests for Fubala prompt 007: AI reviewer diff cap and chunking.
+"""Tests for Fubala prompt 007: the AI reviewer always gets the whole diff.
 
 Acceptance criteria verified:
 1. Workspaces diff supports capped (UI display) and uncapped (reviewer) output,
    marking truncated diffs clearly with notice text.
-2. Reviewer processes diff in chunks when it exceeds the chunk cap, without
-   rejecting intermediate chunks for missing files that live in subsequent chunks.
-3. Regression test: A story with a diff > cap gets a review verdict that
-   references content from the FINAL chunk (placed past the cap boundary).
+2. A diff over DIFF_CHUNK_SIZE is split per file, never inside a file, and no
+   file is dropped.
+3. Regression test: a story with a diff over the threshold gets one review
+   prompt per file plus a summary, and the verdict references content from
+   the LAST file.
 """
 
-import json
 import subprocess
 import time
-from pathlib import Path
 
 from fastapi.testclient import TestClient
-import pytest
+from headless_helpers import TakeInGW, cli_prompts, use_script_fake
 
 from app import workspaces
 from app.main import create_app
-from app.runner import DIFF_CHUNK_SIZE, chunk_diff
-
-from conftest import MINIMAL_SPEC
+from app.runner import StoryRunner, split_diff_files
 
 
 def init_repo(tmp_path) -> str:
@@ -63,29 +60,18 @@ def test_workspaces_diff_capped_and_uncapped(tmp_path):
     assert len(diff_uncapped) > 75_000
 
 
-def test_chunk_diff_boundaries():
-    """AC2: chunk_diff respects file boundaries and line breaks."""
-    # Under limit: single chunk
+def test_split_diff_files_boundaries():
+    """AC2: split_diff_files returns whole files and gives back the input."""
     short = "diff --git a/f1.py b/f1.py\n+print('hello')\n"
-    assert chunk_diff(short, max_chars=500) == [short]
+    assert split_diff_files(short) == [short]
 
-    # Two distinct files exceeding max_chars
     file1 = "diff --git a/f1.py b/f1.py\n" + "+line\n" * 10
     file2 = "diff --git a/f2.py b/f2.py\n" + "+other\n" * 10
-    combined = file1 + file2
+    assert split_diff_files(file1 + file2) == [file1, file2]
 
-    # max_chars fits file1 and file2 individually, but not combined
-    chunks = chunk_diff(combined, max_chars=len(file1) + 20)
-    assert len(chunks) == 2
-    assert chunks[0] == file1
-    assert chunks[1] == file2
-
-    # Oversized single file splits cleanly on lines without cutting text
-    huge_file = "diff --git a/huge.py b/huge.py\n" + "+line_with_content\n" * 50
-    h_chunks = chunk_diff(huge_file, max_chars=100)
-    assert len(h_chunks) > 1
-    recombined = "".join(h_chunks)
-    assert recombined == huge_file
+    # a huge single file is never cut
+    huge_file = "diff --git a/huge.py b/huge.py\n" + "+line_with_content\n" * 5000
+    assert split_diff_files(huge_file + file1) == [huge_file, file1]
 
 
 def test_concurrent_diffs_never_see_each_others_scratch_index(tmp_path):
@@ -130,74 +116,69 @@ def test_concurrent_diffs_never_see_each_others_scratch_index(tmp_path):
         ), name
 
 
-def test_code_reviewer_prompt_caps_the_diff_and_lists_the_files_it_cut(
+def test_code_reviewer_gets_a_large_diff_one_file_per_prompt(
     tmp_path, monkeypatch, legacy_review
 ):
-    """AC2 & AC3: a diff over the cap is shown capped in the ONE review prompt,
-    the files the cap cut are listed for the reviewer to read from the
-    worktree, and the verdict can reference content from such a file."""
+    """AC2 & AC3: a diff over the threshold reaches the reviewer one whole
+    file per prompt plus a summary prompt, nothing is cut or listed as not
+    shown, and the verdict can reference content from the last file."""
     repo = init_repo(tmp_path)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "diff_cap.db"))
 
-    # cap the prompt's diff at 2,000 chars so part2.py falls outside it
+    # threshold at 2,000 chars: part1.py plus part2.py are over it
     monkeypatch.setattr("app.runner.DIFF_CHUNK_SIZE", 2000)
+    turns: list[str] = []
+    review_turn = StoryRunner._review_turn
+
+    async def spy(self, story_id, messages, **kw):
+        turns.append(messages[-1]["content"])
+        return await review_turn(self, story_id, messages, **kw)
+
+    monkeypatch.setattr(StoryRunner, "_review_turn", spy)
 
     marker_final = "MARKER_VERIFIED_IN_FINAL_CHUNK_77831"
 
-    prompts_seen = []
+    class ChunkReviewGateway(TakeInGW):
+        """Script mode writes one file per code round, so part2.py comes from
+        a verify fix round; the code review is answered here."""
 
-    class ChunkReviewGateway:
         def __init__(self):
-            self.calls = 0
+            super().__init__(
+                write_path="part1.py",
+                write_content="# part 1\n" + "A = 1\n" * 150,
+                extra_env={
+                    "FAKE_CLAUDE_FIX_PATH": "part2.py",
+                    "FAKE_CLAUDE_FIX_CONTENT": (
+                        f"# part 2\nKEY = '{marker_final}'\n" + "B = 2\n" * 150
+                    ),
+                },
+            )
+            self.review_prompt = ""
 
         async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
             from app.providers import Delta as D
-            from app.providers import ToolCall as TC
             from app.providers import Usage as U
 
-            self.calls += 1
-            user_msg = next((m["content"] for m in messages if m["role"] == "user"), "")
-            prompts_seen.append(user_msg)
-
-            if self.calls == 1:  # spec
-                yield D(text=MINIMAL_SPEC)
-            elif self.calls == 2:  # spec ai-review
-                yield D(text="Spec looks good.\n\nVERDICT: APPROVED")
-            elif self.calls == 3:  # coder writes files
-                # Write file 1 (chunk 1: ~1,050 chars)
-                yield TC(
-                    id="w1",
-                    name="write_file",
-                    arguments=json.dumps({
-                        "path": "part1.py",
-                        "content": "# part 1\n" + "A = 1\n" * 150,
-                    }),
+            prompt = messages[-1].get("content") or ""
+            if not prompt.startswith("=== CODE REVIEW REQUEST"):
+                async for ev in super().stream_chat(
+                    model=model, messages=messages, tools=tools,
+                    max_output_tokens=max_output_tokens,
+                ):
+                    yield ev
+                return
+            self.prompts.append(prompt)
+            self.review_prompt = prompt
+            yield D(
+                text=(
+                    f"Read part2.py from the worktree: found expected marker '{marker_final}'. "
+                    "All checks pass.\n\nVERDICT: APPROVED"
                 )
-            elif self.calls == 4:  # coder writes file 2 (final chunk with marker: ~1,050 chars)
-                yield TC(
-                    id="w2",
-                    name="write_file",
-                    arguments=json.dumps({
-                        "path": "part2.py",
-                        "content": f"# part 2\nKEY = '{marker_final}'\n" + "B = 2\n" * 150,
-                    }),
-                )
-            elif self.calls == 5:  # coder finishes
-                yield D(text="Implemented part1 and part2.")
-            elif self.calls == 6:  # code review: one prompt, capped diff
-                assert user_msg.startswith("=== CODE REVIEW REQUEST")
-                assert "part1.py" in user_msg and marker_final not in user_msg
-                assert "## Changed files not shown above" in user_msg
-                assert "- part2.py" in user_msg
-                yield D(
-                    text=(
-                        f"Read part2.py from the worktree: found expected marker '{marker_final}'. "
-                        "All checks pass.\n\nVERDICT: APPROVED"
-                    )
-                )
+            )
             yield U(prompt_tokens=10, completion_tokens=10)
 
     gateway = ChunkReviewGateway()
+    log = use_script_fake(tmp_path, monkeypatch, gateway)
     with TestClient(create_app(gateway=gateway)) as client:
         client.patch(
             "/api/v1/settings",
@@ -205,10 +186,14 @@ def test_code_reviewer_prompt_caps_the_diff_and_lists_the_files_it_cut(
                 "story_poll_interval": 0.05,
                 "project_root": repo,
                 "write_tools_enabled": True,
-                "max_tool_calls": 8,
+                "default_model": "echo/dev",
+                "verify_command": "test -f part2.py",
+                "verify_fix_rounds": 2,
             },
         )
-        story = client.post("/api/v1/stories", json={"title": "multi-chunk story"}).json()
+        story = client.post(
+            "/api/v1/stories", json={"title": "multi-chunk story", "execution": "headless"}
+        ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
 
         # Wait for spec review -> human_review
@@ -220,7 +205,7 @@ def test_code_reviewer_prompt_caps_the_diff_and_lists_the_files_it_cut(
             time.sleep(0.05)
         assert cur["status"] == "human_review", cur.get("error")
 
-        # Approve spec -> executing -> coder -> chunked code review -> human_review
+        # Approve spec -> executing -> coder -> per-file code review -> human_review
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "tester"})
 
         deadline = time.time() + 30
@@ -236,5 +221,27 @@ def test_code_reviewer_prompt_caps_the_diff_and_lists_the_files_it_cut(
         assert detail["ai_verdict"] == "approved"
         assert detail["ai_review"] is not None
 
-        # AC3 check: the verdict references content from the file the cap cut
+        # AC3 check: the verdict references content from the last file
         assert marker_final in detail["ai_review"]
+
+        # one prompt per file, each with only that file's whole diff
+        per_file = [p for p in turns if p.startswith("=== CODE REVIEW REQUEST (file ")]
+        assert [p.splitlines()[0] for p in per_file] == [
+            "=== CODE REVIEW REQUEST (file 1/2: part1.py) ===",
+            "=== CODE REVIEW REQUEST (file 2/2: part2.py) ===",
+        ]
+        assert "A = 1" in per_file[0] and marker_final not in per_file[0]
+        assert marker_final in per_file[1] and "A = 1" not in per_file[1]
+        assert "- part1.py" in per_file[1] and "- part2.py" in per_file[0]
+        assert sum(p.startswith("=== CODE REVIEW SUMMARY ===") for p in turns) == 1
+        assert not any("not shown" in p or "truncated" in p for p in turns)
+        # the verdict turn's request carries the header and no diff
+        review = gateway.review_prompt
+        assert review.startswith("=== CODE REVIEW REQUEST ===")
+        assert "diff --git" not in review and marker_final not in review
+        assert detail["verify_result"]["attempts"] == 2
+        assert cli_prompts(log, "code") and cli_prompts(log, "fix")
+        assert all(
+            p.startswith(("=== SPEC REQUEST", "=== AI REVIEW REQUEST", "=== CODE REVIEW REQUEST"))
+            for p in gateway.prompts
+        )

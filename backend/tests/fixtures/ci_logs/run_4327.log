@@ -1,0 +1,15 @@
+ruff check .
+learner/src/learner/jobs/meta_learner.py:41:1: invalid-syntax: Expected a statement
+learner/src/learner/jobs/meta_learner.py:41:8: invalid-syntax: Expected a statement
+learner/src/learner/jobs/meta_learner.py:58:1: invalid-syntax: Expected a statement
+learner/src/learner/jobs/meta_learner.py:58:8: invalid-syntax: Expected a statement
+learner/src/learner/jobs/meta_learner.py:77:1: invalid-syntax: Expected a statement
+learner/src/learner/jobs/meta_learner.py:77:8: invalid-syntax: Expected a statement
+Found 14 errors.
+  Normal  Started    11s   kubelet            spec.containers{pytest}: Container started
+  Normal  Started    11s   kubelet            spec.containers{learner}: Container started
+KEEPING the failed pod pytest-ems-4327 for inspection (secret cleaned)
+##[error]Process completed with exit code 1.
+Cleaning up container for job test
+Job failed
+job 'test' failed

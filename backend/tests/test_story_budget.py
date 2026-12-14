@@ -4,7 +4,7 @@ The app setting `tools_max_calls` accepts 1..160 (schema + round cap raised
 together), and a story may override its per-run coder budget via
 `max_tool_calls` (create, update, spec-gate approve). None = inherit the app
 setting; 0 is rejected, never read as "unlimited". Spec/chat runs keep the
-app default.
+app default. The coder budget is checked as the headless `--max-turns`.
 """
 
 import json
@@ -12,11 +12,10 @@ import subprocess
 import time
 
 from fastapi.testclient import TestClient
+from headless_helpers import TakeInGW, cli_calls, use_script_fake
 
 from app.main import create_app
 from app.runner import ACTIVITY_KINDS
-
-from conftest import MINIMAL_SPEC
 
 
 def init_repo(tmp_path) -> str:
@@ -33,7 +32,9 @@ def init_repo(tmp_path) -> str:
     return str(repo)
 
 
-def wait_for_status(client: TestClient, story_id: str, statuses: tuple[str, ...], timeout: float = 30):
+def wait_for_status(
+    client: TestClient, story_id: str, statuses: tuple[str, ...], timeout: float = 30
+):
     deadline = time.time() + timeout
     cur = None
     while time.time() < deadline:
@@ -50,35 +51,6 @@ def activity_from(detail: dict) -> list[tuple[str, dict]]:
         if ev["kind"] in ACTIVITY_KINDS:
             out.append((ev["kind"], json.loads(ev["data"])))
     return out
-
-
-class TwoToolCoderGateway:
-    """spec -> ai review approve -> coder (two tool calls, then text) -> OK."""
-
-    def __init__(self):
-        self.calls = 0
-
-    async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
-        from app.providers import Delta, ToolCall, Usage
-
-        self.calls += 1
-        if self.calls == 1:  # spec writer
-            yield Delta(text=MINIMAL_SPEC)
-        elif self.calls == 2:  # spec ai-review
-            yield Delta(text="Spec looks good.\n\nVERDICT: APPROVED")
-        elif self.calls in (3, 4):  # coder rounds 1 and 2: tool each
-            yield ToolCall(
-                id=f"t{self.calls}",
-                name="write_file",
-                arguments=json.dumps(
-                    {"path": f"f{self.calls}.py", "content": f"V{self.calls} = 1\n"}
-                ),
-            )
-        elif self.calls == 5:  # coder final answer
-            yield Delta(text="Done.")
-        else:  # code review
-            yield Delta(text="diff matches spec\n\nVERDICT: APPROVED")
-        yield Usage(prompt_tokens=1, completion_tokens=1)
 
 
 # ---- (a) PATCH /settings tools_max_calls=120 -> 200, GET shows 120 ----------
@@ -122,7 +94,7 @@ def test_story_budget_rejects_161_and_zero(client):
 
 
 def _run_story(client, budget: dict | None):
-    payload = {"title": "budget story"}
+    payload = {"title": "budget story", "execution": "headless"}
     if budget is not None:
         payload["max_tool_calls"] = budget
     story = client.post("/api/v1/stories", json=payload).json()
@@ -141,7 +113,9 @@ def _run_story(client, budget: dict | None):
 def test_story_override_budget_round_events(tmp_path, monkeypatch):
     repo = init_repo(tmp_path)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "budget.db"))
-    with TestClient(create_app(gateway=TwoToolCoderGateway())) as client:
+    gw = TakeInGW()
+    log = use_script_fake(tmp_path, monkeypatch, gw)
+    with TestClient(create_app(gateway=gw)) as client:
         client.patch(
             "/api/v1/settings",
             json={
@@ -149,22 +123,21 @@ def test_story_override_budget_round_events(tmp_path, monkeypatch):
                 "project_root": repo,
                 "write_tools_enabled": True,
                 "tools_max_calls": 8,
+                "default_model": "echo/dev",
             },
         )
-        story, rounds = _run_story(client, 120)
-        coder_rounds = [r for r in rounds if r.get("phase") == "coder"]
-        assert coder_rounds, rounds
+        _run_story(client, 120)
+        coder_calls = cli_calls(log, "code")
         # the story override wins over the app setting (8)
-        assert all(r["max_tool_calls"] == 120 for r in coder_rounds), coder_rounds
-        # spec rounds are unchanged: they keep the app default
-        spec_rounds = [r for r in rounds if r.get("phase") == "spec"]
-        assert spec_rounds and all(r["max_tool_calls"] == 8 for r in spec_rounds)
+        assert coder_calls and all(c["max_turns"] == 120 for c in coder_calls), coder_calls
 
 
 def test_story_without_override_uses_app_setting(tmp_path, monkeypatch):
     repo = init_repo(tmp_path)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "fallback.db"))
-    with TestClient(create_app(gateway=TwoToolCoderGateway())) as client:
+    gw = TakeInGW()
+    log = use_script_fake(tmp_path, monkeypatch, gw)
+    with TestClient(create_app(gateway=gw)) as client:
         client.patch(
             "/api/v1/settings",
             json={
@@ -172,13 +145,13 @@ def test_story_without_override_uses_app_setting(tmp_path, monkeypatch):
                 "project_root": repo,
                 "write_tools_enabled": True,
                 "tools_max_calls": 8,
+                "default_model": "echo/dev",
             },
         )
         story, rounds = _run_story(client, None)
         assert story["max_tool_calls"] is None
-        coder_rounds = [r for r in rounds if r.get("phase") == "coder"]
-        assert coder_rounds, rounds
-        assert all(r["max_tool_calls"] == 8 for r in coder_rounds), coder_rounds
+        coder_calls = cli_calls(log, "code")
+        assert coder_calls and all(c["max_turns"] == 8 for c in coder_calls), coder_calls
 
 
 # ---- spec-gate PATCH / approve payload --------------------------------------
@@ -187,7 +160,9 @@ def test_story_without_override_uses_app_setting(tmp_path, monkeypatch):
 def test_spec_gate_patch_budget_runs_coder_with_it(tmp_path, monkeypatch):
     repo = init_repo(tmp_path)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "gate.db"))
-    with TestClient(create_app(gateway=TwoToolCoderGateway())) as client:
+    gw = TakeInGW()
+    log = use_script_fake(tmp_path, monkeypatch, gw)
+    with TestClient(create_app(gateway=gw)) as client:
         client.patch(
             "/api/v1/settings",
             json={
@@ -195,9 +170,12 @@ def test_spec_gate_patch_budget_runs_coder_with_it(tmp_path, monkeypatch):
                 "project_root": repo,
                 "write_tools_enabled": True,
                 "tools_max_calls": 8,
+                "default_model": "echo/dev",
             },
         )
-        story = client.post("/api/v1/stories", json={"title": "gate story"}).json()
+        story = client.post(
+            "/api/v1/stories", json={"title": "gate story", "execution": "headless"}
+        ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
         wait_for_status(client, story["id"], ("human_review", "failed"))
 
@@ -211,11 +189,5 @@ def test_spec_gate_patch_budget_runs_coder_with_it(tmp_path, monkeypatch):
         assert res.json()["max_tool_calls"] == 120
 
         wait_for_status(client, story["id"], ("human_review", "failed"))
-        detail = client.get(f"/api/v1/stories/{story['id']}").json()
-        coder_rounds = [
-            d
-            for k, d in activity_from(detail)
-            if k == "round" and d.get("phase") == "coder"
-        ]
-        assert coder_rounds
-        assert all(r["max_tool_calls"] == 120 for r in coder_rounds), coder_rounds
+        coder_calls = cli_calls(log, "code")
+        assert coder_calls and all(c["max_turns"] == 120 for c in coder_calls), coder_calls

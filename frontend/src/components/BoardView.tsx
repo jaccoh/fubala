@@ -1,22 +1,27 @@
 import { useEffect, useState } from "react";
 
 import { ReviewToast } from "@/components/ReviewToast";
+import { IntakeTriage, triageBy } from "@/components/IntakeTriage";
 import { NewStoryModal } from "@/components/NewStoryModal";
 import { ProjectPicker } from "@/components/ProjectPicker";
 import { StoryDetail } from "@/components/StoryDetail";
+import MyWorkPanel from "@/components/MyWorkPanel";
+import { ProjectEpicsPanel } from "@/components/ProjectEpicsPanel";
 import { TrainPanel } from "@/components/TrainPanel";
 import {
   COLUMNS,
   belongsToColumn,
   cardVerdictChip,
+  failKindChip,
   columnForStatus,
   isCollapsedLane,
 } from "@/components/boardColumns";
 import { useStore } from "@/store";
-import type { ProviderLimit, Story } from "@/types";
+import type { Epic, Project, ProviderLimit, Story } from "@/types";
 
 import { BudgetBadge } from "@/components/BudgetMeters";
 import { RunningToolBadge } from "@/components/RunningTool";
+import { LiveBadge, effectiveLiveState } from "@/components/LiveBadge";
 import { SlotChip } from "@/components/story/LiveStrip";
 import { timeAgo } from "@/utils/timeAgo";
 import { parseServerTime } from "@/utils/parseServerTime";
@@ -30,6 +35,27 @@ const MONTHS_SHORT = [
  * ends (headless 429s). Deterministic English formatting (no locale), and
  * the date is added when the reset is not today. Pure so the badge contract
  * is testable without jsdom. */
+/** True when any scope field has text (the backend's rule: a saved but blank scope is no scope). */
+export function hasScope(project: Project | undefined): boolean {
+  const scope = project?.scope;
+  if (!scope) return false;
+  return [scope.in_scope, scope.out_of_scope, scope.boundaries].some(
+    (v) => (v ?? "").trim() !== "",
+  );
+}
+
+/** Amber badge shown next to the project filter when the project has no scope. */
+export function NoScopeHint() {
+  return (
+    <span
+      title="This project has no scope: the spec and code prompts carry no boundary"
+      className="shrink-0 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-xs text-amber-300"
+    >
+      no scope set
+    </span>
+  );
+}
+
 export function providerLimitLabel(limit: ProviderLimit, now: Date = new Date()): string {
   const until = parseServerTime(limit.until);
   const hhmm = `${String(until.getHours()).padStart(2, "0")}:${String(
@@ -64,22 +90,104 @@ function ProviderLimitBadge({ limit }: { limit: ProviderLimit }) {
   );
 }
 
-function StoryCard({ story, blockedBy }: { story: Story; blockedBy: Story[] }) {
+/** Card badge of a story filed by a schedule; nothing for any other story. */
+export function ScheduledBadge({ story }: { story: Pick<Story, "schedule_id"> }) {
+  if (!story.schedule_id) return null;
+  return (
+    <span
+      className="shrink-0 rounded bg-violet-950/80 px-1 text-[10px] font-semibold text-violet-300"
+      title="scheduled: filed by a schedule (Settings, Schedules)"
+    >
+      scheduled
+    </span>
+  );
+}
+
+/** Card badge of a coordinator task (kind "task"); nothing for any other story. */
+export function TaskBadge({ story }: { story: Pick<Story, "kind"> }) {
+  if (story.kind !== "task") return null;
+  return (
+    <span
+      className="shrink-0 rounded bg-sky-950/80 px-1 text-[10px] font-semibold text-sky-300"
+      title="task: coordinator-only work, no pipeline; closed with complete_story"
+    >
+      task
+    </span>
+  );
+}
+
+/** Intake card footer: who filed the story, how long ago, and (unfiltered board only) its project. */
+export function IntakeCardMeta({
+  story,
+  project,
+  showProject,
+}: {
+  story: Story;
+  project: Project | undefined;
+  showProject: boolean;
+}) {
+  return (
+    <div className="mt-1 text-[11px] text-zinc-500">
+      <span>filed by {story.filed_by ?? story.created_by}</span>
+      <span> · {timeAgo(story.created_at)}</span>
+      {showProject && project && (
+        <span
+          className="ml-1.5 inline-block rounded bg-sky-950/70 px-1.5 py-0.5 text-[10px] text-sky-300"
+          title={`project: ${project.name} (${project.root})`}
+        >
+          ▣ {project.name}
+        </span>
+      )}
+    </div>
+  );
+}
+
+/** The prototype branch of a target epic; nothing for an epic without one. */
+export function TargetBranchBadge({
+  branch,
+  className = "",
+}: {
+  branch: string | null | undefined;
+  className?: string;
+}) {
+  if (!branch) return null;
+  return (
+    <span
+      className={`inline-block rounded bg-amber-950/70 px-1.5 py-0.5 font-mono text-[10px] text-amber-300 ${className}`}
+      title={`target branch: ${branch}`}
+    >
+      ⎇ {branch}
+    </span>
+  );
+}
+
+export function StoryCard({
+  story,
+  blockedBy,
+  projectFilter,
+}: {
+  story: Story;
+  blockedBy: Story[];
+  projectFilter: string | null;
+}) {
   const openStory = useStore((s) => s.openStory);
+  const epicFilter = useStore((s) => s.epicFilter);
   const setEpicFilter = useStore((s) => s.setEpicFilter);
   const epics = useStore((s) => s.epics);
   const projects = useStore((s) => s.projects);
   const progress = useStore((s) => s.storyProgress[story.id]);
   const column = columnForStatus(story.status);
   const verdictChip = cardVerdictChip(story.ai_verdict);
+  const failChip = story.status === "failed" ? failKindChip(story.fail_kind) : null;
   const epic = epics.find((e) => e.id === story.epic_id);
   const project = projects.find((p) => p.id === story.project_id);
+  const liveState = story.status === "done" ? effectiveLiveState(story, project) : null;
   const busy =
     story.status === "in_progress" ||
     story.status === "ai_review" ||
     story.status === "executing";
 
-  return (
+  const card = (
     <button
       onClick={() => openStory(story.id)}
       className="w-full rounded-xl border border-zinc-800/80 bg-zinc-900/60 p-3 text-left transition hover:border-zinc-600"
@@ -113,6 +221,8 @@ function StoryCard({ story, blockedBy }: { story: Story; blockedBy: Story[] }) {
             urgent
           </span>
         )}
+        <ScheduledBadge story={story} />
+        <TaskBadge story={story} />
         {story.execution === "external" && (
           <span
             className="shrink-0 rounded bg-teal-950/80 px-1 text-[10px] text-teal-300"
@@ -130,6 +240,7 @@ function StoryCard({ story, blockedBy }: { story: Story; blockedBy: Story[] }) {
           </span>
         )}
         <SlotChip slotState={story.slot_state} />
+        {liveState && <LiveBadge state={liveState} />}
         {verdictChip && (
           <span
             className={`shrink-0 rounded px-1 text-[10px] ${verdictChip.tone}`}
@@ -140,6 +251,14 @@ function StoryCard({ story, blockedBy }: { story: Story; blockedBy: Story[] }) {
             }
           >
             {verdictChip.label}
+          </span>
+        )}
+        {failChip && (
+          <span
+            className={`shrink-0 rounded px-1 text-[10px] ${failChip.tone}`}
+            title="the session stopped on purpose: fix the story (respec, reject reason, input) and retry"
+          >
+            {failChip.label}
           </span>
         )}
         <span className="ml-auto shrink-0">{timeAgo(story.updated_at)}</span>
@@ -176,10 +295,26 @@ function StoryCard({ story, blockedBy }: { story: Story; blockedBy: Story[] }) {
             {story.queue_position}
           </p>
         )}
-      {story.status === "failed" && story.error && (
-        <p className="mt-2 truncate text-[11px] text-red-400">{story.error}</p>
+      {(story.status === "failed" || story.status === "blocked") && story.error && (
+        <p
+          className={`mt-2 truncate text-[11px] ${
+            story.status === "blocked" ? "text-amber-400" : "text-red-400"
+          }`}
+          title={story.error}
+        >
+          {story.error}
+        </p>
       )}
-      {project && (
+      {story.status === "waiting" && story.wait_until && (
+        <p className="mt-2 text-[11px] text-cyan-300" title={story.wait_reason ?? ""}>
+          until {new Date(story.wait_until).toLocaleString()}
+          {story.wait_reason ? ` · ${story.wait_reason}` : ""}
+        </p>
+      )}
+      {story.status === "unrefined" && (
+        <IntakeCardMeta story={story} project={project} showProject={!projectFilter} />
+      )}
+      {story.status !== "unrefined" && project && (
         <span
           className="mt-1 mr-1.5 inline-block rounded bg-sky-950/70 px-1.5 py-0.5 text-[10px] text-sky-300"
           title={`project: ${project.name} (${project.root})`}
@@ -191,7 +326,7 @@ function StoryCard({ story, blockedBy }: { story: Story; blockedBy: Story[] }) {
         <button
           onClick={(e) => {
             e.stopPropagation();
-            setEpicFilter(epicFilterMatches(epic.id) ? null : epic.id);
+            setEpicFilter(epicFilter === epic.id ? null : epic.id);
           }}
           className="mt-2 rounded bg-violet-950/70 px-1.5 py-0.5 text-[10px] text-violet-300 transition hover:bg-violet-900/70"
           title={`epic: ${epic.title} — click to filter`}
@@ -199,13 +334,142 @@ function StoryCard({ story, blockedBy }: { story: Story; blockedBy: Story[] }) {
           ◆ {epic.title}
         </button>
       )}
+      {epic && <TargetBranchBadge branch={epic.target_branch} className="mt-2 ml-1.5" />}
     </button>
+  );
+
+  if (story.status !== "unrefined") return card;
+  return (
+    <div>
+      {card}
+      <IntakeTriage story={story} project={project} />
+    </div>
   );
 }
 
-let currentEpicFilter: string | null = null;
-function epicFilterMatches(id: string) {
-  return currentEpicFilter === id;
+/** The `epicFilter` value for "stories outside any epic". Epic ids are
+ * generated hex, so it cannot clash with one. */
+export const NO_EPIC = "none";
+
+export function matchesEpicFilter(story: Pick<Story, "epic_id">, filter: string | null): boolean {
+  if (!filter) return true;
+  if (filter === NO_EPIC) return !story.epic_id;
+  return story.epic_id === filter;
+}
+
+/** Abandon deletes the remote branch: ask first, and call nothing when cancelled. */
+export function abandonAfterConfirm(
+  epic: Pick<Epic, "id" | "target_branch">,
+  abandon: (id: string) => Promise<void>,
+): void {
+  if (window.confirm(`Abandon ${epic.target_branch}? The remote branch is deleted.`)) {
+    void abandon(epic.id);
+  }
+}
+
+function EpicTargetActions({ epic }: { epic: Epic }) {
+  const stories = useStore((s) => s.stories);
+  const projects = useStore((s) => s.projects);
+  const syncEpicMain = useStore((s) => s.syncEpicMain);
+  const promoteEpic = useStore((s) => s.promoteEpic);
+  const abandonEpic = useStore((s) => s.abandonEpic);
+  const patchEpicTargetBranch = useStore((s) => s.patchEpicTargetBranch);
+  const openStory = useStore((s) => s.openStory);
+  const [branch, setBranch] = useState(epic.target_branch ?? "");
+  const [refused, setRefused] = useState(false);
+  const epicStories = stories.filter((s) => s.epic_id === epic.id);
+  const locked = refused || epicStories.some((s) => s.base_ref != null);
+  const linked = epic.projects.map((p) => p.project_id);
+  const projectId = linked.length > 1 ? linked[0] : undefined;
+  const project = projects.find((p) => p.id === (projectId ?? linked[0]));
+  const openPromote = stories.find(
+    (s) => s.promote_of_epic === epic.id && s.status !== "done" && s.status !== "superseded",
+  );
+  const btn = "rounded bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-200 transition hover:bg-zinc-700";
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-2">
+      <div className="flex items-center gap-1.5">
+        <button className={btn} onClick={() => syncEpicMain(epic.id, projectId)}>
+          Sync main
+        </button>
+        {openPromote ? (
+          <button className={btn} onClick={() => openStory(openPromote.id)}>
+            Promote story
+          </button>
+        ) : (
+          <button
+            className={btn}
+            onClick={() => promoteEpic(epic.id, triageBy(project), projectId)}
+          >
+            Promote
+          </button>
+        )}
+        <button
+          className={btn}
+          onClick={() => abandonAfterConfirm(epic, abandonEpic)}
+        >
+          Abandon
+        </button>
+      </div>
+      <div className="flex items-center gap-2">
+        <span className="text-zinc-500">target branch</span>
+        <input
+          value={branch}
+          disabled={locked}
+          onChange={(e) => setBranch(e.target.value)}
+          title={locked ? "locked: a story has started" : "proto/…"}
+          className="w-56 rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 font-mono text-[11px] text-zinc-200 disabled:opacity-40"
+        />
+        <button
+          className={btn}
+          disabled={locked || !branch.trim() || branch.trim() === epic.target_branch}
+          onClick={async () => {
+            if ((await patchEpicTargetBranch(epic.id, branch)) === "locked") setRefused(true);
+          }}
+        >
+          Save
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function EpicScopePanel({ epic }: { epic: Epic }) {
+  const rows: [string, string][] = [
+    ["Goal", epic.goal],
+    ["In scope", epic.in_scope],
+    ["Out of scope", epic.out_of_scope],
+    ["Done-criterion", epic.done_criterion],
+  ];
+  const anySet = rows.some(([, text]) => (text ?? "").trim());
+  return (
+    <div className="mb-3 rounded-xl border border-zinc-800/80 bg-zinc-900/40 p-3 text-xs">
+      <div className="flex items-center gap-2">
+        <span className="font-medium text-zinc-200">◆ {epic.title}</span>
+        <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
+          {epic.status}
+        </span>
+        <TargetBranchBadge branch={epic.target_branch} />
+      </div>
+      {epic.target_branch ? <EpicTargetActions epic={epic} /> : null}
+      {anySet ? (
+        <dl className="mt-2 grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1">
+          {rows.map(([label, text]) => (
+            <div key={label} className="contents">
+              <dt className="text-zinc-500">{label}</dt>
+              {(text ?? "").trim() ? (
+                <dd className="whitespace-pre-wrap text-zinc-300">{text}</dd>
+              ) : (
+                <dd className="text-zinc-600">not set</dd>
+              )}
+            </div>
+          ))}
+        </dl>
+      ) : (
+        <p className="mt-2 text-zinc-500">This epic has no scope yet.</p>
+      )}
+    </div>
+  );
 }
 
 export function BoardView() {
@@ -226,7 +490,6 @@ export function BoardView() {
   // lanes that render expanded despite being collapsible (superseded starts
   // collapsed: an archive, not a work queue)
   const [expandedLanes, setExpandedLanes] = useState<ReadonlySet<string>>(new Set());
-  currentEpicFilter = epicFilter;
 
   // Holds expire server-side with no story event to say so, and the board is
   // where the operator must see both the hold and its end — a slow poll keeps
@@ -242,9 +505,14 @@ export function BoardView() {
 
   const visible = stories.filter(
     (s) =>
-      (!epicFilter || s.epic_id === epicFilter) &&
+      matchesEpicFilter(s, epicFilter) &&
       (!projectFilter || s.project_id === projectFilter),
   );
+  const noEpicCount = stories.filter(
+    (s) =>
+      matchesEpicFilter(s, NO_EPIC) && (!projectFilter || s.project_id === projectFilter),
+  ).length;
+  const scopeEpic = epics.find((e) => e.id === epicFilter);
   const storyById = new Map(stories.map((s) => [s.id, s]));
   const blockedBy = (story: Story): Story[] =>
     story.depends_on
@@ -270,6 +538,12 @@ export function BoardView() {
             title="Filter the board; new stories default to this project"
             onChange={(id) => setProjectFilter(id || null)}
           />
+          {(() => {
+            const filtered = projectFilter
+              ? projects.find((p) => p.id === projectFilter)
+              : undefined;
+            return filtered && !hasScope(filtered) ? <NoScopeHint /> : null;
+          })()}
           <select
             value={epicFilter ?? ""}
             onChange={(e) => setEpicFilter(e.target.value || null)}
@@ -277,9 +551,11 @@ export function BoardView() {
             title="Filter by epic"
           >
             <option value="">all epics</option>
+            <option value={NO_EPIC}>no epic ({noEpicCount})</option>
             {epics.map((e) => (
               <option key={e.id} value={e.id}>
-                ◆ {e.title} ({e.done_count}/{e.story_count})
+                ◆ {e.title} ({e.done_count}/{e.story_count}
+                {e.waiting_count > 0 ? `, ${e.waiting_count} waiting` : ""})
               </option>
             ))}
           </select>
@@ -309,6 +585,8 @@ export function BoardView() {
       )}
 
       <div className="min-h-0 flex-1 overflow-x-auto overflow-y-auto p-4">
+        <MyWorkPanel />
+        {projectFilter && <ProjectEpicsPanel projectId={projectFilter} />}
         {(() => {
           const trainProject = projectFilter
             ? projects.find((p) => p.id === projectFilter)
@@ -317,6 +595,10 @@ export function BoardView() {
             <TrainPanel project={trainProject} />
           ) : null;
         })()}
+        {scopeEpic && <EpicScopePanel epic={scopeEpic} />}
+        {epicFilter === NO_EPIC && (
+          <p className="mb-3 text-xs text-zinc-500">Stories outside any epic</p>
+        )}
         <div className="flex h-full min-w-max gap-3">
           {COLUMNS.map(({ status, label, dot }) => {
             const cards = visible.filter((s) => belongsToColumn(s, status));
@@ -375,7 +657,7 @@ export function BoardView() {
                 ) : (
                   <div className="flex-1 space-y-2 overflow-y-auto px-2 pb-2">
                     {cards.map((story) => (
-                      <StoryCard key={story.id} story={story} blockedBy={blockedBy(story)} />
+                      <StoryCard key={story.id} story={story} blockedBy={blockedBy(story)} projectFilter={projectFilter} />
                     ))}
                     {cards.length === 0 && (
                       <p className="px-2 py-3 text-center text-[11px] text-zinc-700">empty</p>
@@ -399,6 +681,7 @@ export function BoardView() {
         <ReviewToast
           storyId={toastStory.id}
           title={toastStory.title}
+          proposed={toastStory.status === "proposed"}
           onDismiss={dismissToast}
           onClick={openStory}
         />

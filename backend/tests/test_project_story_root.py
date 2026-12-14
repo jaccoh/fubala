@@ -8,6 +8,9 @@ Regressions covered (both were red before the fix):
   project story's approve 409'd ("merge failed") instead of landing in the
   project's own checkout.
 
+The coder rounds run on the fake claude CLI (headless stories); spec and
+review stay on the app gateway.
+
 Helpers are duplicated from test_delivery_push.py: the tests directory has
 no importable package (tests are collected as top-level modules)."""
 
@@ -17,8 +20,8 @@ import time
 from pathlib import Path
 
 import pytest
-from conftest import MINIMAL_SPEC
 from fastapi.testclient import TestClient
+from headless_helpers import TakeInGW, cli_prompts, use_script_fake
 
 from app.main import create_app
 
@@ -43,38 +46,7 @@ def _git_out(repo: str, *args: str) -> str:
     ).stdout.strip()
 
 
-class ScriptedGW:
-    """spec -> ai review approve -> coder write -> code review approve."""
-
-    def __init__(self):
-        self.calls = 0
-
-    async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
-        from app.providers import Delta as D
-        from app.providers import ToolCall as TC
-        from app.providers import Usage as U
-
-        self.calls += 1
-        if self.calls == 1:  # spec
-            yield D(text=MINIMAL_SPEC)
-        elif self.calls == 2:  # ai review of spec
-            yield D(text="fine\n\nVERDICT: APPROVED")
-        elif self.calls == 3:  # coder: one write
-            yield TC(
-                id="w1",
-                name="write_file",
-                arguments=json.dumps(
-                    {"path": "feature.py", "content": "VALUE = 'projected'\n"}
-                ),
-            )
-        elif self.calls == 4:  # coder final text
-            yield D(text="implemented feature.py")
-        else:  # code review
-            yield D(text="diff matches spec\n\nVERDICT: APPROVED")
-        yield U(prompt_tokens=1, completion_tokens=1)
-
-
-def wait_status(client, sid, want, timeout=30.0):
+def wait_status(client, sid, want, timeout=90.0):
     deadline = time.time() + timeout
     cur = None
     while time.time() < deadline:
@@ -103,13 +75,18 @@ def _project_story(client, repo_a: str, repo_b: str) -> str:
             "story_poll_interval": 0.05,
             "project_root": repo_a,
             "write_tools_enabled": True,
+            "default_model": "echo/dev",
         },
     )
     project = client.post("/api/v1/projects", json={"name": "p", "root": repo_b}).json()
     assert project["delivery"] == "merge"
     story = client.post(
         "/api/v1/stories",
-        json={"title": "feature", "project_id": project["id"]},
+        json={
+            "title": "feature",
+            "project_id": project["id"],
+            "execution": "headless",
+        },
     ).json()
     return story["id"]
 
@@ -139,10 +116,14 @@ def test_code_review_uses_the_story_project_root(tmp_path, monkeypatch):
     head_a = _git_out(repo_a, "rev-parse", "HEAD")
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "roots.db"))
 
-    with TestClient(create_app(gateway=ScriptedGW())) as client:
+    gw = TakeInGW(write_path="feature.py", write_content="VALUE = 'projected'\n")
+    log = use_script_fake(tmp_path, monkeypatch, gw)
+
+    with TestClient(create_app(gateway=gw)) as client:
         sid = _project_story(client, repo_a, repo_b)
         current = _run_to_code_review_gate(client, sid)
         assert current["status"] == "human_review", current.get("error")
+        assert cli_prompts(log, "code")
 
         # the "no changes" requeue note must never have been recorded
         detail = client.get(f"/api/v1/stories/{sid}").json()
@@ -167,10 +148,14 @@ def test_story_detail_diffs_the_story_project_root(tmp_path, monkeypatch):
     repo_b = init_repo(tmp_path, "b")
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "detail.db"))
 
-    with TestClient(create_app(gateway=ScriptedGW())) as client:
+    gw = TakeInGW(write_path="feature.py", write_content="VALUE = 'projected'\n")
+    log = use_script_fake(tmp_path, monkeypatch, gw)
+
+    with TestClient(create_app(gateway=gw)) as client:
         sid = _project_story(client, repo_a, repo_b)
         current = _run_to_code_review_gate(client, sid)
         assert current["status"] == "human_review", current.get("error")
+        assert cli_prompts(log, "code")
 
         detail = client.get(f"/api/v1/stories/{sid}").json()
         assert detail["code_diff"], "detail code_diff must not be empty for a project story"
@@ -192,10 +177,14 @@ def test_approve_merges_a_project_story_into_its_own_repo(tmp_path, monkeypatch)
     head_a = _git_out(repo_a, "rev-parse", "HEAD")
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "approve.db"))
 
-    with TestClient(create_app(gateway=ScriptedGW())) as client:
+    gw = TakeInGW(write_path="feature.py", write_content="VALUE = 'projected'\n")
+    log = use_script_fake(tmp_path, monkeypatch, gw)
+
+    with TestClient(create_app(gateway=gw)) as client:
         sid = _project_story(client, repo_a, repo_b)
         current = _run_to_code_review_gate(client, sid)
         assert current["status"] == "human_review", current.get("error")
+        assert cli_prompts(log, "code")
 
         res = client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
         assert res.status_code == 200, res.text
@@ -223,7 +212,7 @@ def test_post_story_without_project_id_is_refused_with_two_projects(
     tmp_path, monkeypatch
 ):
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "two.db"))
-    with TestClient(create_app(gateway=ScriptedGW())) as client:
+    with TestClient(create_app(gateway=TakeInGW())) as client:
         ok = client.post("/api/v1/stories", json={"title": "global"})
         assert ok.status_code == 201  # zero projects: global root
         client.post("/api/v1/projects", json={"name": "alpha", "root": init_repo(tmp_path, "a")})

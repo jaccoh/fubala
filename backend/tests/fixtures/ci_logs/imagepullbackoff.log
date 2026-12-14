@@ -1,0 +1,4 @@
+  Warning  Failed   20s  kubelet  Error: ImagePullBackOff
+KEEPING the failed pod pytest-ems-4401 for inspection (secret cleaned)
+##[error]Process completed with exit code 1.
+Job failed

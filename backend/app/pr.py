@@ -16,7 +16,26 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
-from typing import Any, NoReturn, TypeVar
+from typing import Any, NoReturn
+
+from .forge_errors import (
+    ProtectedFilesError as ProtectedFilesError,
+)
+from .forge_errors import (
+    PullRequestConflictError as PullRequestConflictError,
+)
+from .forge_errors import (
+    PullRequestError as PullRequestError,
+)
+from .forge_errors import (
+    PullRequestUpToDateError as PullRequestUpToDateError,
+)
+from .forge_errors import (
+    TransientPullRequestError as TransientPullRequestError,
+)
+from .forge_errors import (
+    read_token as read_token,
+)
 
 log = logging.getLogger(__name__)
 
@@ -46,29 +65,6 @@ def _timeout(timeout: float | None) -> float:
     return PR_HTTP_TIMEOUT if timeout is None else timeout
 
 
-class PullRequestError(Exception):
-    """User-presentable PR failure (message goes to story.error — must never
-    contain the token)."""
-
-
-class ProtectedFilesError(PullRequestError):
-    """Gitea answered 405 because the merge touches protected files (or the
-    token's account may not merge): a force_merge by an allowed account is
-    the way through."""
-
-
-class PullRequestConflictError(PullRequestError):
-    """Gitea answered 409 Conflict — for create_pull this means a pull
-    request for this head already exists. Callers catch this subclass to
-    adopt the existing PR instead of failing the story."""
-
-
-class TransientPullRequestError(PullRequestError):
-    """A transport-shaped failure worth retrying: URLError, OSError, HTTP 5xx
-    or 429. Raising the plain parent class means "permanent" — a 4xx
-    (auth rejected, bad payload, 404…) is never retried."""
-
-
 # Gitea misuses HTTP 500 for "the branch already carries the base" on
 # POST …/pulls/{index}/update: its Actions layer answers exactly this JSON
 # body under load. String matching is normally forbidden (stories.py never
@@ -79,19 +75,7 @@ class TransientPullRequestError(PullRequestError):
 _UP_TO_DATE_RE = re.compile(r"^HeadBranch of PR (\d+) is up to date$")
 
 
-class PullRequestUpToDateError(PullRequestError):
-    """The branch-update POST hit Gitea's misused 500 "HeadBranch of PR
-    <index> is up to date": the PR branch already contains everything in its
-    base, so there is nothing to merge. Deliberately NOT a
-    TransientPullRequestError — retrying cannot change this answer, so
-    _with_retries propagates it on the first attempt and the caller (the
-    retry-land recovery) re-runs CI on the unchanged head instead."""
-
-
-T = TypeVar("T")
-
-
-def _with_retries(operation: Callable[[], T], description: str) -> T:
+def _with_retries[T](operation: Callable[[], T], description: str) -> T:
     """Run `operation`, retrying TransientPullRequestError a bounded number
     of times with exponential backoff inside a hard total window.
 
@@ -134,18 +118,10 @@ def _with_retries(operation: Callable[[], T], description: str) -> T:
     ) from last
 
 
-def read_token(token_file: str) -> str:
-    """Read the API token from its file, without ever echoing it back."""
-    try:
-        with open(token_file, "r", encoding="utf-8") as fh:
-            token = fh.read().strip()
-    except OSError as e:
-        raise PullRequestError(
-            f"cannot read token file {token_file}: {e.strerror or e}"
-        ) from e
-    if not token:
-        raise PullRequestError(f"token file {token_file} is empty")
-    return token
+def _with_http(err: PullRequestError, status: int, body: str) -> PullRequestError:
+    err.http_status = status
+    err.body = body
+    return err
 
 
 def _raise_http_error(e: urllib.error.HTTPError, method: str, url: str) -> NoReturn:
@@ -181,15 +157,15 @@ def _raise_http_error(e: urllib.error.HTTPError, method: str, url: str) -> NoRet
                 and _UP_TO_DATE_RE.match(reported.strip())
                 and reported.strip() == expected
             ):
-                raise PullRequestUpToDateError(message) from e
+                raise _with_http(PullRequestUpToDateError(message), e.code, snippet) from e
     if e.code == 429 or e.code >= 500:
-        raise TransientPullRequestError(message) from e
+        raise _with_http(TransientPullRequestError(message), e.code, snippet) from e
     if e.code == 409:
         # Contract between create_pull and the landing recovery in
         # stories.py: a 409 on PR creation means "already exists" — never
         # string-match the message.
-        raise PullRequestConflictError(message) from e
-    raise PullRequestError(message) from e
+        raise _with_http(PullRequestConflictError(message), e.code, snippet) from e
+    raise _with_http(PullRequestError(message), e.code, snippet) from e
 
 
 def _raise_transport_error(e: BaseException, url: str) -> NoReturn:
@@ -819,7 +795,10 @@ def merge_pull(
         if "Gitea returned 405" in text and re.search(
             r"protected files|not allowed to merge", text, re.IGNORECASE
         ):
-            raise ProtectedFilesError(text) from e
+            protected = ProtectedFilesError(text)
+            protected.http_status = e.http_status
+            protected.body = e.body
+            raise protected from e
         raise
 
 
@@ -923,8 +902,12 @@ def delete_branch(
 _LOG_TAIL_BYTES = 64 * 1024
 
 
-def _request_text(url: str, token: str, timeout: float | None = None) -> str:
-    """Authed GET returning the raw body as text (the logs endpoint is not JSON)."""
+def _request_text(
+    url: str, token: str, timeout: float | None = None, *, head_bytes: int | None = None
+) -> str:
+    """Authed GET returning the raw body as text (the logs endpoint is not JSON).
+
+    The last 64 KiB by default; `head_bytes` keeps the first bytes instead."""
     request = urllib.request.Request(
         url,
         headers={"Accept": "text/plain", "Authorization": f"token {token}"},
@@ -932,14 +915,82 @@ def _request_text(url: str, token: str, timeout: float | None = None) -> str:
     )
     try:
         with urllib.request.urlopen(request, timeout=_timeout(timeout)) as response:
-            data = response.read()
+            if head_bytes is None:
+                data = response.read()
+            else:
+                chunks: list[bytes] = []
+                remaining = max(head_bytes, 0)
+                while remaining > 0:
+                    chunk = response.read(remaining)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+                data = b"".join(chunks)
     except urllib.error.HTTPError as e:
         _raise_http_error(e, "GET", url)
     except urllib.error.URLError as e:
         _raise_transport_error(e, url)
     except OSError as e:
         _raise_transport_error(e, url)
+    if head_bytes is not None:
+        return data[: max(head_bytes, 0)].decode("utf-8", "replace")
     return data[-_LOG_TAIL_BYTES:].decode("utf-8", "replace")
+
+
+LIST_OPEN_PULLS_LIMIT = 50
+MAX_PAGES = 10
+
+
+def list_open_pulls(
+    base_url: str,
+    repo: str,
+    token: str,
+    timeout: float | None = None,
+) -> list[dict]:
+    """Every open pull request of the repo: `number`, `title`, `head_ref`,
+    `head_sha`, `created_at`.
+
+    GET {base_url}/api/v1/repos/{repo}/pulls?state=open&limit=50&page=N, page
+    after page until one is empty, at most MAX_PAGES pages."""
+    quoted = urllib.parse.quote(str(repo), safe="/")
+    root = f"{base_url.rstrip('/')}/api/v1/repos/{quoted}/pulls"
+    pulls: list[dict] = []
+    for page in range(1, MAX_PAGES + 1):
+        url = f"{root}?state=open&limit={LIST_OPEN_PULLS_LIMIT}&page={page}"
+        parsed = _request_json(url, token, timeout=timeout)
+        if not isinstance(parsed, list) or not parsed:
+            break
+        for entry in parsed:
+            if not isinstance(entry, dict) or entry.get("number") is None:
+                continue
+            head = entry.get("head") if isinstance(entry.get("head"), dict) else {}
+            pulls.append(
+                {
+                    "number": int(entry["number"]),
+                    "title": str(entry.get("title") or ""),
+                    "head_ref": str(head.get("ref") or ""),
+                    "head_sha": str(head.get("sha") or ""),
+                    "created_at": entry.get("created_at"),
+                }
+            )
+    return pulls
+
+
+def pull_diff(
+    base_url: str,
+    repo: str,
+    token: str,
+    index: int,
+    max_bytes: int,
+    timeout: float | None = None,
+) -> str:
+    """The first `max_bytes` of a pull request's diff.
+
+    GET {base_url}/api/v1/repos/{repo}/pulls/{index}.diff"""
+    quoted = urllib.parse.quote(str(repo), safe="/")
+    url = f"{base_url.rstrip('/')}/api/v1/repos/{quoted}/pulls/{int(index)}.diff"
+    return _request_text(url, token, timeout, head_bytes=max_bytes)
 
 
 def failed_job_logs(
@@ -949,7 +1000,21 @@ def failed_job_logs(
     head_sha: str,
     timeout: float | None = None,
 ) -> str | None:
-    """The log tails (last 64 KiB each) of the failed jobs of the latest
+    """The log text of `failed_job_logs_with_run` without the run id."""
+    return failed_job_logs_with_run(base_url, repo, token, head_sha, timeout)[0]
+
+
+def failed_job_logs_with_run(
+    base_url: str,
+    repo: str,
+    token: str,
+    head_sha: str,
+    timeout: float | None = None,
+) -> tuple[str | None, int | None]:
+    """(logs, run id) of the latest Actions run for `head_sha`; the run id is
+    None when no run was found. The logs are as `failed_job_logs` documents.
+
+    The log tails (last 64 KiB each) of the failed jobs of the latest
     Actions run for `head_sha`.
 
     None means the jobs/logs endpoints answer 404/405 (Gitea too old): the
@@ -960,7 +1025,7 @@ def failed_job_logs(
     try:
         run_id = find_latest_workflow_run(base_url, repo, token, head_sha, timeout)
         if run_id is None:
-            return ""
+            return "", None
         parsed = _request_json(f"{root}/runs/{run_id}/jobs", token, timeout=timeout)
         jobs = parsed.get("jobs") if isinstance(parsed, dict) else None
         out: list[str] = []
@@ -970,13 +1035,13 @@ def failed_job_logs(
             out.append(
                 _request_text(f"{root}/jobs/{int(job['id'])}/logs", token, timeout)
             )
-        return "\n".join(out)
+        return "\n".join(out), run_id
     except PullRequestError as e:
         text = str(e)
         if " 404 " in text or " 405 " in text:
-            return None
+            return None, None
         log.info("failed job logs for %s unavailable: %s", head_sha, e)
-        return ""
+        return "", None
     except (KeyError, TypeError, ValueError) as e:
         log.info("failed job logs for %s malformed: %s", head_sha, e)
-        return ""
+        return "", None

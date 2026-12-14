@@ -1,11 +1,19 @@
+import logging
+import os
+import subprocess
+import uuid
 from collections.abc import AsyncIterator
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, text
 
-from app import settings_store
+from app import retention, settings_store
+from app.db import init_db, session_scope
 from app.main import create_app
+from app.models import Project
 from app.providers import Delta, Usage
+from app.runner import StoryRunner
 
 # the shipped defaults, snapshotted before any fixture touches them
 PRODUCT_DEFAULTS = dict(settings_store.DEFAULTS)
@@ -35,6 +43,202 @@ def _is_story_phase(content: object) -> bool:
     return isinstance(content, str) and any(
         content.startswith(marker) for marker in STORY_PHASE_MARKERS
     )
+
+
+TEST_PG_ENV = "FUBALA_TEST_DATABASE_URL"
+_log = logging.getLogger(__name__)
+
+
+def pytest_collection_modifyitems(config, items):
+    """Tests marked sqlite_only exercise SQLite specifics; skip them on Postgres."""
+    if not os.environ.get(TEST_PG_ENV):
+        return
+    skip = pytest.mark.skip(reason=f"sqlite_only: {TEST_PG_ENV} is set")
+    for item in items:
+        if "sqlite_only" in item.keywords:
+            item.add_marker(skip)
+
+
+MEM_LOG_ENV = "FUBALA_TEST_MEM_LOG"
+MEM_LIMIT_MB = 2500  # with the mem log on, a worker past this stops the run
+TRACEMALLOC_ENV = "FUBALA_TEST_TRACEMALLOC"
+TRACEMALLOC_EVERY_ENV = "FUBALA_TEST_TRACEMALLOC_EVERY"
+_trace: dict | None = None  # set by pytest_configure in a worker or standalone run only
+
+
+def _rss_mb() -> float:
+    with open("/proc/self/statm") as f:
+        return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 1048576
+
+
+def _cgroup_mb() -> float:
+    """Memory of the whole container (workers, their child processes, page
+    cache): the number the OOM killer acts on. -1 when no cgroup v2 file."""
+    try:
+        with open("/sys/fs/cgroup/memory.current") as f:
+            return int(f.read()) / 1048576
+    except (OSError, ValueError):
+        return -1.0
+
+
+def pytest_configure(config):
+    """Opt-in (FUBALA_TEST_TRACEMALLOC=1): start tracemalloc in each xdist worker
+    or in a standalone run. Never in the xdist controller: it runs no tests and
+    holds the TestReports, so tracing it costs memory and says nothing."""
+    global _trace
+    if os.environ.get(TRACEMALLOC_ENV) != "1":
+        return
+    if hasattr(config, "workerinput"):
+        name = os.environ.get("PYTEST_XDIST_WORKER", "worker")
+    elif config.getoption("numprocesses", None):
+        return
+    else:
+        name = "main"
+    import tracemalloc
+    tracemalloc.start(25)
+    _trace = {
+        "name": name,
+        "n": 0,
+        "seq": 0,
+        "snap": tracemalloc.take_snapshot(),
+        "types": _gc_types(),
+    }
+
+
+def _gc_types():
+    import gc
+    from collections import Counter
+
+    return Counter(f"{type(o).__module__}.{type(o).__qualname__}" for o in gc.get_objects())
+
+
+def _memtrace():
+    import tracemalloc
+
+    st = _trace
+    st["seq"] += 1
+    pfx = f"MEMTRACE {st['name']} seq={st['seq']}"
+    snap, types = tracemalloc.take_snapshot(), _gc_types()
+    lines = []
+    for d in snap.compare_to(st["snap"], "traceback")[:15]:
+        frames = " | ".join(f"{f.filename}:{f.lineno}" for f in d.traceback[:3])
+        lines.append(f"{pfx} size_kb={d.size_diff / 1024:+.1f} count={d.count_diff:+d} {frames}")
+    grown = sorted(((n - st["types"].get(t, 0), t, n) for t, n in types.items()), reverse=True)
+    for diff, t, n in grown[:10]:
+        lines.append(f"{pfx} gc {t} {diff:+d} total={n}")
+    for line in lines:
+        os.write(2, (line + "\n").encode())
+    st["snap"], st["types"] = snap, types
+
+
+MODULE_MEM_ENV = "FUBALA_TEST_MODULE_MEM"
+_modmem: dict[str, list[float]] = {}  # module -> [start_mb, end_mb, peak_mb]
+
+
+def pytest_runtest_logstart(nodeid, location):
+    if os.environ.get(MODULE_MEM_ENV) == "1":
+        rss = _rss_mb()
+        _modmem.setdefault(nodeid.split("::")[0], [rss, rss, rss])
+
+
+def pytest_sessionfinish(session):
+    """Opt-in (FUBALA_TEST_MODULE_MEM=1): per worker, one `MODMEM` line per test
+    module with RSS at its first and last test, the max within it and the growth."""
+    if os.environ.get(MODULE_MEM_ENV) != "1" or not _modmem:
+        return
+    worker = os.environ.get("PYTEST_XDIST_WORKER", "main")
+    for mod, (start, end, peak) in _modmem.items():
+        line = f"MODMEM {worker} {mod} {start:.0f} {end:.0f} {peak:.0f} {end - start:.0f}\n"
+        os.write(2, line.encode())
+
+
+def pytest_runtest_logfinish(nodeid, location):
+    """Opt-in (FUBALA_TEST_MEM_LOG=1): one `MEMLOG` line per test with the
+    worker's RSS and the container's cgroup memory, to find tests or fixtures
+    that grow memory. fd 2 is inherited by xdist workers, so the lines reach
+    the job log."""
+    if os.environ.get(MODULE_MEM_ENV) == "1":
+        rec = _modmem.setdefault(nodeid.split("::")[0], [_rss_mb()] * 3)
+        rec[1] = _rss_mb()
+        rec[2] = max(rec[2], rec[1])
+    if os.environ.get(MEM_LOG_ENV) == "1":
+        rss, cg = _rss_mb(), _cgroup_mb()
+        line = f"MEMLOG rss_mb={rss:.1f} cgroup_mb={cg:.0f} pid={os.getpid()} {nodeid}\n"
+        os.write(2, line.encode())
+        if rss > MEM_LIMIT_MB:
+            pytest.exit(
+                f"MEMLOG guard: rss {rss:.0f} MB > {MEM_LIMIT_MB} MB at {nodeid}", returncode=3
+            )
+    if _trace is None:
+        return
+    _trace["n"] += 1
+    if _trace["n"] % int(os.environ.get(TRACEMALLOC_EVERY_ENV, "200")) == 0:
+        _memtrace()
+
+
+@pytest.fixture(scope="session")
+def _pg_admin_engine():
+    url = os.environ.get(TEST_PG_ENV)
+    if not url:
+        yield None
+        return
+    engine = create_engine(
+        url.replace("postgresql://", "postgresql+psycopg://", 1)
+        if url.startswith("postgresql://")
+        else url,
+        isolation_level="AUTOCOMMIT",
+    )
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture(autouse=True)
+def _postgres_schema_per_test(monkeypatch, _pg_admin_engine):
+    """With FUBALA_TEST_DATABASE_URL set, every test gets its own schema and
+    the app reaches it through FUBALA_DATABASE_URL (search_path in the URL).
+    Without it this does nothing and tests use tmp SQLite as before."""
+    if _pg_admin_engine is None:
+        yield
+        return
+    base = os.environ[TEST_PG_ENV]
+    schema = f"t_{uuid.uuid4().hex}"
+    with _pg_admin_engine.connect() as conn:
+        conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+    sep = "&" if "?" in base else "?"
+    monkeypatch.setenv(
+        "FUBALA_DATABASE_URL", f"{base}{sep}options=-csearch_path%3D{schema}"
+    )
+    yield
+    try:
+        with _pg_admin_engine.connect() as conn:
+            conn.execute(text("SET lock_timeout='5s'"))
+            conn.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+    except Exception as exc:
+        _log.warning("could not drop schema %s: %s", schema, exc)
+
+
+@pytest.fixture(autouse=True)
+def _dispose_engines(monkeypatch, _pg_admin_engine):
+    """create_app and several tests build engines (a pool of psycopg
+    connections each) and nothing disposes them, so on Postgres every test
+    leaves its pools alive until GC. Engines are tracked at the source
+    (Engine.__init__), so factories imported by name are covered too, and
+    every engine a test made is disposed at teardown, on SQLite too (undisposed
+    engines kept memory alive across the run: CI backend OOMKilled at 4Gi)."""
+    from sqlalchemy.engine import Engine
+
+    made = []
+    original_init = Engine.__init__
+
+    def tracking_init(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        made.append(self)
+
+    monkeypatch.setattr(Engine, "__init__", tracking_init)
+    yield
+    for engine in made:
+        if engine is not _pg_admin_engine:
+            engine.dispose()
 
 
 class FakeGateway:
@@ -79,6 +283,9 @@ def _phase_models_follow_the_story(monkeypatch):
     would also make claude-max the default model and send story phases to a
     real `claude`; tests that want the provider key it explicitly."""
     monkeypatch.setitem(settings_store.DEFAULTS, "spec_model", "")
+    # a story without a model runs on settings default_model; with none set it
+    # stays parked, so tests default to the echo model
+    monkeypatch.setitem(settings_store.DEFAULTS, "default_model", "echo/dev")
     monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
 
 
@@ -113,11 +320,71 @@ def _git_identity_is_the_suites_own(monkeypatch, tmp_path_factory):
     (HOME=/cache/home, UID 10003) has none, so every merge died with
     "Committer identity unknown". Give git a suite-owned global config and
     ignore the host's system config so results do not depend on where the
-    suite runs. GIT_CONFIG_GLOBAL, not HOME, so uv/.claude paths stay put."""
+    suite runs. GIT_CONFIG_GLOBAL, not HOME, so uv/.claude paths stay put.
+    An exported GIT_AUTHOR_*/GIT_COMMITTER_* would override every
+    `git -c user.name=...` the commit helpers use, so clear them too."""
     cfg = tmp_path_factory.mktemp("gitconfig") / "gitconfig"
     cfg.write_text("[user]\n\tname = fubala-tests\n\temail = tests@fubala.invalid\n")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(cfg))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    from app import workspaces
+
+    for k in workspaces.GIT_IDENT_KEYS:
+        monkeypatch.delenv(k, raising=False)
+
+
+@pytest.fixture
+def real_retention():
+    """Opt-in marker: a test requesting this keeps the runner's real
+    `_retention_sweep` (still against a tmp home)."""
+
+
+@pytest.fixture(autouse=True)
+def _retention_never_touches_the_host(request, monkeypatch, tmp_path_factory):
+    """The retention code walks (and may `uv cache clean`) the user's HOME
+    caches. Point it at a tmp home and make the runner's sweep a no-op unless
+    the test requests `real_retention`. Replaces `retention._home`, not HOME,
+    so uv/.claude paths stay put."""
+    home = tmp_path_factory.mktemp("home")
+    monkeypatch.setattr(retention, "_home", lambda: home)
+    if "real_retention" not in request.fixturenames:
+
+        async def _no_sweep(self) -> None:
+            return None
+
+        monkeypatch.setattr(StoryRunner, "_retention_sweep", _no_sweep)
+
+
+def git(cwd, *args):
+    return subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+
+
+@pytest.fixture
+def env(tmp_path):
+    """The post-merge pause fixture; module-local `env` fixtures override it."""
+    root = tmp_path / "project"
+    root.mkdir()
+    git(root, "init", "-q", "-b", "main")
+    (root / "f.txt").write_text("x\n")
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", "c0")
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'pm.db'}", connect_args={"check_same_thread": False}
+    )
+    init_db(engine)
+    with session_scope(engine) as db:
+        project = Project(name="p", root=str(root), post_merge_command="exit 1")
+        db.add(project)
+        db.flush()
+        pid = project.id
+    runner = StoryRunner(engine, gateway=None, registry=None)  # type: ignore[arg-type]
+    return runner, engine, root, pid
 
 
 @pytest.fixture
@@ -130,7 +397,7 @@ def client(tmp_path, monkeypatch, gateway) -> TestClient:
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "test.db"))
     app = create_app(gateway=gateway)
     with TestClient(app) as c:
-        c.patch("/api/v1/settings", json={"story_poll_interval": 0.05})
+        c.patch("/api/v1/settings", json={"story_poll_interval": 0.05, "default_model": "echo/dev"})
         yield c
 
 
@@ -148,6 +415,50 @@ def parse_sse(text: str) -> list[tuple[str, dict]]:
         if event is not None:
             events.append((event, data or {}))
     return events
+
+
+PUMP_CODER_MARKERS = ("=== CODE REQUEST ===", "=== FIX REQUEST ===")
+
+
+class _PumpCoderGuard:
+    """Records (never raises on) a pump coder prompt, then delegates. A raise
+    inside the runner's task would be swallowed into a failed story, so the
+    `_no_pump_coder_prompts` fixture fails the test at teardown instead."""
+
+    def __init__(self, inner, violations: list):
+        self._inner = inner
+        self._violations = violations
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    async def stream_chat(self, *, messages, **kw):
+        last = messages[-1].get("content") if messages else ""
+        if isinstance(last, str):
+            for marker in PUMP_CODER_MARKERS:
+                if last.startswith(marker):
+                    self._violations.append(f"{marker}: {last[:80]!r}")
+        async for event in self._inner.stream_chat(messages=messages, **kw):
+            yield event
+
+
+@pytest.fixture(autouse=True)
+def _no_pump_coder_prompts(monkeypatch):
+    """Fail any test whose StoryRunner gateway receives a pump coder prompt.
+
+    Autouse fixtures are set up before requested ones, so `legacy_review` saves
+    the guarded `__init__` and the chain is Legacy(Guard(inner))."""
+    violations: list[str] = []
+    orig_init = StoryRunner.__init__
+
+    def init(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        self.gateway = _PumpCoderGuard(self.gateway, violations)
+
+    monkeypatch.setattr(StoryRunner, "__init__", init)
+    yield
+    if violations:
+        pytest.fail("pump coder prompt reached the gateway: " + "; ".join(violations))
 
 
 # ---- the code review's three turns, for tests about what surrounds it --------
@@ -173,8 +484,15 @@ class _LegacyReviewGateway:
         last = messages[-1].get("content") if messages else ""
         if not isinstance(last, str):
             last = ""
-        if last.startswith("=== CODE REVIEW REQUEST") and tools:
-            yield Delta(text="Inspected the change.")
+        if last.startswith(("=== CODE REVIEW REQUEST", "=== CODE REVIEW SUMMARY")):
+            from app.review_evidence import CHECKLIST_ITEMS, diff_paths
+
+            yield Delta(
+                text="Inspected the change.\n"
+                + "".join(f"### {item}\nnone\n" for item in CHECKLIST_ITEMS)
+                + "FILES OPENED: "
+                + ", ".join(diff_paths(last))
+            )
             yield Usage(prompt_tokens=1, completion_tokens=1)
             return
         if last.startswith("=== REVIEW EVIDENCE"):

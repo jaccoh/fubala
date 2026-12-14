@@ -97,6 +97,58 @@ async def _spawn(
     return proc.returncode or 0, out, err
 
 
+async def _spawn_streaming(
+    argv: list[str], *, env: dict[str, str], cwd: str, stdin: bytes, timeout: float,
+    ceiling: int,
+) -> tuple[int, bytes, bytes]:
+    """Like _spawn, but reads stdout line by line into a usage tally and kills
+    the group once it passes `ceiling` (TokenCeilingHit). The returned stdout
+    is the `result` event line, which is what parse_cli_result reads."""
+    proc = await asyncio.create_subprocess_exec(
+        *argv,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=env,
+        cwd=cwd,
+        start_new_session=True,
+        limit=64 * 1024 * 1024,
+    )
+    tally = hx.UsageTally()
+    assert proc.stdin and proc.stdout and proc.stderr
+
+    async def pump() -> bytes:
+        err_task = asyncio.ensure_future(proc.stderr.read())  # type: ignore[union-attr]
+        try:
+            proc.stdin.write(stdin)  # type: ignore[union-attr]
+            try:
+                await proc.stdin.drain()  # type: ignore[union-attr]
+                proc.stdin.close()  # type: ignore[union-attr]
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            async for raw in proc.stdout:  # type: ignore[union-attr]
+                if tally.feed(raw.decode("utf-8", "replace")) > ceiling:
+                    _kill(proc.pid)
+                    await proc.wait()
+                    raise hx.TokenCeilingHit(tally.tokens)
+            await proc.wait()
+            return await err_task
+        finally:
+            err_task.cancel()
+
+    try:
+        err = await asyncio.wait_for(pump(), timeout)
+    except TimeoutError:
+        _kill(proc.pid)
+        await proc.wait()
+        raise
+    except asyncio.CancelledError:
+        _kill(proc.pid)
+        raise
+    out = (tally.result_line or "").encode()
+    return proc.returncode or 0, out, err
+
+
 def _kill(pid: int) -> None:
     try:
         os.killpg(pid, signal.SIGKILL)
@@ -119,14 +171,30 @@ def _parse(stdout: bytes) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-def _fail(provider_id: str, text: str, token: str) -> GatewayError:
+def _fail(
+    provider_id: str, text: str, token: str, *, model: str | None = None
+) -> GatewayError:
     """Usage/rate limits carry the words `rate limit` so the runner requeues
-    with backoff exactly as for z.ai's 1113/429; anything else is a plain
+    with backoff exactly as for z.ai's 1113/429 (CLAUDE_LIMIT_RE also covers
+    the one-model "You've reached your Fable limit"); anything else is a plain
     provider error."""
     text = _redact(text.strip(), token)[:RESULT_CAP]
-    if any(marker in text.lower() for marker in LIMIT_MARKERS):
-        return GatewayError(f"[{provider_id}] rate limit: {text}")
-    return GatewayError(f"[{provider_id}] claude CLI error: {text}")
+    if hx.CLAUDE_LIMIT_RE.search(text) or any(
+        marker in text.lower() for marker in LIMIT_MARKERS
+    ):
+        return GatewayError(f"[{provider_id}] rate limit: {text}", model=model)
+    return GatewayError(f"[{provider_id}] claude CLI error: {text}", model=model)
+
+
+def is_cli_provider(provider) -> bool:
+    """True when the provider runs through the Claude Code CLI: kind
+    claude_code, or an Anthropic-compatible litellm endpoint with a base_url
+    (e.g. the z.ai plan)."""
+    return provider.kind == "claude_code" or (
+        provider.kind == "litellm"
+        and provider.litellm_prefix == "anthropic"
+        and bool(provider.base_url)
+    )
 
 
 def build_cli_session(
@@ -139,6 +207,8 @@ def build_cli_session(
     max_output_tokens: int | None = None,
     effort: str | None = None,
     mcp_config: str | None = None,
+    add_dirs: list[str] | None = None,
+    stream: bool = False,
 ) -> tuple[list[str], dict[str, str], str]:
     """Pure: (argv, env, prompt) of one `claude -p` session. `cli_tools` is
     the --tools value ("" = no tools); `effort` is the --effort level, no flag
@@ -147,18 +217,28 @@ def build_cli_session(
     PATH/HOME/CLAUDE_CONFIG_DIR: the runner of the session adds its own); the
     prompt is not in argv (stdin locally, argv after -p in a worker pod)."""
     provider = resolved.provider
-    if not key:
-        raise GatewayError(f"[{provider.id}] missing credentials: no OAuth token set")
+    if getattr(provider, "kind", "claude_code") == "claude_code":
+        if not key:
+            raise GatewayError(f"[{provider.id}] missing credentials: no OAuth token set")
+        base_url, oauth = None, True
+    elif is_cli_provider(provider):
+        if not key:
+            raise GatewayError(f"[{provider.id}] missing credentials: no API key set")
+        base_url, oauth = provider.base_url, False
+    else:
+        raise GatewayError(f"[{provider.id}] not a Claude Code CLI provider")
     system, prompt = _flatten(messages)
     config = hx.HeadlessConfig(
-        base_url=None, api_key=key, model=resolved.canonical,
-        small_fast_model=resolved.canonical, oauth=True,
+        base_url=base_url, api_key=key, model=resolved.canonical,
+        small_fast_model=resolved.canonical, oauth=oauth,
     )
     env = hx._claude_env(config)
     if max_output_tokens:
         env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(max_output_tokens)
     argv = [
-        hx.CLAUDE_BIN, "-p", "--output-format", "json",
+        hx.CLAUDE_BIN, "-p",
+        *(["--output-format", "stream-json", "--verbose"] if stream
+          else ["--output-format", "json"]),
         "--model", resolved.model_id, "--tools", cli_tools, "--no-session-persistence",
         "--disallowedTools", *DISALLOWED_TOOLS,
     ]
@@ -171,6 +251,8 @@ def build_cli_session(
             "--mcp-config", mcp_config, "--strict-mcp-config",
             "--allowedTools", code_graph.ALLOWED_TOOLS,
         ]
+    for add_dir in add_dirs or []:
+        argv += ["--add-dir", add_dir]
     if system:
         argv += ["--system-prompt", system]
     return argv, env, prompt
@@ -187,6 +269,7 @@ def parse_cli_result(
     stderr: bytes | str,
     *,
     allow_turn_cap: bool = False,
+    model: str | None = None,
 ) -> tuple[str, Usage]:
     """Pure: the finished session's (rc, stdout, stderr) -> (result text,
     usage), or GatewayError (limit markers map to `rate limit`); every string
@@ -206,7 +289,7 @@ def parse_cli_result(
         text = str((data or {}).get("result") or "")
         if not text:
             text = (err or out).decode("utf-8", "replace")[-RESULT_CAP:] or f"exit code {rc}"
-        raise _fail(provider_id, text, key)
+        raise _fail(provider_id, text, key, model=model)
     text = data.get("result")
     if not isinstance(text, str) or not text.strip():
         raise GatewayError(
@@ -240,6 +323,8 @@ async def _run_cli(
     effort: str | None = None,
     mcp_config: str | None = None,
     allow_turn_cap: bool = False,
+    add_dirs: list[str] | None = None,
+    token_ceiling: int = 0,
 ) -> tuple[str, Usage]:
     """One local `claude -p` session; returns (result text, usage) or raises
     GatewayError."""
@@ -247,6 +332,7 @@ async def _run_cli(
     argv, claude_env, prompt = build_cli_session(
         resolved, key, messages, cli_tools=cli_tools, max_turns=max_turns,
         max_output_tokens=max_output_tokens, effort=effort, mcp_config=mcp_config,
+        add_dirs=add_dirs, stream=token_ceiling > 0,
     )
     assert key  # build_cli_session raised otherwise
     env = {**hx._host_env(), **claude_env}
@@ -255,9 +341,15 @@ async def _run_cli(
     workdir = tempfile.mkdtemp(prefix="fubala-claude-code-")
     env["CLAUDE_CONFIG_DIR"] = workdir
     try:
-        rc, out, err = await _spawn(
-            argv, env=env, cwd=cwd or workdir, stdin=prompt.encode(), timeout=timeout
-        )
+        if token_ceiling > 0:
+            rc, out, err = await _spawn_streaming(
+                argv, env=env, cwd=cwd or workdir, stdin=prompt.encode(),
+                timeout=timeout, ceiling=token_ceiling,
+            )
+        else:
+            rc, out, err = await _spawn(
+                argv, env=env, cwd=cwd or workdir, stdin=prompt.encode(), timeout=timeout
+            )
     except FileNotFoundError as e:
         raise GatewayError(f"[{provider.id}] claude CLI not found: {hx.CLAUDE_BIN}") from e
     except TimeoutError as e:
@@ -266,7 +358,10 @@ async def _run_cli(
         ) from e
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
-    return parse_cli_result(provider.id, key, rc, out, err, allow_turn_cap=allow_turn_cap)
+    return parse_cli_result(
+        provider.id, key, rc, out, err, allow_turn_cap=allow_turn_cap,
+        model=resolved.canonical,
+    )
 
 
 async def stream_claude_code(
@@ -310,6 +405,8 @@ async def run_cli_agent(
     effort: str | None = None,
     mcp_config: str | None = None,
     allow_turn_cap: bool = False,
+    add_dirs: list[str] | None = None,
+    token_ceiling: int = 0,
 ) -> tuple[str, Usage]:
     """A tool phase (spec) as ONE Claude Code agent session in `cwd` with the
     built-in tools instead of Fubala's tool loop. The final result text is
@@ -318,4 +415,5 @@ async def run_cli_agent(
         resolved, key, messages, cli_tools=cli_tools, cwd=cwd,
         max_turns=max_turns, max_output_tokens=max_output_tokens, timeout=timeout,
         effort=effort, mcp_config=mcp_config, allow_turn_cap=allow_turn_cap,
+        add_dirs=add_dirs, token_ceiling=token_ceiling,
     )

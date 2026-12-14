@@ -5,33 +5,50 @@ name: ci
 # test: the story-verify suite in a pod (the house pattern: no docker on the
 #       runner, and JS actions are unproven on the runner image, so the suite
 #       runs in containers exactly like ems's test.yaml does).
-# land: merges a green PR; if the branch is behind main, the job merges main
+# land: merges a green PR; if the branch is behind its base (main or a
+#       proto/** prototype branch), the job merges the base
 #       into the PR branch, reruns the suite on that merge result and pushes
 #       the branch -- no event needed, we tested the actual result. Merges by
 #       the actions token start no workflows, so the land job dispatches
-#       build.yaml (workflow_dispatch) itself after its own merge succeeds;
+#       build.yaml (workflow_dispatch) itself after its own merge into main
+#       succeeds (proto/** gets no image);
 #       a coordinator merge of a CI PR triggers build.yaml via the normal
-#       push event.
+#       push event. A promote PR (head proto/*, base main) is never
+#       auto-merged: it waits for the coordinator.
 #
 # One `test` job so branch protection tracks exactly one status-check name.
 on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, 'proto/**']
 
 jobs:
   test:
     runs-on: [self-hosted, amd64]
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - name: Run tests in a pod
         env:
           GIT_TOKEN: ${{ secrets.GITEA_TOKEN }}
         run: |
           SHA="${{ github.sha }}"
-          POD="ci-fubala-${{ gitea.run_id }}"
-          SECRET="ci-fubala-netrc-${{ gitea.run_id }}"
+          ATTEMPT="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n' || true)"
+          POD="ci-fubala-${{ gitea.run_id }}-${ATTEMPT}"
+          SECRET="ci-fubala-netrc-${{ gitea.run_id }}-${ATTEMPT}"
+          echo "pod: ${POD}"
+          # Sweep: remove kept Failed CI pods older than 24 h. Never fails the job;
+          # if date cannot do -d @N the cutoff is empty and nothing is deleted.
+          CUTOFF="$(date -u -d @$(( $(date +%s) - 86400 )) +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || true)"
+          if [ -n "${CUTOFF}" ]; then
+            kubectl -n gitea get pods --field-selector=status.phase=Failed \
+              -o jsonpath='{range .items[*]}{.metadata.name} {.metadata.creationTimestamp}{"\n"}{end}' 2>/dev/null \
+              | awk -v c="${CUTOFF}" 'index($1, "ci-fubala-") == 1 && $2 < c { print $1 }' \
+              | while read -r OLD; do
+                  echo "sweep: deleting old failed pod ${OLD}"
+                  kubectl -n gitea delete pod "${OLD}" --wait=false || true
+                done || true
+          fi
           kubectl create secret generic "${SECRET}" -n gitea \
             --from-literal=.netrc="machine gitea.gitea.svc.cluster.local login hoeve password ${GIT_TOKEN}" \
             --dry-run=client -o yaml | kubectl apply -f -
@@ -42,12 +59,23 @@ jobs:
             name: ${POD}
             namespace: gitea
           spec:
+            # Not stor01: a memory-unbounded CI pod OOM'd it on 9 Nov.
             nodeSelector:
-              kubernetes.io/hostname: hoeve-stor01
+              kubernetes.io/hostname: worker01amd64
+            tolerations:
+            - key: hoeve.nu/dev
+              operator: Equal
+              value: "true"
+              effect: NoSchedule
             restartPolicy: Never
             initContainers:
             - name: git-clone
               image: alpine:3.20
+              resources:
+                requests:
+                  memory: 64Mi
+                limits:
+                  memory: 256Mi
               command: ["/bin/sh", "-c"]
               args:
               - |
@@ -74,14 +102,18 @@ jobs:
             containers:
             # Backend suite: same provisioning as the Dockerfile base/test
             # stages. only-managed + UV_PYTHON_INSTALL_DIR mirror the image
-            # build (which runs this suite green), so uv can fetch 3.13 on
-            # demand for tests/test_run_tests_tool.py; with only-system it
-            # refuses (run 2979: "A managed Python download is available for
-            # Python 3.13, but the Python preference is set to 'only system'").
+            # build (which runs this suite green); with only-system uv
+            # refuses to fetch a managed Python (run 2979: the Python
+            # preference was set to 'only system').
             # uv comes from PyPI (pinned to the Dockerfile's 0.13.1): the
             # ghcr.io/astral-sh/uv image is distroless and has no /bin/sh.
             - name: backend
-              image: python:3.12-slim
+              image: python:3.14-slim
+              resources:
+                requests:
+                  memory: 1Gi
+                limits:
+                  memory: 6Gi
               command: ["/bin/sh", "-c"]
               args:
               - |
@@ -94,14 +126,37 @@ jobs:
                 export UV_PYTHON_PREFERENCE=only-managed
                 export UV_LINK_MODE=copy
                 cd /workspace/backend
-                uv python install 3.12
+                uv python install 3.14
                 uv sync --locked
-                # --reruns: CI-only stopgap for the four known timing flakes
+                # --reruns: CI-only stopgap for the three known timing flakes
                 # (CLAUDE.md "Known flaky tests"); the story verify_command
                 # must NOT get it — the coder still sees the flake. -rR prints
                 # named "RERUN test..." lines: without it the only trace is
                 # progress dots (RF), which the rerun greps below would miss.
-                uv run pytest -q --reruns 2 --reruns-delay 2 -rR
+                # xdist workers are separate processes, so memory is spread out
+                # and freed per worker (ci-fubala-4124 OOMKilled).
+                T0=\$(date +%s)
+                # Periodic peak: the last line survives an OOMKill.
+                (
+                  while true; do
+                    sleep 30
+                    [ -r /sys/fs/cgroup/memory.peak ] && echo "BACKEND_PEAK_MB=\$(( \$(cat /sys/fs/cgroup/memory.peak) / 1048576 ))"
+                  done
+                ) &
+                PEAK_PID=\$!
+                set +e
+                uv run pytest -q -n 4 --reruns 2 --reruns-delay 2 -rR
+                RC=\$?
+                set -e
+                kill \$PEAK_PID 2>/dev/null || true
+                echo "backend suite: \$(( \$(date +%s) - T0 )) s"
+                # Peak includes page cache from uv installs: an upper bound.
+                if [ -r /sys/fs/cgroup/memory.peak ]; then
+                  echo "BACKEND_PEAK_MB=\$(( \$(cat /sys/fs/cgroup/memory.peak) / 1048576 ))"
+                else
+                  echo "BACKEND_PEAK_MB=unknown"
+                fi
+                exit \$RC
               workingDir: /workspace
               volumeMounts:
               - name: workspace
@@ -111,6 +166,11 @@ jobs:
             # builds the UI with (node:24.21.0-bookworm-slim).
             - name: frontend
               image: node:24-slim
+              resources:
+                requests:
+                  memory: 512Mi
+                limits:
+                  memory: 2Gi
               command: ["/bin/sh", "-c"]
               args:
               - |
@@ -151,15 +211,44 @@ jobs:
               grep -E 'FAILED|ERROR|RERUN' "/tmp/${P}-${C}.log" 2>/dev/null || echo "no FAILED/ERROR/RERUN lines"
             done
           }
-          # Two suites in this pod (backend on uv-managed 3.12, frontend on
+          print_container_exits() {
+            S=$(kubectl get pod "$1" -n gitea -o jsonpath='{range .status.containerStatuses[*]}{.name}|{.state.terminated.reason}|{.state.terminated.exitCode}{"\n"}{end}' 2>/dev/null) || true
+            printf '%s\n' "${S}" | while IFS='|' read -r N R X; do
+              [ -n "${N}" ] || continue
+              if [ -n "${R}" ]; then
+                echo "container ${N} terminated: ${R} exit ${X}"
+              else
+                echo "container ${N} not terminated"
+              fi
+            done
+          }
+          # Summary lines for the backend container ($1 pod, $2 container, $3 log):
+          # wall time and memory peak.
+          peak_summary() {
+            grep -E "^backend suite:" "$3" 2>/dev/null | tail -1 | tee -a "${GITEA_STEP_SUMMARY:-/dev/null}" || true
+            R=$(kubectl get pod "$1" -n gitea -o jsonpath="{.status.containerStatuses[?(@.name=='$2')].state.terminated.reason}" 2>/dev/null) || true
+            if [ "${R}" = "OOMKilled" ]; then
+              N=$(grep -oE "BACKEND_PEAK_MB=[0-9a-z]+" "$3" 2>/dev/null | tail -1 | cut -d= -f2) || true
+              echo "ci_oom: $2 OOMKilled at 6144 MiB (BACKEND_PEAK_MB=${N:-unknown})" | tee -a "${GITEA_STEP_SUMMARY:-/dev/null}" || true
+              echo "backend peak: OOMKilled at 6144 MiB" | tee -a "${GITEA_STEP_SUMMARY:-/dev/null}" || true
+            else
+              N=$(grep -oE "BACKEND_PEAK_MB=[0-9a-z]+" "$3" 2>/dev/null | tail -1 | cut -d= -f2) || true
+              echo "backend peak: ${N:-unknown} MiB of 6144" | tee -a "${GITEA_STEP_SUMMARY:-/dev/null}" || true
+            fi
+          }
+          # Two suites in this pod (backend on uv-managed 3.14, frontend on
           # node:24), each with its own install: the wait budget covers both
-          # before the job's own timeout-minutes: 40 cuts it off.
-          for i in $(seq 1 420); do
+          # before the job's own timeout-minutes: 60 cuts it off.
+          # Wait budget: 600 x 5 s = 50 min, 10 min under the job's timeout-minutes: 60.
+          # Reason: the suite ran past ~33 min at load ~9 on 12 cores, so 50 min
+          # is ~1.5x headroom. Re-tune from the "backend suite: N s" lines.
+          for i in $(seq 1 600); do
             PHASE=$(kubectl get pod "${POD}" -n gitea -o jsonpath='{.status.phase}' 2>/dev/null || echo Pending)
             if [ "$PHASE" = "Succeeded" ]; then
               # Rerun visibility BEFORE the delete: once the pod is gone the
               # log is gone. RERUN lines come from pytest-rerunfailures.
               kubectl logs "${POD}" -n gitea -c backend > /tmp/test-backend.log 2>/dev/null || true
+              peak_summary "${POD}" backend /tmp/test-backend.log
               echo "=== reruns ==="
               if grep -E "^RERUN" /tmp/test-backend.log; then
                 grep -E "^RERUN" /tmp/test-backend.log >> "${GITEA_STEP_SUMMARY:-/dev/null}" || true
@@ -172,8 +261,12 @@ jobs:
               exit 0
             fi
             if [ "$PHASE" = "Failed" ]; then
+              echo "=== container exits ==="
+              print_container_exits "${POD}"
               echo "=== init git-clone log ==="
               kubectl logs "${POD}" -n gitea -c git-clone --tail=30 || true
+              kubectl logs "${POD}" -n gitea -c backend > /tmp/test-backend.log 2>/dev/null || true
+              peak_summary "${POD}" backend /tmp/test-backend.log
               echo "=== backend log ==="
               kubectl logs "${POD}" -n gitea -c backend --tail=60 || true
               echo "=== reruns ==="
@@ -189,20 +282,24 @@ jobs:
             sleep 5
           done
           dump_pod_logs "${POD}"
+          echo "=== container exits ==="
+          print_container_exits "${POD}"
           kubectl delete pod "${POD}" -n gitea --ignore-not-found >/dev/null 2>&1 || true
           kubectl delete secret "${SECRET}" -n gitea --ignore-not-found >/dev/null 2>&1 || true
           echo "Timeout waiting for test pod (pod and secret cleaned)"
+          echo "ci_timeout: wait loop expired (test pod)"
+          echo "ci_timeout: wait loop expired (test pod)" >> "${GITEA_STEP_SUMMARY:-/dev/null}" || true
           exit 1
   land:
     needs: [test]
     runs-on: [self-hosted, amd64]
-    timeout-minutes: 40
+    timeout-minutes: 60
     # pull_request only (a push to main has no PR to merge) and never on a PR
     # Gitea has already merged: the land job's own push fires a new
     # pull_request run, and merged != true keeps that loop closed.
     if: gitea.event_name == 'pull_request' && gitea.event.pull_request.merged != true
     steps:
-      - name: Merge main into the PR branch, retest, then merge via the Gitea API
+      - name: Merge the base into the PR branch, retest, then merge via the Gitea API
         env:
           GIT_TOKEN: ${{ secrets.GITEA_TOKEN }}
         run: |
@@ -211,6 +308,14 @@ jobs:
           AUTH="Authorization: token ${GIT_TOKEN}"
           PR="${{ gitea.event.pull_request.number }}"
           BR="${{ gitea.event.pull_request.head.ref }}"  # the source branch (ref_name is the PR ref on PR events)
+          BASE="${{ gitea.event.pull_request.base.ref }}"  # the branch the PR merges into
+          # A promote PR (head proto/*, base main) never lands itself: the
+          # human gate. Green and parked, like the CI PR case below.
+          case "${BASE}:${BR}" in
+            main:proto/*)
+              echo "Promote PR (head ${BR} -> main): tests are green, waiting for coordinator to merge"
+              exit 0 ;;
+          esac
           # A PR touching protected CI (workflows) can never merge itself:
           # green + waiting for coordinator, exactly like ems. The land job
           # would run the PR's untested copy of this very workflow. It also
@@ -232,16 +337,27 @@ jobs:
             name: land-fubala-${{ gitea.run_id }}
             namespace: gitea
           spec:
+            # Not stor01: a memory-unbounded CI pod OOM'd it on 9 Nov.
             nodeSelector:
-              kubernetes.io/hostname: hoeve-stor01
+              kubernetes.io/hostname: worker01amd64
+            tolerations:
+            - key: hoeve.nu/dev
+              operator: Equal
+              value: "true"
+              effect: NoSchedule
             restartPolicy: Never
             containers:
-            # The land container merges main into the PR branch, retests the
+            # The land container merges the PR base into the PR branch, retests the
             # backend on the merged tree, then -- after the frontend
             # container below reports green on that same tree -- pushes it.
             # /workspace keeps its .git: the push after the test needs it.
             - name: land
-              image: python:3.12-slim
+              image: python:3.14-slim
+              resources:
+                requests:
+                  memory: 1Gi
+                limits:
+                  memory: 6Gi
               command: ["/bin/sh", "-c"]
               args:
               - |
@@ -254,8 +370,8 @@ jobs:
                 cd /workspace
                 git checkout "${BR}"
                 git config user.email ci@hoeve.nu && git config user.name "fubala-ci"
-                git merge origin/main -m "merge: main (CI branch update)" || {
-                  echo "MERGE CONFLICT merging main into ${BR}; resolve it by hand"; exit 1; }
+                git merge "origin/${BASE}" -m "merge: ${BASE} (CI branch update)" || {
+                  echo "MERGE CONFLICT merging ${BASE} into ${BR}; resolve it by hand"; exit 1; }
                 # Signal the frontend retest container (below): it tests this
                 # same merged tree, so it must not start before the merge
                 # exists. Nothing here is pushed until it is green.
@@ -263,18 +379,41 @@ jobs:
                 # Same commands as the test job (the story-verify suite), on
                 # the merged tree: this retest is the final pre-merge gate.
                 # Same uv provisioning as the test job's backend container
-                # (and the Dockerfile base stage): only-managed Pythons, so
-                # the suite can fetch 3.13 on demand (run 2979).
+                # (and the Dockerfile base stage): only-managed Pythons
+                # (run 2979).
                 export UV_PYTHON_INSTALL_DIR=/opt/uv-python
                 export UV_PYTHON_PREFERENCE=only-managed
                 export UV_LINK_MODE=copy
                 cd /workspace/backend
-                uv python install 3.12
+                uv python install 3.14
                 uv sync --locked
                 # Same flags as the test job: the final gate tests what the PR
                 # gate tested (CLAUDE.md "Known flaky tests" for the stopgap).
                 # -rR for the greppable RERUN lines, same as the test job.
-                uv run pytest -q --reruns 2 --reruns-delay 2 -rR
+                # xdist workers are separate processes, so memory is spread out
+                # and freed per worker (ci-fubala-4124 OOMKilled).
+                T0=\$(date +%s)
+                # Periodic peak: the last line survives an OOMKill.
+                (
+                  while true; do
+                    sleep 30
+                    [ -r /sys/fs/cgroup/memory.peak ] && echo "BACKEND_PEAK_MB=\$(( \$(cat /sys/fs/cgroup/memory.peak) / 1048576 ))"
+                  done
+                ) &
+                PEAK_PID=\$!
+                set +e
+                uv run pytest -q -n 4 --reruns 2 --reruns-delay 2 -rR
+                RC=\$?
+                set -e
+                kill \$PEAK_PID 2>/dev/null || true
+                echo "backend suite: \$(( \$(date +%s) - T0 )) s"
+                # Peak includes page cache from uv installs: an upper bound.
+                if [ -r /sys/fs/cgroup/memory.peak ]; then
+                  echo "BACKEND_PEAK_MB=\$(( \$(cat /sys/fs/cgroup/memory.peak) / 1048576 ))"
+                else
+                  echo "BACKEND_PEAK_MB=unknown"
+                fi
+                [ "\$RC" -eq 0 ] || exit "\$RC"
                 touch /verdict/backend-green
                 # The frontend retest runs in its own container on this same
                 # merged tree. The push waits for its verdict, so a red
@@ -303,6 +442,11 @@ jobs:
             # written only after a green run.
             - name: frontend
               image: node:24-slim
+              resources:
+                requests:
+                  memory: 512Mi
+                limits:
+                  memory: 2Gi
               command: ["/bin/sh", "-c"]
               args:
               - |
@@ -351,10 +495,43 @@ jobs:
               grep -E 'FAILED|ERROR|RERUN' "/tmp/${P}-${C}.log" 2>/dev/null || echo "no FAILED/ERROR/RERUN lines"
             done
           }
-          for i in $(seq 1 420); do
+          print_container_exits() {
+            S=$(kubectl get pod "$1" -n gitea -o jsonpath='{range .status.containerStatuses[*]}{.name}|{.state.terminated.reason}|{.state.terminated.exitCode}{"\n"}{end}' 2>/dev/null) || true
+            printf '%s\n' "${S}" | while IFS='|' read -r N R X; do
+              [ -n "${N}" ] || continue
+              if [ -n "${R}" ]; then
+                echo "container ${N} terminated: ${R} exit ${X}"
+              else
+                echo "container ${N} not terminated"
+              fi
+            done
+          }
+          # Summary lines for the backend container ($1 pod, $2 container, $3 log):
+          # wall time and memory peak.
+          peak_summary() {
+            grep -E "^backend suite:" "$3" 2>/dev/null | tail -1 | tee -a "${GITEA_STEP_SUMMARY:-/dev/null}" || true
+            R=$(kubectl get pod "$1" -n gitea -o jsonpath="{.status.containerStatuses[?(@.name=='$2')].state.terminated.reason}" 2>/dev/null) || true
+            if [ "${R}" = "OOMKilled" ]; then
+              N=$(grep -oE "BACKEND_PEAK_MB=[0-9a-z]+" "$3" 2>/dev/null | tail -1 | cut -d= -f2) || true
+              echo "ci_oom: $2 OOMKilled at 6144 MiB (BACKEND_PEAK_MB=${N:-unknown})" | tee -a "${GITEA_STEP_SUMMARY:-/dev/null}" || true
+              echo "backend peak: OOMKilled at 6144 MiB" | tee -a "${GITEA_STEP_SUMMARY:-/dev/null}" || true
+            else
+              N=$(grep -oE "BACKEND_PEAK_MB=[0-9a-z]+" "$3" 2>/dev/null | tail -1 | cut -d= -f2) || true
+              echo "backend peak: ${N:-unknown} MiB of 6144" | tee -a "${GITEA_STEP_SUMMARY:-/dev/null}" || true
+            fi
+          }
+          # Wait budget: 600 x 5 s = 50 min, 10 min under the job's timeout-minutes: 60
+          # (the push, merge API call and dispatch follow the loop). Reason: the
+          # suite ran past ~33 min at load ~9 on 12 cores; 50 min is ~1.5x
+          # headroom. Re-tune from the "backend suite: N s" lines.
+          for i in $(seq 1 600); do
             PHASE=$(kubectl get pod "${POD}" -n gitea -o jsonpath='{.status.phase}' 2>/dev/null || echo Pending)
             if [ "$PHASE" = "Succeeded" ]; then break; fi
             if [ "$PHASE" = "Failed" ]; then
+              echo "=== container exits ==="
+              print_container_exits "${POD}"
+              kubectl logs "${POD}" -n gitea -c land > /tmp/land.log 2>/dev/null || true
+              peak_summary "${POD}" land /tmp/land.log
               echo "=== land (backend) log ==="
               kubectl logs "${POD}" -n gitea -c land --tail=40 || true
               echo "=== reruns (land) ==="
@@ -371,14 +548,19 @@ jobs:
           done
           if [ "${PHASE}" != "Succeeded" ]; then
             dump_pod_logs "${POD}"
+            echo "=== container exits ==="
+            print_container_exits "${POD}"
             kubectl delete pod "${POD}" -n gitea --ignore-not-found >/dev/null 2>&1 || true
             kubectl delete secret "${SECRET}" -n gitea --ignore-not-found >/dev/null 2>&1 || true
             echo "Timeout waiting for land pod (pod and secret cleaned)"
+            echo "ci_timeout: wait loop expired (land pod)"
+            echo "ci_timeout: wait loop expired (land pod)" >> "${GITEA_STEP_SUMMARY:-/dev/null}" || true
             exit 1
           fi
           # One log fetch before the delete serves both the tested sha and the
           # rerun list: after `kubectl delete pod` the log is gone forever.
           kubectl logs "${POD}" -n gitea -c land > /tmp/land.log 2>/dev/null || true
+          peak_summary "${POD}" land /tmp/land.log
           echo "=== reruns (land) ==="
           if grep -E "^RERUN" /tmp/land.log; then
             grep -E "^RERUN" /tmp/land.log >> "${GITEA_STEP_SUMMARY:-/dev/null}" || true
@@ -411,13 +593,17 @@ jobs:
               # build.yaml (workflow_dispatch). 200 and 204 are both an
               # accepted dispatch; anything else fails the job -- a landed
               # story without an image must not look green.
-              DISPATCH=$(curl -sS -o /tmp/dispatch-body -w '%{http_code}' -X POST \
-                -H "${AUTH}" -H "Content-Type: application/json" \
-                -d '{"ref":"main","inputs":{"tested_sha":"'"${TESTED}"'"}}' "${API}/actions/workflows/build.yaml/dispatches")
-              case "${DISPATCH}" in
-                200|204) echo "dispatched image build for main @ ${TESTED}" ;;
-                *) echo "image build dispatch failed (HTTP ${DISPATCH}):"; head -c 500 /tmp/dispatch-body; echo; exit 1 ;;
-              esac ;;
+              if [ "${BASE}" = "main" ]; then
+                DISPATCH=$(curl -sS -o /tmp/dispatch-body -w '%{http_code}' -X POST \
+                  -H "${AUTH}" -H "Content-Type: application/json" \
+                  -d '{"ref":"main","inputs":{"tested_sha":"'"${TESTED}"'"}}' "${API}/actions/workflows/build.yaml/dispatches")
+                case "${DISPATCH}" in
+                  200|204) echo "dispatched image build for main @ ${TESTED}" ;;
+                  *) echo "image build dispatch failed (HTTP ${DISPATCH}):"; head -c 500 /tmp/dispatch-body; echo; exit 1 ;;
+                esac
+              else
+                echo "landed on ${BASE}; no image build for prototype branches"
+              fi ;;
             # Already-merged (405) / not mergeable (409). The loop guard only
             # covers a PR Gitea says actually merged: a refusal on an UNMERGED
             # PR is a failed land (incident run 3053, PR 70 -- 409, exit 0,

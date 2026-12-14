@@ -5,8 +5,9 @@ from __future__ import annotations
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
+from .. import retention
 from ..pods import parse_cpu_millicores, parse_memory_bytes
 from ..registry import UnknownModelError
 from ..settings_store import (
@@ -31,6 +32,7 @@ WORKER_RESOURCE_KEYS = (
     "worker_cpu_limit",
     "worker_memory_request",
     "worker_memory_limit",
+    "worker_test_memory_cap",
 )
 CPU_BOUNDS = (100, 16000)  # millicores
 MEMORY_BOUNDS = (256 << 20, 32 << 30)  # bytes
@@ -40,13 +42,13 @@ PHASE_EFFORT_KEYS = ("spec_effort", "code_effort", "review_effort")
 
 class AppSettingsOut(BaseModel):
     default_model: str | None
+    owner_name: str
     model_slots: int
     test_slots: int
     # deprecated alias of model_slots (one release): same value
     max_parallel_stories: int
     story_poll_interval: float
     auto_approve_after_ai_review: bool
-    chat_system_prompt: str | None
     project_root: str | None
     chat_tools_enabled: bool
     spec_tools_enabled: bool
@@ -55,7 +57,6 @@ class AppSettingsOut(BaseModel):
     tools_deny_globs: str
     write_tools_enabled: bool
     permission_mode: str
-    allowed_paths: str
     allowed_commands: str
     context_files: str
     verify_command: str
@@ -66,21 +67,23 @@ class AppSettingsOut(BaseModel):
     # AI-review rejections the story parks at human_review instead of
     # re-queueing for another round
     spec_reject_limit: int
+    spec_token_ceiling: int
     max_provider_retries: int
     self_update_enabled: bool
     spec_writer_prompt: str | None
     ai_reviewer_prompt: str | None
-    max_external_wip_per_project: int
     api_auth_enabled: bool
     headless_timeout_seconds: float
     headless_test_timeout_seconds: float
     run_executor: str
     worker_image: str
     worker_fallback_parallel: int
+    worker_pending_limit_s: int
     worker_cpu_request: str
     worker_cpu_limit: str
     worker_memory_request: str
     worker_memory_limit: str
+    worker_test_memory_cap: str
     # Claude Max per-phase model and --effort; "" = story model / no flag
     spec_model: str
     review_model: str
@@ -90,6 +93,12 @@ class AppSettingsOut(BaseModel):
     review_max_tool_calls: int
     review_session_timeout_seconds: int
     review_test_budget_seconds: int
+    retention_enabled: bool
+    retention_worktree_days: int
+    retention_headless_days: int
+    retention_cache_limit_gib: float
+    retention_db_backup_days: int
+    spec_max_output_tokens: int | None
     # last 4 chars of the API token; None when no token is configured.
     # The full token is returned exactly once, by POST /auth/token.
     api_token_hint: str | None
@@ -97,6 +106,21 @@ class AppSettingsOut(BaseModel):
 
 class AppSettingsUpdate(BaseModel):
     default_model: str | None = Field(default=None)
+    owner_name: str | None = Field(
+        default=None,
+        description="name of the owner, trimmed, 1-100 characters; null resets to the default",
+    )
+
+    @field_validator("owner_name")
+    @classmethod
+    def _owner_name_valid(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        if not value or len(value) > 100:
+            raise ValueError("owner_name must be 1-100 characters after trimming")
+        return value
+
     model_slots: int | None = Field(
         default=None, ge=1, le=16, description="max LLM calls generating at once"
     )
@@ -108,7 +132,6 @@ class AppSettingsUpdate(BaseModel):
     )
     story_poll_interval: float | None = Field(default=None, ge=0.05, le=60)
     auto_approve_after_ai_review: bool | None = None
-    chat_system_prompt: str | None = None
     project_root: str | None = None
     chat_tools_enabled: bool | None = None
     spec_tools_enabled: bool | None = None
@@ -119,7 +142,6 @@ class AppSettingsUpdate(BaseModel):
     permission_mode: str | None = Field(
         default=None, description="ask | skip | strict", pattern="^(ask|skip|strict)$"
     )
-    allowed_paths: str | None = None
     allowed_commands: str | None = None
     context_files: str | None = None
     verify_command: str | None = Field(
@@ -128,6 +150,15 @@ class AppSettingsUpdate(BaseModel):
     verify_fix_rounds: int | None = Field(default=None, ge=0, le=5)
     verify_timeout: float | None = Field(default=None, ge=10, le=3600)
     verify_drop_threshold_pct: float | None = Field(default=None, ge=0, le=100)
+    spec_token_ceiling: int | None = Field(
+        default=None,
+        ge=0,
+        le=10_000_000,
+        description=(
+            "tokens (input + output + cache creation) after which a Claude Code "
+            "spec session is killed and the story fails; 0 = off"
+        ),
+    )
     spec_reject_limit: int | None = Field(
         default=None,
         ge=0,
@@ -146,7 +177,6 @@ class AppSettingsUpdate(BaseModel):
     self_update_enabled: bool | None = None
     spec_writer_prompt: str | None = None
     ai_reviewer_prompt: str | None = None
-    max_external_wip_per_project: int | None = Field(default=None, ge=1, le=16)
     api_auth_enabled: bool | None = None
     headless_timeout_seconds: float | None = Field(
         default=None,
@@ -175,6 +205,14 @@ class AppSettingsUpdate(BaseModel):
             "0 = never; stories wait for the dev node"
         ),
     )
+    worker_pending_limit_s: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "seconds a worker pod may stay Pending while only the dev node is allowed "
+            "(worker_fallback_parallel 0) before it is deleted and the story requeues"
+        ),
+    )
     worker_cpu_request: str | None = Field(
         default=None, description="worker pod CPU request, e.g. 1500m", pattern=CPU_PATTERN
     )
@@ -186,6 +224,11 @@ class AppSettingsUpdate(BaseModel):
     )
     worker_memory_limit: str | None = Field(
         default=None, description="worker pod memory limit, e.g. 6Gi", pattern=MEMORY_PATTERN
+    )
+    worker_test_memory_cap: str | None = Field(
+        default=None,
+        description="memory cap per test/mutation process in a worker pod, e.g. 2Gi",
+        pattern=MEMORY_PATTERN,
     )
     spec_model: str | None = Field(
         default=None, description="provider/model for the spec phase; empty = the story model"
@@ -215,9 +258,20 @@ class AppSettingsUpdate(BaseModel):
         le=3600,
         description="code review: budget for the changed tests and mutations",
     )
+    retention_enabled: bool | None = None
+    retention_worktree_days: int | None = Field(
+        default=None, ge=1, le=365, description="days a done/superseded worktree is kept"
+    )
+    retention_headless_days: int | None = Field(
+        default=None, ge=1, le=365, description="days headless transcripts are kept"
+    )
+    retention_cache_limit_gib: float | None = Field(
+        default=None, ge=0.5, le=100, description="size cap of the home tool caches (GiB)"
+    )
+    retention_db_backup_days: int | None = Field(
+        default=None, ge=1, le=365, description="days a .bak-* db copy is kept"
+    )
     spec_max_output_tokens: int | None = Field(default=None, ge=256, le=131072)
-    coder_max_output_tokens: int | None = Field(default=None, ge=256, le=131072)
-    agent_max_output_tokens_cap: int | None = Field(default=None, ge=1024, le=131072)
 
 
 def _settings_out(engine, data: dict) -> AppSettingsOut:
@@ -268,10 +322,14 @@ def patch_settings(payload: AppSettingsUpdate, request: Request) -> AppSettingsO
     for key in ("model_slots", "test_slots"):
         if key in updates and updates[key] is None:
             updates[key] = DEFAULTS[key]
+    if "owner_name" in updates and updates["owner_name"] is None:
+        updates["owner_name"] = DEFAULTS["owner_name"]
     if "run_executor" in updates and updates["run_executor"] is None:
         updates["run_executor"] = DEFAULTS["run_executor"]
     if "worker_fallback_parallel" in updates and updates["worker_fallback_parallel"] is None:
         updates["worker_fallback_parallel"] = DEFAULTS["worker_fallback_parallel"]
+    if "worker_pending_limit_s" in updates and updates["worker_pending_limit_s"] is None:
+        updates["worker_pending_limit_s"] = DEFAULTS["worker_pending_limit_s"]
     if "worker_fallback_parallel" in updates or "run_executor" in updates:
         merged = {**load_settings(request.app.state.engine), **updates}
         if merged.get("worker_fallback_parallel") == 0 and merged.get("run_executor") != "pod":
@@ -284,6 +342,15 @@ def patch_settings(payload: AppSettingsUpdate, request: Request) -> AppSettingsO
         "review_max_tool_calls",
         "review_session_timeout_seconds",
         "review_test_budget_seconds",
+    ):
+        if key in updates and updates[key] is None:
+            updates[key] = DEFAULTS[key]
+    for key in (
+        "retention_enabled",
+        "retention_worktree_days",
+        "retention_headless_days",
+        "retention_cache_limit_gib",
+        "retention_db_backup_days",
     ):
         if key in updates and updates[key] is None:
             updates[key] = DEFAULTS[key]
@@ -324,6 +391,35 @@ def _check_worker_resources(merged: dict) -> None:
                 status_code=400,
                 detail=f"worker_{kind}_request must not exceed worker_{kind}_limit",
             )
+    try:
+        cap = parse_memory_bytes(merged["worker_test_memory_cap"])
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=f"worker_test_memory_cap: {e}") from None
+    if not MEMORY_BOUNDS[0] <= cap <= MEMORY_BOUNDS[1]:
+        raise HTTPException(
+            status_code=400,
+            detail=f"worker_test_memory_cap: {merged['worker_test_memory_cap']} is outside "
+            "256Mi-32Gi",
+        )
+    if cap > parse_memory_bytes(merged["worker_memory_limit"]):
+        raise HTTPException(
+            status_code=400,
+            detail="worker_test_memory_cap must not exceed worker_memory_limit",
+        )
+
+
+@router.get("/retention/preview")
+def get_retention_preview(request: Request) -> dict:
+    """Dry run of the retention sweep: what would go, with bytes. Deletes nothing."""
+    runner = request.app.state.story_runner
+    engine = request.app.state.engine
+    return retention.plan(engine, load_settings(engine), set(runner._running)).as_dict()
+
+
+@router.get("/disk-usage")
+def get_disk_usage(request: Request) -> dict:
+    """Bytes per area of the data volume (walks the trees: may take seconds)."""
+    return retention.disk_usage(request.app.state.engine)
 
 
 @router.get("/prompt_defaults")

@@ -5,15 +5,18 @@ scratch harness that drove its development was removed."""
 import json
 
 from fastapi.testclient import TestClient
-
-from app.main import create_app
-
-from test_execution import (
+from headless_helpers import (
     ReasonedRetryGW,
     _takein_story_to_review_gate,
+    cli_prompts,
+    use_script_fake,
+)
+from test_execution import (
     _takein_wait_terminal,
     init_repo,
 )
+
+from app.main import create_app
 
 
 def test_code_review_override_requeues_and_recovers(tmp_path, monkeypatch, legacy_review):
@@ -58,10 +61,12 @@ def test_code_review_override_requeues_and_recovers(tmp_path, monkeypatch, legac
                 yield event
 
     gw = ReviewGW()
+    log = use_script_fake(tmp_path, monkeypatch, gw)
     with TestClient(create_app(gateway=gw)) as client:
         sid = _takein_story_to_review_gate(
             client, repo, "review reasons", verify_command=""
         )
+        assert cli_prompts(log, "code"), "no code round reached the fake CLI"
         pre_prompts = len(gw.prompts)
         pre_events = len(client.get(f"/api/v1/stories/{sid}").json()["events"])
         client.post(

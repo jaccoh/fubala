@@ -5,7 +5,9 @@ set -eu
 
 test "$(id -u)" = 10003
 "$(uv python find 3.12)" -V
+"$(uv python find 3.14)" -V
 "$(uv python find 3.15)" -V
+"$(uv python find 3.15.3)" -V | grep -q 3.15.3
 node -v
 claude --version
 git --version

@@ -1,0 +1,4 @@
+  Warning  FailedScheduling  61s  default-scheduler  0/2 nodes are available: 2 Insufficient cpu.
+KEEPING the failed pod pytest-ems-4400 for inspection (secret cleaned)
+##[error]Process completed with exit code 1.
+Job failed

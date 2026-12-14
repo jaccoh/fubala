@@ -2,10 +2,9 @@
 
 A claude_code provider cannot run Fubala's tool loop (the OAuth token only
 works through the Claude Code CLI), so the spec phase runs as one CLI agent
-session in the project root with read-only built-ins, and a pump (internal)
-CODE stage is forced onto the headless executor. Live bug 29 Oct: every story
-failed with "claude_code does not support tool calls". The subprocess is
-mocked; no real CLI or token.
+session in the project root with read-only built-ins, and the CODE stage runs
+on the headless CLI. Live bug 29 Oct: every story failed with "claude_code does
+not support tool calls". The subprocess is mocked; no real CLI or token.
 """
 
 import json
@@ -14,6 +13,7 @@ from pathlib import Path
 
 import pytest
 from conftest import MINIMAL_SPEC
+from headless_helpers import cli_prompts
 from test_headless import (
     SECRET_KEY,
     _events,
@@ -98,13 +98,21 @@ def test_spec_phase_is_one_cli_agent_session_in_the_project_root(
         client.__exit__(None, None, None)
 
 
-def test_pump_code_stage_is_forced_onto_the_headless_executor(
+def test_claude_max_code_stage_runs_on_the_headless_executor(
     tmp_path, monkeypatch, gateway
 ):
     _spec_spawn(monkeypatch)
-    client = _headless_client(tmp_path, monkeypatch, gateway, "ok")
+    log = tmp_path / "prompts.jsonl"
+    client = _headless_client(
+        tmp_path, monkeypatch, gateway, "script",
+        fake_env={
+            "FAKE_CLAUDE_PROMPT_LOG": str(log),
+            "FAKE_CLAUDE_WRITE_PATH": "feature.py",
+            "FAKE_CLAUDE_WRITE_CONTENT": "X = 1\n",
+        },
+    )
     try:
-        story, _ = _story(client, tmp_path, execution="internal")
+        story, _ = _story(client, tmp_path, execution="headless")
         _wait_for_status(client, story["id"], "human_review", 60)  # spec gate
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
         deadline = time.monotonic() + 60
@@ -115,11 +123,14 @@ def test_pump_code_stage_is_forced_onto_the_headless_executor(
             time.sleep(0.1)
         notes = [e["data"] for e in _events(client, story["id"], "note")]
         assert any(n.get("executor") == "headless" for n in notes), notes
-        # Fubala's pump tool loop never reached the gateway for CODE
+        # the CODE round ran through the CLI, not the gateway
+        prompts = cli_prompts(log, "code")
+        assert prompts
+        first = prompts[0].splitlines()[0]
         gw = client.app.state.gateway
         assert not [
             c for c in gw.calls
-            if str(c["messages"][-1].get("content", "")).startswith("=== CODE REQUEST")
+            if first in str(c["messages"][-1].get("content", ""))
         ]
     finally:
         client.__exit__(None, None, None)
@@ -245,7 +256,7 @@ def test_code_phase_effort_reaches_the_headless_child_and_its_note(
         spec_model="claude-max/claude-opus-5-5",  # must not leak into the code phase
     )
     try:
-        story, _ = _story(client, tmp_path, execution="internal")
+        story, _ = _story(client, tmp_path, execution="headless")
         _wait_for_status(client, story["id"], "human_review", 60)  # spec gate
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
 
@@ -271,7 +282,10 @@ def test_code_phase_effort_reaches_the_headless_child_and_its_note(
 
 
 def test_spec_nudge_keeps_the_spec_model_and_effort(tmp_path, monkeypatch, gateway):
+    calls: list[dict] = []
+
     async def bad_spawn(argv, *, env, cwd, stdin, timeout):
+        calls.append({"argv": argv, "stdin": stdin})
         out = {"type": "result", "is_error": False, "result": "no sections here",
                "usage": {"input_tokens": 1, "output_tokens": 1}}
         return 0, json.dumps(out).encode(), b""
@@ -285,11 +299,40 @@ def test_spec_nudge_keeps_the_spec_model_and_effort(tmp_path, monkeypatch, gatew
         assert notes["spec_nudge"] == {
             "phase": "spec_nudge", "model": MODEL, "effort": "high",
         }
-        nudges = [
+        assert len(calls) == 2  # the spec session and the nudge session
+        argv = calls[1]["argv"]
+        assert b"not a usable spec" in calls[1]["stdin"]
+        assert argv[argv.index("--model") + 1] == "claude-sonnet-5-5"
+        assert argv[argv.index("--effort") + 1] == "high"
+        assert argv[argv.index("--tools") + 1] == ""
+        # no gateway call carries the corrective prompt
+        assert not [
             c for c in client.app.state.gateway.calls
             if "not a usable spec" in str(c["messages"][-1].get("content", ""))
         ]
-        assert nudges and nudges[0]["effort"] == "high"
-        assert nudges[0]["model"] == MODEL
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_cli_spec_fail_block_is_a_deliberate_fail(tmp_path, monkeypatch, gateway):
+    from test_failfast import FAIL_TEXT, assert_deliberate
+
+    calls: list = []
+
+    async def fake_spawn(argv, *, env, cwd, stdin, timeout):
+        calls.append(argv)
+        out = {
+            "type": "result", "is_error": False, "result": FAIL_TEXT,
+            "usage": {"input_tokens": 4, "output_tokens": 9},
+        }
+        return 0, json.dumps(out).encode(), b""
+
+    monkeypatch.setattr(cc, "_spawn", fake_spawn)
+    client = _headless_client(tmp_path, monkeypatch, gateway)
+    try:
+        story, _ = _story(client, tmp_path)
+        _wait_for_status(client, story["id"], "failed", 60)
+        assert_deliberate(client, story["id"], tokens=13, phase="spec")
+        assert len(calls) == 1  # no nudge
     finally:
         client.__exit__(None, None, None)

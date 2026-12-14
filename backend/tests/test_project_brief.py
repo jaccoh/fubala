@@ -2,6 +2,7 @@
 
 import time
 
+from headless_helpers import TakeInGW, cli_calls, use_script_fake
 from test_execution import init_repo, phase_of
 from test_stories import create_story, wait_for_status
 
@@ -212,7 +213,9 @@ def _wait_settled(client, sid, timeout=30.0) -> dict:
     return story
 
 
-def test_spec_writer_gets_guard_sections_and_coder_gets_none(client, gateway, tmp_path):
+def test_spec_writer_gets_guard_sections_and_coder_gets_none(
+    client, gateway, tmp_path, monkeypatch
+):
     repo = init_repo(tmp_path)
     # write tools on: a spec approval then runs the coder (off = spec only)
     # (_execute_story also insists on the app-level project_root)
@@ -220,7 +223,10 @@ def test_spec_writer_gets_guard_sections_and_coder_gets_none(client, gateway, tm
         "/api/v1/settings", json={"write_tools_enabled": True, "project_root": repo}
     )
     pid, epic_id = _seed(client, repo, BRIEF, True, EPIC_SENTINEL)
-    story = create_story(client, project_id=pid, epic_id=epic_id)
+    log = use_script_fake(tmp_path, monkeypatch, TakeInGW())
+    story = create_story(
+        client, project_id=pid, epic_id=epic_id, execution="headless", model="echo/dev"
+    )
     client.post(f"/api/v1/stories/{story['id']}/queue")
     parked = wait_for_status(client, story["id"], "human_review")
     assert "brief v1" in parked["spec"]
@@ -233,10 +239,14 @@ def test_spec_writer_gets_guard_sections_and_coder_gets_none(client, gateway, tm
 
     client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
     _wait_settled(client, story["id"])
-    coder_calls = [
-        c for c in gateway.calls if phase_of(c["messages"]) == "=== CODE REQUEST ==="
-    ]
-    assert coder_calls
-    for call in coder_calls:
-        text = repr(call["messages"])
-        assert OWNER_SENTINEL not in text and THREADS_SENTINEL not in text
+    rows = cli_calls(log, "code")
+    assert rows
+    for row in rows:
+        assert OWNER_SENTINEL not in row["prompt"] and THREADS_SENTINEL not in row["prompt"]
+        system_prompt = row["system_prompt"] or ""
+        assert OWNER_SENTINEL not in system_prompt and THREADS_SENTINEL not in system_prompt
+    assert all(
+        phase_of(c["messages"])
+        in ("=== SPEC REQUEST ===", "=== AI REVIEW REQUEST ===", "=== CODE REVIEW REQUEST ===")
+        for c in gateway.calls
+    )

@@ -5,6 +5,10 @@ fetches `origin` and fast-forwards the project root to the remote's default
 branch — but only when the root is strictly behind. Dirty or diverged roots
 are the operator's: warned about, never touched, and the story still runs on
 local HEAD.
+
+Stories are created with `"execution": "headless"`: the coder round runs
+through the fake claude CLI (`use_script_fake`); spec, AI review and code
+review stay on the app gateway.
 """
 
 import contextlib
@@ -15,10 +19,10 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from headless_helpers import TakeInGW, cli_prompts, use_script_fake
 
 from app import workspaces
 from app.main import create_app
-from conftest import MINIMAL_SPEC
 
 
 def init_repo(tmp_path) -> str:
@@ -61,43 +65,37 @@ def _commit(repo: str, msg: str) -> None:
     )
 
 
-class ScriptedGW:
-    """spec -> ai review approve -> coder write -> code review approve.
+class ScriptedGW(TakeInGW):
+    """App gateway: spec -> ai review approve -> code review approve.
 
-    On the very first (spec) call it records the project root's HEAD, so a
-    test can prove the root was already fast-forwarded before the spec ran.
+    Answers only the spec, AI review and code review phases (via `TakeInGW`,
+    routed on prompt markers). The coder round runs through the fake claude
+    CLI in `script` mode (`use_script_fake`), writing `feature.py`.
+
+    On the first spec prompt it records the project root's HEAD, so a test can
+    prove the root was already fast-forwarded before the spec ran.
     """
 
     def __init__(self, root_to_watch: str | None = None):
-        self.calls = 0
+        super().__init__(write_path="feature.py", write_content="VALUE = 'pushed'\n")
         self.root_to_watch = root_to_watch
         self.head_at_spec: str | None = None
 
     async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
-        from app.providers import Delta as D
-        from app.providers import ToolCall as TC
-        from app.providers import Usage as U
-
-        self.calls += 1
-        if self.calls == 1:  # spec
-            if self.root_to_watch:
-                self.head_at_spec = _git_out(self.root_to_watch, "rev-parse", "HEAD")
-            yield D(text=MINIMAL_SPEC)
-        elif self.calls == 2:  # ai review of spec
-            yield D(text="fine\n\nVERDICT: APPROVED")
-        elif self.calls == 3:  # coder: one write
-            yield TC(
-                id="w1",
-                name="write_file",
-                arguments=json.dumps(
-                    {"path": "feature.py", "content": "VALUE = 'pushed'\n"}
-                ),
-            )
-        elif self.calls == 4:  # coder final text
-            yield D(text="implemented feature.py")
-        else:  # code review
-            yield D(text="diff matches spec\n\nVERDICT: APPROVED")
-        yield U(prompt_tokens=1, completion_tokens=1)
+        prompt = messages[-1].get("content") or ""
+        if (
+            self.root_to_watch
+            and self.head_at_spec is None
+            and prompt.startswith("=== SPEC REQUEST")
+        ):
+            self.head_at_spec = _git_out(self.root_to_watch, "rev-parse", "HEAD")
+        async for chunk in super().stream_chat(
+            model=model,
+            messages=messages,
+            tools=tools,
+            max_output_tokens=max_output_tokens,
+        ):
+            yield chunk
 
 
 def wait_status(client, sid, want, timeout=30.0):
@@ -157,6 +155,7 @@ def _board(tmp_path, monkeypatch, repo: str, gw, delivery: str = "push"):
     test here needs the feature.
     """
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "sync.db"))
+    use_script_fake(tmp_path, monkeypatch, gw)
 
     @contextlib.contextmanager
     def _ctx():
@@ -168,6 +167,7 @@ def _board(tmp_path, monkeypatch, repo: str, gw, delivery: str = "push"):
                     "project_root": repo,
                     "write_tools_enabled": True,
                     "self_update_enabled": False,
+                    "default_model": "echo/dev",
                 },
             )
             project = client.post(
@@ -176,7 +176,11 @@ def _board(tmp_path, monkeypatch, repo: str, gw, delivery: str = "push"):
             ).json()
             story = client.post(
                 "/api/v1/stories",
-                json={"title": "feature", "project_id": project["id"]},
+                json={
+                    "title": "feature",
+                    "execution": "headless",
+                    "project_id": project["id"],
+                },
             ).json()
             yield client, story["id"]
 
@@ -301,6 +305,8 @@ def test_behind_root_is_ffed_before_spec_run_and_worktree_creation(
 
         # the sync ran BEFORE the spec writer read the root
         assert gw.head_at_spec == tip
+        # the coder round ran on the fake claude CLI
+        assert cli_prompts(tmp_path / "cli-prompts.jsonl", "code")
         # and before the worktree was forked: the coder's worktree carries the
         # remote's version of the reverted line
         assert _git_out(repo, "rev-parse", "HEAD") == tip

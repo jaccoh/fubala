@@ -1,0 +1,1 @@
+{"type": "assistant", "message": {"model": "<synthetic>", "role": "assistant", "stop_reason": "stop_sequence", "type": "message", "usage": {"input_tokens": 0, "output_tokens": 0}, "content": [{"type": "text", "text": "You've hit your 5-hour limit · resets 12:20am (UTC)"}]}}

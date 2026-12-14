@@ -13,15 +13,15 @@ deadline poll, and no test races the scheduler with a sleep.
 """
 
 import asyncio
-import json
-import sqlite3
 import subprocess
 import time
 from contextlib import contextmanager
 
 import pytest
 from conftest import MINIMAL_SPEC
+from db_rows import read_rows
 from fastapi.testclient import TestClient
+from headless_helpers import TakeInGW, cli_prompts, use_script_fake
 
 from app import runner as runner_module
 from app.main import create_app
@@ -39,46 +39,6 @@ def init_repo(tmp_path) -> str:
         check=True,
     )
     return str(repo)
-
-
-class CoderGW:
-    """Routes every runner phase on its prompt marker (never a call counter),
-    so a requeued story cannot exhaust the script.
-
-    spec -> valid spec, spec review -> APPROVED, coder -> writes feature.py,
-    fix round -> plain text, code review -> APPROVED."""
-
-    @staticmethod
-    def _last_user_text(messages) -> str:
-        for message in reversed(messages):
-            if message.get("role") == "user":
-                return str(message.get("content") or "")
-        return ""
-
-    async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
-        from app.providers import Delta as D
-        from app.providers import ToolCall as TC
-        from app.providers import Usage as U
-
-        prompt = self._last_user_text(messages)
-        after_tool_round = any(m.get("role") == "tool" for m in messages)
-        if "=== SPEC REQUEST ===" in prompt:
-            yield D(text=MINIMAL_SPEC)
-        elif "=== AI REVIEW REQUEST ===" in prompt:
-            yield D(text="fine\n\nVERDICT: APPROVED")
-        elif "=== CODE REQUEST ===" in prompt and not after_tool_round:
-            yield TC(
-                id="w1",
-                name="write_file",
-                arguments=json.dumps(
-                    {"path": "feature.py", "content": "VALUE = 'watchdog'\n"}
-                ),
-            )
-        elif "=== CODE REQUEST ===" in prompt or "=== FIX REQUEST ===" in prompt:
-            yield D(text="implemented feature.py")
-        else:
-            yield D(text="diff matches spec\n\nVERDICT: APPROVED")
-        yield U(prompt_tokens=1, completion_tokens=1)
 
 
 @contextmanager
@@ -106,6 +66,7 @@ def watchdog_client(
             "story_poll_interval": 0.05,
             "project_root": repo,
             "write_tools_enabled": True,
+            "default_model": "echo/dev",
         }
         body.update(settings or {})
         res = client.patch("/api/v1/settings", json=body)
@@ -117,7 +78,7 @@ def watchdog_client(
         yield client, db_path
 
 
-def wait_status(client, sid, want, timeout=60.0) -> dict:
+def wait_status(client, sid, want, timeout=180.0) -> dict:
     deadline = time.time() + timeout
     cur = None
     while time.time() < deadline:
@@ -130,7 +91,7 @@ def wait_status(client, sid, want, timeout=60.0) -> dict:
     )
 
 
-def wait_coder_done(client, sid, timeout=60.0) -> dict:
+def wait_coder_done(client, sid, timeout=180.0) -> dict:
     """Wait until the coder stage produced a verify_result AND the pipeline
     parked somewhere terminal-ish (human_review/done/failed)."""
     deadline = time.time() + timeout
@@ -152,21 +113,18 @@ def wait_coder_done(client, sid, timeout=60.0) -> dict:
 
 def watchdog_note(db_path) -> str | None:
     """The first watchdog requeue status event, if any."""
-    db = sqlite3.connect(db_path)
-    try:
-        rows = db.execute(
-            "SELECT data FROM story_events "
-            "WHERE kind='status' AND data LIKE '%watchdog%'"
-        ).fetchall()
-    finally:
-        db.close()
+    rows = read_rows(
+        db_path,
+        "SELECT data FROM story_events "
+        "WHERE kind='status' AND data LIKE '%watchdog%'",
+    )
     return rows[0][0] if rows else None
 
 
 def run_to_coder(client) -> str:
     """A story through the spec gate (human): park at human_review, approve,
     so the coder stage (worktree -> verify -> code review) starts."""
-    story = client.post("/api/v1/stories", json={"title": "w"}).json()
+    story = client.post("/api/v1/stories", json={"title": "w", "execution": "headless"}).json()
     sid = story["id"]
     client.post(f"/api/v1/stories/{sid}/queue")
     parked = wait_status(client, sid, ("human_review", "failed"))
@@ -179,20 +137,23 @@ def run_to_coder(client) -> str:
 
 
 def test_verify_outlasting_watchdog_survives(tmp_path, monkeypatch):
-    """AC1 (regression, 27 Oct): a verify that outlasts WATCHDOG_TIMEOUT but
-    not verify_timeout is healthy — it must pass and carry the story past
+    """AC1 (regression, 27 Oct; coder round on the fake claude CLI): a verify that outlasts
+    WATCHDOG_TIMEOUT but not verify_timeout is healthy — it must pass and carry the story past
     executing, with no watchdog requeue. Red on unfloored main, where the
     watchdog killed prod verifies at ~900s."""
+    gw = TakeInGW(write_path="feature.py", write_content="VALUE = 'watchdog'\n")
+    log = use_script_fake(tmp_path, monkeypatch, gw)
     with watchdog_client(
         tmp_path,
         monkeypatch,
         "wd-ac1.db",
-        watchdog_timeout=2.0,
-        gateway=CoderGW(),
-        settings={"verify_command": "sleep 5", "verify_timeout": 30},
+        watchdog_timeout=4.0,
+        gateway=gw,
+        settings={"verify_command": "sleep 10", "verify_timeout": 30},
     ) as (client, db_path):
         sid = run_to_coder(client)
         final = wait_coder_done(client, sid)
+        assert len(cli_prompts(log, "code")) >= 1
         assert final["status"] != "failed", final.get("error")
         verify = final["verify_result"]
         assert verify["passed"] is True
@@ -247,22 +208,25 @@ def test_silent_stream_outside_bounded_phase_still_requeued(tmp_path, monkeypatc
 
 
 def test_verify_own_timeout_drives_outcome_not_watchdog(tmp_path, monkeypatch):
-    """AC3: a verify past verify_timeout fails through the existing
-    verify-timeout path (rc 124 + the timeout message) — the watchdog never
+    """AC3 (coder round on the fake claude CLI): a verify past verify_timeout fails through
+    the existing verify-timeout path (rc 124 + the timeout message) — the watchdog never
     intervenes, and the failing result still gates the story."""
+    gw = TakeInGW(write_path="feature.py", write_content="VALUE = 'watchdog'\n")
+    log = use_script_fake(tmp_path, monkeypatch, gw)
     with watchdog_client(
         tmp_path,
         monkeypatch,
         "wd-ac3.db",
-        watchdog_timeout=2.0,
-        gateway=CoderGW(),
-        settings={"verify_command": "sleep 5"},
+        watchdog_timeout=4.0,
+        gateway=gw,
+        settings={"verify_command": "sleep 10"},
         # verify_timeout must be 1 (the API schema floors it at 10), so it
         # rides the raw store
         raw_settings={"verify_timeout": 1.0},
     ) as (client, db_path):
         sid = run_to_coder(client)
         final = wait_coder_done(client, sid)
+        assert len(cli_prompts(log, "code")) >= 1
         assert final["status"] != "failed", final.get("error")
         verify = final["verify_result"]
         assert verify["passed"] is False
@@ -311,6 +275,18 @@ def test_watchdog_floor_semantics(tmp_path, monkeypatch, gateway):
         assert sid not in runner._running
         assert runner._last_event.get(sid) is None
         assert sid not in runner._watchdog_floor
+
+        # clearing a floor after a long silent phase restarts the silence
+        # clock: a sweep right after the clear must not fire on the stale
+        # _last_event (the verify result is stored after the clear)
+        runner._running.add(sid)
+        runner._last_event[sid] = time.monotonic() - 5.0
+        runner._set_watchdog_floor(sid, 10.0)
+        runner._clear_watchdog_floor(sid)
+        client.portal.call(runner._watchdog_sweep)
+        assert sid in runner._running
+        runner._running.discard(sid)
+        runner._last_event.pop(sid, None)
 
         # clear is a no-op on an absent key (every stamp site's finally)
         runner._clear_watchdog_floor(sid)

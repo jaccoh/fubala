@@ -11,19 +11,21 @@ no_frozen_paths, diff_within_max, no_human_rejection.
 The gate fires inside the runner's transitions, so the end-to-end cases run
 the REAL pipeline (spec -> AI review -> coder worktree -> verify -> code
 review) against a scripted gateway and a real git repo, exactly like
-test_delivery_push.py; an API-only test could never reach them.
+test_delivery_push.py; the coder rounds run through the fake claude CLI
+(`execution: "headless"`, model echo/dev); an API-only test could never reach them.
 """
 
 import json
-import sqlite3
 import subprocess
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
+import legacy_schema
 import pytest
 from conftest import MINIMAL_SPEC
 from fastapi.testclient import TestClient
+from headless_helpers import use_script_fake
 
 from app.main import create_app
 
@@ -48,8 +50,10 @@ class GateScriptedGW:
     """Routes every runner phase on its prompt marker (never a call counter),
     so a story that passes the same stage twice cannot exhaust the script.
 
-    Verdicts and the coder's write are mutable instance attributes so a test
-    can flip a verdict BETWEEN runs (e.g. reject first, approve on the rerun).
+    Answers spec, AI review and code review only; the coder rounds run through
+    the fake claude CLI (`script_env`, baked in by `use_script_fake`). Verdicts
+    are mutable instance attributes so a test can flip a verdict BETWEEN runs
+    (e.g. reject first, approve on the rerun).
     """
 
     def __init__(
@@ -59,12 +63,24 @@ class GateScriptedGW:
         code_review_verdict="approved",
         coder_path="feature.py",
         coder_content="VALUE = 'gated'\n",
+        rewrite_content=None,
     ):
         self.spec_verdict = spec_verdict
         self.code_review_verdict = code_review_verdict
         self.coder_path = coder_path
         self.coder_content = coder_content
+        self.rewrite_content = rewrite_content
         self.calls: list[str] = []
+
+    def script_env(self) -> dict[str, str]:
+        """The fake CLI's `script` env: what the code rounds write."""
+        env = {
+            "FAKE_CLAUDE_WRITE_PATH": self.coder_path,
+            "FAKE_CLAUDE_WRITE_CONTENT": self.coder_content,
+        }
+        if self.rewrite_content is not None:
+            env["FAKE_CLAUDE_REWRITE_CONTENT"] = self.rewrite_content
+        return env
 
     @staticmethod
     def _last_user_text(messages) -> str:
@@ -75,29 +91,15 @@ class GateScriptedGW:
 
     async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
         from app.providers import Delta as D
-        from app.providers import ToolCall as TC
         from app.providers import Usage as U
 
         prompt = self._last_user_text(messages)
-        after_tool_round = any(m.get("role") == "tool" for m in messages)
         if "=== SPEC REQUEST ===" in prompt:
             self.calls.append("spec")
             yield D(text=MINIMAL_SPEC)
         elif "=== AI REVIEW REQUEST ===" in prompt:
             self.calls.append("spec-review")
             yield D(text=f"fine\n\nVERDICT: {self.spec_verdict.upper()}")
-        elif "=== CODE REQUEST ===" in prompt and not after_tool_round:
-            self.calls.append("coder")
-            yield TC(
-                id="w1",
-                name="write_file",
-                arguments=json.dumps(
-                    {"path": self.coder_path, "content": self.coder_content}
-                ),
-            )
-        elif "=== CODE REQUEST ===" in prompt:
-            self.calls.append("coder-final")
-            yield D(text=f"implemented {self.coder_path}")
         else:
             self.calls.append("code-review")
             yield D(
@@ -112,13 +114,16 @@ def gate_client(tmp_path, monkeypatch, db_name, *, gateway=None):
     tools on — the minimum the pipeline needs to reach the gates."""
     repo = init_repo(tmp_path)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / db_name))
-    with TestClient(create_app(gateway=gateway or GateScriptedGW())) as client:
+    gateway = gateway or GateScriptedGW()
+    use_script_fake(tmp_path, monkeypatch, gateway)
+    with TestClient(create_app(gateway=gateway)) as client:
         client.patch(
             "/api/v1/settings",
             json={
                 "story_poll_interval": 0.05,
                 "project_root": repo,
                 "write_tools_enabled": True,
+                "default_model": "echo/dev",
             },
         )
         yield client, repo
@@ -152,75 +157,6 @@ def gate_events(story_detail: dict) -> list[dict]:
         json.loads(e.get("data") or "{}")
         for e in story_detail.get("events", [])
         if e.get("kind") == "gate_auto"
-    ]
-
-
-class BadToolArgsGW(GateScriptedGW):
-    """Incident e56b558d: the coder's tool-call arguments arrive as invalid
-    JSON and the provider answers 400.
-
-    Routes on the CODE REQUEST marker ANYWHERE in the conversation (house
-    rule: never a call counter), because the corrective turn the pump
-    appends becomes the last user message; the corrective-marker count
-    itself decides how many 400s precede the valid tool call."""
-
-    def __init__(self, *, bad_rounds=1, **kw):
-        super().__init__(**kw)
-        self.bad_rounds = bad_rounds
-        self.four_hundreds = 0
-
-    async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
-        from app.providers import Delta as D
-        from app.providers import GatewayError
-        from app.providers import ToolCall as TC
-        from app.providers import Usage as U
-
-        in_coder = any(
-            m.get("role") == "user"
-            and "=== CODE REQUEST ===" in str(m.get("content") or "")
-            for m in messages
-        )
-        corrections = sum(
-            1
-            for m in messages
-            if m.get("role") == "user"
-            and "invalid JSON arguments" in str(m.get("content") or "")
-        )
-        if in_coder:
-            if corrections < self.bad_rounds:
-                self.four_hundreds += 1
-                raise GatewayError(
-                    "litellm.BadRequestError: AnthropicException - Failed to "
-                    "parse tool call arguments for tool 'edit_file' "
-                    "Error: Expecting property name enclosed in double quotes: "
-                    "line 1 column 2 (char 1)"
-                )
-            if not any(m.get("role") == "tool" for m in messages):
-                self.calls.append("coder")
-                yield TC(
-                    id="w1",
-                    name="write_file",
-                    arguments=json.dumps(
-                        {"path": self.coder_path, "content": self.coder_content}
-                    ),
-                )
-            else:
-                self.calls.append("coder-final")
-                yield D(text=f"implemented {self.coder_path}")
-            yield U(prompt_tokens=1, completion_tokens=1)
-            return
-        async for event in GateScriptedGW.stream_chat(
-            self, model=model, messages=messages, tools=tools,
-            max_output_tokens=max_output_tokens,
-        ):
-            yield event
-
-
-def note_events(story_detail: dict) -> list[dict]:
-    return [
-        json.loads(e.get("data") or "{}")
-        for e in story_detail.get("events", [])
-        if e.get("kind") == "note"
     ]
 
 
@@ -317,7 +253,7 @@ def test_invalid_gate_value_is_a_422(client):
 
 def test_gates_patchable_while_editable_locked_after(tmp_path, monkeypatch):
     with gate_client(tmp_path, monkeypatch, "patch-lock.db") as (client, repo):
-        story = client.post("/api/v1/stories", json={"title": "g"}).json()
+        story = client.post("/api/v1/stories", json={"title": "g", "execution": "headless"}).json()
         # SPEC stays human (the story must park at the human spec gate for
         # the lock check below); only the CODE gate flips, proving the PATCH
         # accepts both fields while the story is editable.
@@ -347,7 +283,7 @@ def test_reject_permanence_survives_patch(tmp_path, monkeypatch):
         )
     ) as (client, repo):
         story = client.post(
-            "/api/v1/stories", json={"title": "g", "gate_spec": "auto"}
+            "/api/v1/stories", json={"title": "g", "execution": "headless", "gate_spec": "auto"}
         ).json()
         sid = story["id"]
         client.post(f"/api/v1/stories/{sid}/queue")
@@ -410,6 +346,29 @@ def test_project_gate_fields_roundtrip(client, tmp_path):
     assert fresh["default_gate_spec"] == "human"
 
 
+def test_project_regenerate_on_conflict_validation_and_roundtrip(client, tmp_path):
+    repo = init_repo(tmp_path)
+    project = make_project(client, repo)
+    assert project["regenerate_on_conflict"] == []
+    url = f"/api/v1/projects/{project['id']}"
+    for bad in (
+        [{"glob": " ", "command": "make golden"}],
+        [{"glob": "t/**", "command": "  "}],
+    ):
+        assert client.patch(url, json={"regenerate_on_conflict": bad}).status_code == 422
+    rules = [{"glob": "t/**", "command": "make golden"}]
+    assert client.patch(url, json={"regenerate_on_conflict": rules}).status_code == 200
+    listed = {p["id"]: p for p in client.get("/api/v1/projects").json()}
+    assert listed[project["id"]]["regenerate_on_conflict"] == rules
+    assert client.patch(url, json={"regenerate_on_conflict": None}).json()[
+        "regenerate_on_conflict"
+    ] == []
+    assert client.patch(url, json={"regenerate_on_conflict": rules}).status_code == 200
+    assert client.patch(url, json={"regenerate_on_conflict": []}).json()[
+        "regenerate_on_conflict"
+    ] == []
+
+
 def test_migration_stamps_pre_existing_stories_human(tmp_path, monkeypatch):
     """Legacy rows (gate columns absent) are stamped human on the next boot —
     asserted on the raw columns, since the API read path coerces anyway."""
@@ -418,20 +377,16 @@ def test_migration_stamps_pre_existing_stories_human(tmp_path, monkeypatch):
     with TestClient(create_app(gateway=object())) as client:
         created = client.post("/api/v1/stories", json={"title": "legacy"}).json()
         sid = created["id"]
-    conn = sqlite3.connect(db_path)
-    conn.execute("ALTER TABLE stories DROP COLUMN gate_spec")
-    conn.execute("ALTER TABLE stories DROP COLUMN gate_code")
-    conn.execute("ALTER TABLE stories DROP COLUMN human_rejected")
-    conn.commit()
-    conn.close()
+    legacy_schema.drop_columns("stories", ["gate_spec", "gate_code", "human_rejected"])
     with TestClient(create_app(gateway=object())) as _client:
-        check = sqlite3.connect(db_path)
-        row = check.execute(
-            "SELECT gate_spec, gate_code, human_rejected FROM stories WHERE id=?",
-            (sid,),
-        ).fetchone()
-        check.close()
-        assert row == ("human", "human", 0)
+        rows = legacy_schema.execute(
+            "SELECT gate_spec, gate_code, human_rejected FROM stories WHERE id=:id",
+            {"id": sid},
+        )
+        assert len(rows) == 1
+        row = rows[0]
+        assert (row[0], row[1]) == ("human", "human")
+        assert bool(row[2]) is False
 
 
 # ---- spec gate auto -------------------------------------------------------
@@ -441,7 +396,8 @@ def test_auto_spec_gate_passes_without_a_human(tmp_path, monkeypatch):
     with gate_client(tmp_path, monkeypatch, "spec-auto.db") as (client, repo):
         project = make_project(client, repo, default_gate_spec="auto")
         story = client.post(
-            "/api/v1/stories", json={"title": "g", "project_id": project["id"]}
+            "/api/v1/stories",
+            json={"title": "g", "execution": "headless", "project_id": project["id"]},
         ).json()
         sid = story["id"]
         client.post(f"/api/v1/stories/{sid}/queue")
@@ -465,7 +421,8 @@ def test_auto_spec_gate_fails_on_ai_rejection_and_parks(tmp_path, monkeypatch):
     ) as (client, repo):
         project = make_project(client, repo, default_gate_spec="auto")
         story = client.post(
-            "/api/v1/stories", json={"title": "g", "project_id": project["id"]}
+            "/api/v1/stories",
+            json={"title": "g", "execution": "headless", "project_id": project["id"]},
         ).json()
         sid = story["id"]
         client.post(f"/api/v1/stories/{sid}/queue")
@@ -483,7 +440,8 @@ def test_auto_spec_gate_blocked_by_prior_human_rejection(tmp_path, monkeypatch):
     with gate_client(tmp_path, monkeypatch, "spec-hrej.db", gateway=gw) as (client, repo):
         project = make_project(client, repo, default_gate_spec="auto")
         story = client.post(
-            "/api/v1/stories", json={"title": "g", "project_id": project["id"]}
+            "/api/v1/stories",
+            json={"title": "g", "execution": "headless", "project_id": project["id"]},
         ).json()
         sid = story["id"]
         client.post(f"/api/v1/stories/{sid}/queue")
@@ -510,7 +468,8 @@ def test_auto_code_gate_merge_reaches_done(tmp_path, monkeypatch, legacy_review)
             client, repo, default_gate_spec="auto", default_gate_code="auto"
         )
         story = client.post(
-            "/api/v1/stories", json={"title": "g", "project_id": project["id"]}
+            "/api/v1/stories",
+            json={"title": "g", "execution": "headless", "project_id": project["id"]},
         ).json()
         sid = story["id"]
         client.post(f"/api/v1/stories/{sid}/queue")
@@ -537,14 +496,17 @@ def test_auto_code_gate_push_pr_lands_without_a_human(tmp_path, monkeypatch, leg
     token_file.write_text(secret + "\n")
     server = _fake_gitea()
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "code-pr.db"))
+    gw = GateScriptedGW()
+    use_script_fake(tmp_path, monkeypatch, gw)
     try:
-        with TestClient(create_app(gateway=GateScriptedGW())) as client:
+        with TestClient(create_app(gateway=gw)) as client:
             client.patch(
                 "/api/v1/settings",
                 json={
                     "story_poll_interval": 0.05,
                     "project_root": repo,
                     "write_tools_enabled": True,
+                    "default_model": "echo/dev",
                 },
             )
             project = make_project(
@@ -559,7 +521,8 @@ def test_auto_code_gate_push_pr_lands_without_a_human(tmp_path, monkeypatch, leg
                 pr_token_file=str(token_file),
             )
             story = client.post(
-                "/api/v1/stories", json={"title": "g", "project_id": project["id"]}
+                "/api/v1/stories",
+                json={"title": "g", "execution": "headless", "project_id": project["id"]},
             ).json()
             sid = story["id"]
             client.post(f"/api/v1/stories/{sid}/queue")
@@ -598,6 +561,7 @@ def code_gate_case(tmp_path, monkeypatch, db_name, *, gateway=None, **project_fi
             "/api/v1/stories",
             json={
                 "title": "g",
+                "execution": "headless",
                 "project_id": project["id"],
                 "gate_spec": "human",
                 "gate_code": "auto",
@@ -647,12 +611,17 @@ def test_each_failing_code_gate_check_parks(
 def test_failing_no_human_rejection_at_code_gate_parks(tmp_path, monkeypatch):
     """Check (f): a human reject at the CODE gate, then an all-green rerun —
     the auto code gate still parks."""
-    gw = GateScriptedGW()
+    gw = GateScriptedGW(rewrite_content="VALUE = 'gated after reject'\n")
     with gate_client(tmp_path, monkeypatch, "chk-hrej.db", gateway=gw) as (client, repo):
         project = make_project(client, repo, default_gate_code="human")
         story = client.post(
             "/api/v1/stories",
-            json={"title": "g", "project_id": project["id"], "gate_spec": "human"},
+            json={
+                "title": "g",
+                "execution": "headless",
+                "project_id": project["id"],
+                "gate_spec": "human",
+            },
         ).json()
         sid = story["id"]
         client.post(f"/api/v1/stories/{sid}/queue")
@@ -673,10 +642,9 @@ def test_failing_no_human_rejection_at_code_gate_parks(tmp_path, monkeypatch):
         assert detail(client, sid)["human_rejected"] is True
 
         # queued again -> editable: switch the code gate to auto. The rerun
-        # must also write NEW content: after a code-gate reject the coder is
-        # held to the no-op guard, and re-writing the identical file would
-        # park it for "no changes" instead of reaching the gate.
-        gw.coder_content = "VALUE = 'gated after reject'\n"
+        # (code round 2) commits the fake's rewrite content: after a code-gate
+        # reject the coder is held to the no-op guard, and re-writing the
+        # identical file would park it for "no changes".
         flipped = client.patch(f"/api/v1/stories/{sid}", json={"gate_code": "auto"})
         assert flipped.status_code == 200, flipped.text
         released = client.patch("/api/v1/settings", json={"story_poll_interval": 0.05})
@@ -694,7 +662,8 @@ def test_reject_at_spec_blocks_auto_code_gate_later(tmp_path, monkeypatch):
             client, repo, default_gate_spec="auto", default_gate_code="auto"
         )
         story = client.post(
-            "/api/v1/stories", json={"title": "g", "project_id": project["id"]}
+            "/api/v1/stories",
+            json={"title": "g", "execution": "headless", "project_id": project["id"]},
         ).json()
         sid = story["id"]
         client.post(f"/api/v1/stories/{sid}/queue")
@@ -782,6 +751,7 @@ def test_evaluate_code_gate_checks():
         protected_globs="migrations/**",
         frozen_globs="**/pinned.py",
         auto_max_diff_lines=400,
+        scope_verdict="in_scope",
     )
     assert all(c.passed for c in green), [(c.name, c.detail) for c in green]
     assert [c.name for c in green] == [
@@ -790,6 +760,7 @@ def test_evaluate_code_gate_checks():
         "no_protected_paths",
         "no_frozen_paths",
         "diff_within_max",
+        "scope_in_scope",
         "no_human_rejection",
     ]
     # an unconfigured verify passes by design
@@ -801,6 +772,7 @@ def test_evaluate_code_gate_checks():
         protected_globs=None,
         frozen_globs=None,
         auto_max_diff_lines=400,
+        scope_verdict="in_scope",
     )
     assert unconfigured[0].passed is True
     # so does an inapplicable one (info/prep stories)
@@ -812,6 +784,7 @@ def test_evaluate_code_gate_checks():
         protected_globs=None,
         frozen_globs=None,
         auto_max_diff_lines=400,
+        scope_verdict="in_scope",
     )
     assert inapplicable[0].passed is True
     # every check can fail at once
@@ -823,6 +796,7 @@ def test_evaluate_code_gate_checks():
         protected_globs="feature.py",
         frozen_globs="*.py",
         auto_max_diff_lines=1,
+        scope_verdict="out_of_scope",
     )
     assert [c.name for c in red if not c.passed] == [
         "verify_green",
@@ -830,64 +804,32 @@ def test_evaluate_code_gate_checks():
         "no_protected_paths",
         "no_frozen_paths",
         "diff_within_max",
+        "scope_in_scope",
         "no_human_rejection",
     ]
 
-# ---- malformed tool-call 400s are corrected in-round (e56b558d) -----------
+def test_any_recorded_red_verify_blocks_the_merge_without_an_app_command(client, tmp_path):
+    from sqlmodel import Session
 
+    from app.models import Story
 
-def test_bad_tool_args_400_is_corrected_and_story_continues(tmp_path, monkeypatch):
-    """The first coder answer for tool 'edit_file' is the 400; the second is
-    a valid tool call. The story must continue past coding (reach review /
-    human_review, not fail) and carry the note event naming the tool and the
-    round."""
-    gw = BadToolArgsGW(bad_rounds=1)
-    with gate_client(tmp_path, monkeypatch, 'badargs-ok.db', gateway=gw) as (client, repo):
-        # human spec gate + auto code gate: the coder must actually run
-        project = make_project(client, repo, default_gate_code='auto')
-        story = client.post(
-            '/api/v1/stories',
-            json={'title': 'g', 'project_id': project['id']},
-        ).json()
-        sid = story['id']
-        client.post(f'/api/v1/stories/{sid}/queue')
-        first = wait_status(client, sid, ('human_review', 'failed'))
-        assert first['status'] == 'human_review', first.get('error')
-        client.post(f'/api/v1/stories/{sid}/approve', json={'by': 't'})
-
-        final = wait_status(client, sid, ('human_review', 'failed', 'done'))
-        assert final['status'] != 'failed', final.get('error')
-        notes = [n for n in note_events(detail(client, sid)) if n.get('bad_tool_args')]
-        assert notes, 'a malformed tool-call correction must leave a note event'
-        assert notes[0]['tool'] == 'edit_file'
-        assert notes[0]['round'] >= 1
-        assert notes[0]['feedback'] is False
-        assert 'reason' not in notes[0]
-        assert gw.four_hundreds == 1
-
-
-def test_bad_tool_args_400_three_times_fails_the_story(tmp_path, monkeypatch):
-    """Three bad-args 400s inside one round: the correction cap (2) is
-    exhausted, the provider error re-raises and the story fails with the
-    provider text in error."""
-    gw = BadToolArgsGW(bad_rounds=3)
-    with gate_client(tmp_path, monkeypatch, 'badargs-fail.db', gateway=gw) as (client, repo):
-        project = make_project(client, repo, default_gate_code='auto')
-        story = client.post(
-            '/api/v1/stories',
-            json={'title': 'g', 'project_id': project['id']},
-        ).json()
-        sid = story['id']
-        client.post(f'/api/v1/stories/{sid}/queue')
-        first = wait_status(client, sid, ('human_review', 'failed'))
-        assert first['status'] == 'human_review', first.get('error')
-        client.post(f'/api/v1/stories/{sid}/approve', json={'by': 't'})
-
-        final = wait_status(client, sid, ('failed', 'human_review', 'done'))
-        assert final['status'] == 'failed', final.get('error')
-        assert 'Failed to parse tool call arguments' in (final.get('error') or '')
-        assert 'edit_file' in (final.get('error') or '')
-        # exactly the cap of corrections were attempted before giving up
-        assert gw.four_hundreds == 3
-        notes = [n for n in note_events(detail(client, sid)) if n.get('bad_tool_args')]
-        assert len(notes) == 2
+    client.patch(
+        "/api/v1/settings",
+        json={"verify_command": "", "project_root": str(tmp_path)},
+    )
+    story = client.post("/api/v1/stories", json={"title": "red"}).json()
+    with Session(client.app.state.engine) as db:
+        row = db.get(Story, story["id"])
+        row.status = "human_review"
+        row.spec = "a spec"
+        row.base_ref = "deadbeef"
+        row.verify_result = json.dumps({"passed": False, "attempts": 1, "output": "boom"})
+        db.add(row)
+        db.commit()
+    url = f"/api/v1/stories/{story['id']}/approve"
+    blocked = client.post(url, json={"by": "t"})
+    assert blocked.status_code == 409
+    assert "verification failed" in blocked.json()["detail"]
+    res = client.post(url, json={"by": "t", "override_verify": True, "justification": "ok"})
+    # the gate is passed: a later failure (no git repo here) is not the verify gate
+    assert "verification failed" not in res.text and res.status_code != 422

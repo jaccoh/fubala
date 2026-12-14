@@ -12,8 +12,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from conftest import MINIMAL_SPEC
 from fastapi.testclient import TestClient
+from headless_helpers import TakeInGW, cli_prompts, use_script_fake
 from sqlmodel import Session, select
 from test_claude_code_phases import MODEL, TOKEN, _spec_spawn
 from test_headless import (
@@ -245,43 +245,15 @@ def test_code_review_prompt_carries_the_impact_report(tmp_path, data_dir, monkey
     note flags only the uncovered caller and the review prompt has the section."""
     repo = _fixture_repo(tmp_path)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "cg.db"))
-    review_prompts: list[str] = []
+    gw = TakeInGW(write_path="lib.py", write_content=LIB.replace("x + 1", "x + 2"))
+    log = use_script_fake(tmp_path, monkeypatch, gw)
 
-    class Gateway:
-        def __init__(self):
-            self.calls = 0
-
-        async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None):
-            from app.providers import Delta as D
-            from app.providers import ToolCall as TC
-            from app.providers import Usage as U
-
-            self.calls += 1
-            user = next((m["content"] for m in messages if m["role"] == "user"), "")
-            if self.calls == 1:
-                yield D(text=MINIMAL_SPEC)
-            elif self.calls == 2:
-                yield D(text="ok\n\nVERDICT: APPROVED")
-            elif self.calls == 3:
-                yield TC(
-                    id="w1", name="write_file",
-                    arguments=json.dumps(
-                        {"path": "lib.py", "content": LIB.replace("x + 1", "x + 2")}
-                    ),
-                )
-            elif self.calls == 4:
-                yield D(text="done")
-            else:
-                review_prompts.append(user)
-                yield D(text="looks fine\n\nVERDICT: APPROVED")
-            yield U(prompt_tokens=1, completion_tokens=1)
-
-    with TestClient(create_app(gateway=Gateway())) as client:
+    with TestClient(create_app(gateway=gw)) as client:
         client.patch(
             "/api/v1/settings",
             json={
                 "story_poll_interval": 0.05, "project_root": str(repo),
-                "write_tools_enabled": True, "max_tool_calls": 8,
+                "write_tools_enabled": True, "default_model": "echo/dev",
             },
         )
         project = client.post(
@@ -290,7 +262,8 @@ def test_code_review_prompt_carries_the_impact_report(tmp_path, data_dir, monkey
         ).json()
         assert project["code_graph_enabled"] is True
         story = client.post(
-            "/api/v1/stories", json={"title": "graph", "project_id": project["id"]}
+            "/api/v1/stories",
+            json={"title": "graph", "project_id": project["id"], "execution": "headless"},
         ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
 
@@ -323,6 +296,8 @@ def test_code_review_prompt_carries_the_impact_report(tmp_path, data_dir, monkey
     assert "UNCOVERED" not in next(
         ln for ln in content.splitlines() if "caller covered_caller" in ln
     )
+    review_prompts = [p for p in gw.prompts if p.startswith("=== CODE REVIEW REQUEST")]
+    assert cli_prompts(log, "code")
     assert review_prompts and "## Impact report" in review_prompts[-1]
     assert "uncovered_caller" in review_prompts[-1]
     assert not (code_graph.graph_dir(story["id"])).exists()
@@ -396,7 +371,7 @@ def _max_flow(tmp_path, monkeypatch, gateway, *, graph: bool):
             "/api/v1/stories",
             json={
                 "title": "max", "project_id": proj["id"], "model": MODEL,
-                "execution": "internal",
+                "execution": "headless",
             },
         ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
@@ -431,54 +406,20 @@ def test_setting_on_is_the_positive_control(tmp_path, monkeypatch, gateway):
 IMPACT_MARKER = "IMPACT-MARKER-7C41"
 
 
-class _PromptGateway:
-    """Pump pipeline gateway routed by prompt prefix; records code-review prompts."""
-
-    def __init__(self, content: str):
-        self.content = content
-        self.review_prompts: list[str] = []
-        self.coded = False
-
-    async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None, **kw):
-        from app.providers import Delta as D
-        from app.providers import ToolCall as TC
-        from app.providers import Usage as U
-
-        last = messages[-1].get("content") or ""
-        if not isinstance(last, str):
-            last = ""
-        if last.startswith("=== SPEC REQUEST"):
-            yield D(text=MINIMAL_SPEC)
-        elif last.startswith("=== CODE REVIEW REQUEST"):
-            self.review_prompts.append(last)
-            yield D(text="fine\n\nVERDICT: APPROVED")
-        elif last.startswith("=== CODE REQUEST") or messages[-1]["role"] == "tool":
-            if self.coded:
-                yield D(text="done")
-            else:
-                self.coded = True
-                yield TC(
-                    id="w1", name="write_file",
-                    arguments=json.dumps({"path": "big.py", "content": self.content}),
-                )
-        else:
-            yield D(text="ok\n\nVERDICT: APPROVED")
-        yield U(prompt_tokens=1, completion_tokens=1)
-
-
 def _review_prompts(tmp_path, monkeypatch, content: str) -> list[str]:
     repo = _fixture_repo(tmp_path)
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "chunk.db"))
     monkeypatch.setattr("app.runner.DIFF_CHUNK_SIZE", 2000)
     monkeypatch.setattr(code_graph, "build", lambda wt, out: out)
     monkeypatch.setattr(code_graph, "impact_report", lambda wt, base, out: IMPACT_MARKER)
-    gw = _PromptGateway(content)
+    gw = TakeInGW(write_path="big.py", write_content=content)
+    use_script_fake(tmp_path, monkeypatch, gw)
     with TestClient(create_app(gateway=gw)) as client:
         client.patch(
             "/api/v1/settings",
             json={
                 "story_poll_interval": 0.05, "project_root": str(repo),
-                "write_tools_enabled": True, "max_tool_calls": 8,
+                "write_tools_enabled": True, "default_model": "echo/dev",
             },
         )
         project = client.post(
@@ -486,13 +427,18 @@ def _review_prompts(tmp_path, monkeypatch, content: str) -> list[str]:
             json={"name": "p", "root": str(repo), "code_graph_enabled": True},
         ).json()
         story = client.post(
-            "/api/v1/stories", json={"title": "graph", "project_id": project["id"]}
+            "/api/v1/stories",
+            json={"title": "graph", "project_id": project["id"], "execution": "headless"},
         ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
         _wait_for_status(client, story["id"], "human_review", 60)  # spec gate
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
         _wait_for_status(client, story["id"], "human_review", 120)  # code gate
-    return gw.review_prompts
+    return [
+        p
+        for p in gw.prompts
+        if p.startswith(("=== CODE REVIEW REQUEST", "=== CODE REVIEW SUMMARY"))
+    ]
 
 
 def _has_impact(prompt: str) -> bool:
@@ -500,15 +446,69 @@ def _has_impact(prompt: str) -> bool:
     return bool(rest) and IMPACT_MARKER in rest.split("\n## ", 1)[0]
 
 
-def test_impact_section_is_in_the_capped_large_diff_prompt(tmp_path, monkeypatch):
-    # chunking is gone: a large diff is capped in one prompt, impact included
+def test_impact_section_is_in_the_per_file_and_summary_prompts(tmp_path, monkeypatch):
+    # a large diff goes one file per prompt plus a summary, impact in each
     prompts = _review_prompts(tmp_path, monkeypatch, "VALUE = 1\n" * 700)
-    assert len(prompts) == 1
-    assert prompts[0].startswith("=== CODE REVIEW REQUEST ===")
-    assert _has_impact(prompts[0]), prompts[0][:300]
+    assert [p.splitlines()[0] for p in prompts] == [
+        "=== CODE REVIEW REQUEST (file 1/1: big.py) ===",
+        "=== CODE REVIEW SUMMARY ===",
+    ]
+    assert prompts[0].count("+VALUE = 1\n") == 700 and "VALUE = 1" not in prompts[1]
+    for prompt in prompts:
+        assert _has_impact(prompt), prompt[:300]
 
 
 def test_impact_section_is_in_the_single_prompt(tmp_path, monkeypatch):
     prompts = _review_prompts(tmp_path, monkeypatch, "VALUE = 1\n")
     assert len(prompts) == 1 and "Chunk" not in prompts[0].splitlines()[0]
     assert _has_impact(prompts[0])
+
+
+# ---- pod impact report ------------------------------------------------------
+
+_CHANGES = {
+    "changed_functions": [
+        {"name": "add", "qualified_name": "calc.add", "file_path": "/work/repo/calc.py",
+         "line_start": 2},
+        {"name": "t", "qualified_name": "t.t", "is_test": True},
+    ],
+    "affected_flows": [{"name": "flow", "criticality": 0.5}],
+}
+
+
+def test_render_report_takes_a_callers_lookup():
+    seen = []
+
+    def lookup(qn):
+        seen.append(qn)
+        return [("main", "/work/repo/app.py", False)]
+
+    out = code_graph.render_report(_CHANGES, {"summary": "wide"}, lookup, Path("/work/repo"))
+    assert seen == ["calc.add"]
+    assert "- add (calc.py:2)" in out
+    assert "caller main (app.py): UNCOVERED" in out
+    assert "(criticality 0.5)" in out and "wide" in out
+
+
+def test_parse_pod_impact():
+    payload = {
+        "changes": _CHANGES,
+        "impact": {"summary": "wide"},
+        "callers": {"calc.add": [["main", "/work/repo/app.py", True]]},
+    }
+    out = "noise\n" + json.dumps(payload) + "\n"
+    text = code_graph.parse_pod_impact(out, "/work/repo")
+    assert text is not None and "caller main (app.py): covered by a test" in text
+
+
+@pytest.mark.parametrize("out", ["", "no json", "{bad", json.dumps({"changes": {}})])
+def test_parse_pod_impact_fails_open(out):
+    assert code_graph.parse_pod_impact(out, "/work/repo") is None
+
+
+def test_pod_impact_command_runs_the_four_steps_in_order():
+    cmd = code_graph.pod_impact_command("/work/repo", "abc123")
+    subs = ("build", "update", "detect-changes", "impact")
+    at = [cmd.index(f"code-review-graph {s}") for s in subs]
+    assert at == sorted(at)
+    assert cmd.count("--base abc123") == 3 and "python3 -I -c" in cmd

@@ -16,6 +16,8 @@ export interface BoardColumn {
 }
 
 export const COLUMNS: BoardColumn[] = [
+  { status: "unrefined", label: "Intake", dot: "bg-slate-400" },
+  { status: "proposed", label: "Proposals", dot: "bg-indigo-400" },
   { status: "backlog", label: "Backlog", dot: "bg-zinc-500" },
   { status: "queued", label: "Queue", dot: "bg-amber-400" },
   { status: "in_progress", label: "In progress", dot: "bg-sky-400" },
@@ -25,6 +27,8 @@ export const COLUMNS: BoardColumn[] = [
   { status: "landing", label: "Landing", dot: "bg-teal-400" },
   { status: "done", label: "Done", dot: "bg-emerald-400" },
   { status: "failed", label: "Failed", dot: "bg-red-400" },
+  { status: "blocked", label: "Blocked", dot: "bg-amber-500" },
+  { status: "waiting", label: "Waiting", dot: "bg-cyan-400" },
   // Terminal close of a failed story: its work was made irrelevant by
   // another. Kept OUT of the failed lane (that one holds only actionable
   // failures) and rendered collapsed — an archive, not a work queue.
@@ -45,7 +49,7 @@ export function isCollapsedLane(status: StoryStatus): boolean {
 
 /** The column a story belongs to — derived from `status` and nothing else. */
 export function columnForStatus(status: StoryStatus): BoardColumn {
-  return COLUMNS.find((c) => c.status === status) ?? COLUMNS[0];
+  return COLUMNS.find((c) => c.status === status) ?? COLUMNS.find((c) => c.status === "backlog")!;
 }
 
 /**
@@ -83,6 +87,14 @@ export function cardVerdictChip(verdict: string | null | undefined): VerdictBadg
   if (verdict === "rejected") return { label: "AI rejected", tone: VERDICT_BADGES.rejected.tone };
   if (verdict === "incomplete") {
     return { label: "AI incomplete", tone: VERDICT_BADGES.incomplete.tone };
+  }
+  return null;
+}
+
+/** Failed-lane chip: a deliberate fail is a request for input, not a crash. */
+export function failKindChip(failKind: string | null | undefined): VerdictBadge | null {
+  if (failKind === "deliberate") {
+    return { label: "deliberate", tone: "bg-amber-950/80 text-amber-300" };
   }
   return null;
 }

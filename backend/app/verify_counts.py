@@ -70,23 +70,125 @@ def parse_summaries(output: str) -> dict | None:
     }
 
 
-def trim_output(output: str) -> str:
-    """Head + tail of a long output, keeping every summary line that would
-    fall in the omitted middle. Output up to 4000 chars is returned as is."""
-    if len(output) <= MAX_UNCUT:
-        return output
-    text = _ANSI.sub("", output) if _ANSI.search(output) else output
-    head, tail = text[:KEEP_HEAD], text[-KEEP_TAIL:]
-    tail_start = len(text) - KEEP_TAIL
+_NOISE_PREFIX = ("Downloading ", "Downloaded ", "Building ", "Built ")
+_NOISE_INSTALLED = re.compile(r"^Installed \d+ packages?\b")
+MIN_TAIL = 500
+MAX_FAILED_LINES = 200
+MAX_E_RUNS = 5
+MAX_E_RUN_LINES = 20
+MAX_LINE = 300
+PRIORITY_MARKER = "\n... [kept failures and summaries] ...\n"
+
+
+def _drop_noise(text: str) -> str:
+    keep = []
+    for line in text.splitlines(keepends=True):
+        s = line.strip()
+        if s.startswith(_NOISE_PREFIX) or _NOISE_INSTALLED.match(s):
+            continue
+        keep.append(line)
+    return "".join(keep)
+
+
+def _head_tail(text: str, head_n: int, tail_n: int) -> str:
+    head, tail = text[:head_n], text[-tail_n:]
+    tail_start = len(text) - tail_n
     middle = [
         line
         for pos, line, _ in _summary_lines(text)
-        if KEEP_HEAD <= pos < tail_start
+        if head_n <= pos < tail_start
     ]
-    omitted = max(tail_start - KEEP_HEAD, 0)
+    omitted = max(tail_start - head_n, 0)
     parts = [head, f"\n... [{omitted} chars omitted] ...\n"]
     if middle:
         parts.append("\n".join(middle) + "\n... [end of kept summary lines] ...\n")
+    parts.append(tail)
+    return "".join(parts)
+
+
+def _priority_lines(text: str) -> list[str]:
+    """Per lane (closed by a summary line, trailing text is its own lane):
+    FAILED/ERROR lines, the first assertion blocks, then the count line."""
+    ends = {pos: line for pos, line, _ in _summary_lines(text)}
+    lanes: list[tuple[list[str], str | None]] = [([], None)]
+    pos = 0
+    for raw in text.splitlines(keepends=True):
+        if pos in ends:
+            lanes[-1] = (lanes[-1][0], ends[pos])
+            lanes.append(([], None))
+        else:
+            lanes[-1][0].append(raw.rstrip("\r\n"))
+        pos += len(raw)
+    out: list[str] = []
+    for lines, count in lanes:
+        failed = [
+            ln[:MAX_LINE]
+            for ln in lines
+            if ln.startswith(("FAILED ", "ERROR "))
+        ][:MAX_FAILED_LINES]
+        blocks: list[list[str]] = []
+        prev_e = False
+        for ln in lines:
+            is_e = ln.startswith("E   ")
+            if is_e and not prev_e:
+                blocks.append([])
+            if is_e and len(blocks) <= MAX_E_RUNS and len(blocks[-1]) < MAX_E_RUN_LINES:
+                blocks[-1].append(ln[:MAX_LINE])
+            prev_e = is_e
+        out += failed
+        for block in blocks[:MAX_E_RUNS]:
+            out += block
+        if count:
+            out.append(count)
+    return out
+
+
+def trim_output(output: str, cap: int = MAX_UNCUT) -> str:
+    """Shorten a long output to about `cap` chars. Output up to `cap` is
+    returned as is. Otherwise package-manager noise goes first; a run with
+    FAILED/ERROR/assertion lines keeps them (and each lane's count line)
+    between a head and a tail, any other run is head + tail plus the summary
+    lines that fall in the omitted middle.
+
+    The output is at most `cap` whenever the FAILED/ERROR block fits in
+    `cap`: head, tail and both markers shrink, down to nothing, to make room.
+    Only a block longer than `cap` keeps the whole block plus a MIN_TAIL tail
+    and exceeds `cap`, because failures are never dropped."""
+    if len(output) <= cap:
+        return output
+    text = _drop_noise(_ANSI.sub("", output))
+    if len(text) <= cap:
+        return text
+    lines = text.splitlines()
+    if not any(ln.startswith(("FAILED ", "ERROR ", "E   ")) for ln in lines):
+        return _head_tail(text, cap * 3 // 8, cap - cap * 3 // 8)
+    priority = _priority_lines(text)
+    block_len = sum(len(ln) + 1 for ln in priority)
+    omit_len = len(f"\n... [{len(text)} chars omitted] ...\n")
+    budget = cap - block_len - len(PRIORITY_MARKER) - omit_len
+    if block_len > cap:
+        head_n, tail_n = 0, MIN_TAIL
+    elif budget >= 0:
+        tail_n = min(max(MIN_TAIL, budget * 5 // 8), budget)
+        head_n = budget - tail_n
+    else:
+        head_n = tail_n = 0
+    head = text[:head_n]
+    tail = text[-tail_n:] if tail_n else ""
+    seen = set(head.splitlines()) | set(tail.splitlines())
+    block = [ln for ln in priority if ln not in seen]
+    omitted = max(len(text) - len(head) - len(tail), 0)
+    marker = f"\n... [{omitted} chars omitted] ...\n"
+    body = "\n".join(block) + "\n" if block else ""
+    if block_len <= cap and budget < 0:
+        # no room for context: drop the omitted marker, then the priority marker
+        room = cap - len(body)
+        pri = PRIORITY_MARKER if block and len(PRIORITY_MARKER) <= room else ""
+        room -= len(pri)
+        return (marker if len(marker) <= room else "") + pri + body
+    parts = [head, marker]
+    if block:
+        parts.append(PRIORITY_MARKER + body)
     parts.append(tail)
     return "".join(parts)
 

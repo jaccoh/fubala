@@ -12,10 +12,13 @@ second writer wait instead of failing.
 import threading
 import time
 
+import pytest
 from sqlalchemy import text
 
 from app.config import Settings
 from app.db import SQLITE_BUSY_TIMEOUT_S, make_engine
+
+pytestmark = pytest.mark.sqlite_only
 
 
 def test_every_connection_runs_wal_with_the_busy_timeout(tmp_path):
@@ -66,7 +69,7 @@ def test_a_second_writer_waits_for_the_first_instead_of_failing(tmp_path):
 
     thread = threading.Thread(target=second_writer)
     thread.start()
-    time.sleep(0.3)        # the second writer is now waiting on the lock
+    time.sleep(0.3)  # the second writer is now waiting on the lock
     first.commit()
     first.close()
     thread.join(timeout=10)
@@ -74,3 +77,50 @@ def test_a_second_writer_waits_for_the_first_instead_of_failing(tmp_path):
     assert errors == []
     with engine.connect() as conn:
         assert conn.execute(text("SELECT count(*) FROM t")).scalar() == 2
+
+
+def test_every_connection_enforces_foreign_keys(tmp_path):
+    engine = make_engine(Settings(database_path=tmp_path / "fk.db"))
+    for _ in range(2):
+        with engine.connect() as conn:
+            assert conn.execute(text("PRAGMA foreign_keys")).scalar() == 1
+
+
+def test_delete_story_with_notes_and_startup_fk_cleanup(client):
+    import sqlite3
+
+    from app.main import _fk_cleanup
+
+    story = client.post("/api/v1/stories", json={"title": "n"}).json()
+    assert (
+        client.post(f"/api/v1/stories/{story['id']}/notes", json={"body": "x"}).status_code == 201
+    )
+    assert client.delete(f"/api/v1/stories/{story['id']}").status_code == 204
+
+    engine = client.app.state.engine
+    keep = client.post("/api/v1/stories", json={"title": "keep"}).json()
+    path = engine.url.database
+    raw = sqlite3.connect(path)  # foreign keys off by default
+    raw.execute("UPDATE stories SET epic_id='gone' WHERE id=?", (keep["id"],))
+    raw.execute(
+        "INSERT INTO story_notes (story_id, author, body, created_at) "
+        "VALUES ('missing','a','b','2026-01-01')"
+    )
+    raw.execute(
+        "INSERT INTO story_events (story_id, kind, data, created_at) "
+        "VALUES ('missing','note','{}','2026-01-01')"
+    )
+    raw.commit()
+    raw.close()
+    _fk_cleanup(engine)
+    raw = sqlite3.connect(path)
+    assert (
+        raw.execute("SELECT count(*) FROM story_notes WHERE story_id='missing'").fetchone()[0] == 0
+    )
+    assert (
+        raw.execute("SELECT count(*) FROM story_events WHERE story_id='missing'").fetchone()[0] == 0
+    )
+    assert raw.execute("SELECT epic_id FROM stories WHERE id=?", (keep["id"],)).fetchone() == (
+        None,
+    )
+    raw.close()

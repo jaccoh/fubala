@@ -1,0 +1,10 @@
+{
+  "name": "<project-name>",
+  "root": "<absolute-path-of-local-clone>",
+  "forge": "azure_devops",
+  "delivery": "push",
+  "pr_api_base": "<https://dev.azure.com/org>",
+  "pr_repo": "<project>/<repo>",
+  "pr_base_branch": "<base-branch>",
+  "pr_token_file": "<path-to-pat-file>"
+}

@@ -12,14 +12,13 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-from app.agent_tools import ToolBox
 from app.runner import (
     _lock_hash,
     _npm_project_dirs,
     _prepare_verify,
     _run_verify_command,
-    _stamp_path,
     _stale,
+    _stamp_path,
     _write_stamps,
 )
 from app.workspaces import shared_cache_env
@@ -99,18 +98,6 @@ def test_verify_command_sees_shared_cache_dirs(tmp_path):
     assert ".fubala-cache" not in status
 
 
-def test_coder_run_command_gets_shared_cache(tmp_path):
-    repo = make_repo(tmp_path)
-    box = ToolBox(
-        project_root=str(repo),
-        workspace=str(repo),
-        allow_commands=("printenv",),
-        writable=True,
-    )
-    result = box._run_command({"command": "printenv npm_config_cache"})
-    cache = repo / ".fubala-cache" / "npm"
-    assert result.strip().endswith(str(cache))
-    assert cache.is_dir()
 
 
 def test_shared_cache_env_survives_bad_project_root(tmp_path):

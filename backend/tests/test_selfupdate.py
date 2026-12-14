@@ -111,11 +111,11 @@ def test_server_command_uv_candidate_prefers_entry_point(monkeypatch, tmp_path):
     _with_uv(monkeypatch)
 
     argv, env = selfupdate._server_command(
-        backend_dir, 8000, "/tmp/db.db", host="192.168.1.10"
+        backend_dir, 8000, "/tmp/db.db", host="192.0.2.10"
     )
     assert argv[:3] == ["uv", "run", "--project"]
     assert argv[-2:] == ["-m", "app"]
-    assert env["FUBALA_HOST"] == "192.168.1.10"
+    assert env["FUBALA_HOST"] == "192.0.2.10"
     assert env["FUBALA_PORT"] == "8000"
 
 
@@ -180,8 +180,8 @@ def test_port_in_use_and_healthy_use_probe_host(monkeypatch):
 
     monkeypatch.setattr(socket_module, "socket", FakeSockModule.socket)
     assert selfupdate._port_in_use(8000, "0.0.0.0") is True
-    assert selfupdate._port_in_use(8000, "192.168.1.10") is True
-    assert [a[0] for a in seen] == ["127.0.0.1", "192.168.1.10"]
+    assert selfupdate._port_in_use(8000, "192.0.2.10") is True
+    assert [a[0] for a in seen] == ["127.0.0.1", "192.0.2.10"]
 
     # _healthy dials the same probe host
     captured: dict[str, str] = {}
@@ -202,8 +202,8 @@ def test_port_in_use_and_healthy_use_probe_host(monkeypatch):
     monkeypatch.setattr(selfupdate.urllib.request, "urlopen", fake_urlopen)
     assert selfupdate._healthy(8000, "0.0.0.0") is True
     assert captured["url"].startswith("http://127.0.0.1:8000")
-    assert selfupdate._healthy(8000, "192.168.1.10") is True
-    assert captured["url"].startswith("http://192.168.1.10:8000")
+    assert selfupdate._healthy(8000, "192.0.2.10") is True
+    assert captured["url"].startswith("http://192.0.2.10:8000")
 
 
 def test_spawn_self_update_passes_settings_host_and_port(monkeypatch):
@@ -304,9 +304,6 @@ def test_ensure_exited_kills_sleeper(tmp_path, monkeypatch):
         _kill_quietly(pid)
 
 
-@pytest.mark.skipif(
-    not sys.platform.startswith("linux"), reason="/proc is Linux-only"
-)
 def _wait_cmdline(pid: int, needle: bytes, timeout_s: float = 30.0) -> bool:
     """Wait until the child's /proc cmdline actually reflects its own exec.
 
@@ -325,6 +322,9 @@ def _wait_cmdline(pid: int, needle: bytes, timeout_s: float = 30.0) -> bool:
     return False
 
 
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="/proc is Linux-only"
+)
 def test_is_stranger_linux():
     """The guard reads /proc/<pid>/cmdline: no "uvicorn" -> stranger (the pid
     was recycled by an unrelated program), "uvicorn" in the cmdline -> ours."""
@@ -369,6 +369,30 @@ def test_ensure_exited_spares_recycled_pid(tmp_path):
 def test_ensure_exited_dead_pid_is_success():
     """A pid that is already gone must not fail (or delay) the update."""
     assert selfupdate.ensure_exited(-1, grace_s=0.0, timeout_s=0.5) is True
+
+
+def test_ensure_exited_signal_order(monkeypatch):
+    """A pid that never dies gets SIGTERM then SIGKILL, killpg before kill."""
+    sent = []
+
+    def fake_kill(pid, sig):
+        if sig != 0:  # signal 0 is the liveness probe: the pid stays alive
+            sent.append(("kill", pid, sig))
+
+    monkeypatch.setattr(selfupdate.os, "kill", fake_kill)
+    monkeypatch.setattr(
+        selfupdate.os, "killpg", lambda pid, sig: sent.append(("killpg", pid, sig))
+    )
+    monkeypatch.setattr(selfupdate.time, "sleep", lambda s: None)
+    monkeypatch.setattr(selfupdate, "_is_stranger", lambda pid: False)
+
+    assert selfupdate.ensure_exited(4242, grace_s=0.0, timeout_s=0.0) is False
+    assert sent == [
+        ("killpg", 4242, signal.SIGTERM),
+        ("kill", 4242, signal.SIGTERM),
+        ("killpg", 4242, signal.SIGKILL),
+        ("kill", 4242, signal.SIGKILL),
+    ]
 
 
 def test_main_order_ensure_exited_before_start(monkeypatch, tmp_path):
@@ -766,7 +790,7 @@ def test_main_rollback_reuses_host(monkeypatch, tmp_path):
     rc = selfupdate.main(
         [
             "--port", "8000",
-            "--host", "192.168.1.10",
+            "--host", "192.0.2.10",
             "--repo", str(tmp_path),
             "--db", str(tmp_path / "x.db"),
             "--story", "S-1",
@@ -775,5 +799,5 @@ def test_main_rollback_reuses_host(monkeypatch, tmp_path):
         ]
     )
     assert rc == 0
-    assert calls == ["start:192.168.1.10", "healthy:192.168.1.10",
-                     "revert", "start:192.168.1.10", "healthy:192.168.1.10"]
+    assert calls == ["start:192.0.2.10", "healthy:192.0.2.10",
+                     "revert", "start:192.0.2.10", "healthy:192.0.2.10"]

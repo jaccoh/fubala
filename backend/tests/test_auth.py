@@ -100,7 +100,7 @@ def test_is_loopback():
         assert is_loopback(host), host
     # no peer info at all is NOT trusted: a wall that lets empty through lets
     # any proxy that drops client info through
-    for host in (None, "", "192.168.1.5", "10.0.0.1", "testclient", "example.com"):
+    for host in (None, "", "192.0.2.5", "198.51.100.1", "testclient", "example.com"):
         assert not is_loopback(host), host
 
 
@@ -123,8 +123,6 @@ def test_auth_disabled_by_default(api):
         ("POST", "/api/v1/stories"),
         ("GET", "/api/v1/settings"),
         ("PATCH", "/api/v1/settings"),
-        ("GET", "/api/v1/chat/sessions"),
-        ("POST", "/api/v1/chat/sessions"),
         ("GET", "/api/v1/models"),
     ],
 )
@@ -400,3 +398,54 @@ def test_set_and_clear_token_row(tmp_path, monkeypatch):
     assert get_api_token(engine) == "fubal_row_test_1234567890"
     set_api_token(engine, None)
     assert get_api_token(engine) is None
+
+
+# ---- caller name (label of the matched human token) -------------------
+
+
+def test_middleware_sets_caller_name_for_human_tokens_only(tmp_path, monkeypatch):
+    import anyio
+    from sqlmodel import Session
+
+    from app.auth import human_session_value, token_hash
+    from app.db import init_db
+    from app.main import ApiAuthMiddleware
+    from app.models import HumanToken
+
+    monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "cn.db"))
+    application = create_app()
+    init_db(application.state.engine)
+    human, other, legacy = "fubal_h1", "fubal_h2", "fubal_legacy"
+    with Session(application.state.engine) as db:
+        db.add(HumanToken(label="alice", token_hash=token_hash(human), hint=""))
+        db.add(HumanToken(label="bob", token_hash=token_hash(other), hint=""))
+        db.commit()
+    set_api_token(application.state.engine, legacy)
+    from app.settings_store import save_settings
+
+    save_settings(application.state.engine, {"api_auth_enabled": True})
+
+    seen: list[dict] = []
+
+    async def inner(scope, receive, send):
+        seen.append(dict(scope.get("state") or {}))
+
+    async def hit(headers, host="1.2.3.4"):
+        scope = {
+            "type": "http",
+            "path": "/api/v1/stories",
+            "headers": headers,
+            "client": (host, 1),
+            "app": application,
+        }
+        await ApiAuthMiddleware(inner)(scope, None, None)
+
+    cookie = f"fubala_session={human_session_value(token_hash(other))}".encode()
+    anyio.run(hit, [(b"authorization", f"Bearer {human}".encode())])
+    anyio.run(hit, [(b"cookie", cookie)])
+    anyio.run(hit, [(b"authorization", f"Bearer {legacy}".encode())])
+    anyio.run(hit, [], "127.0.0.1")
+    assert seen[0]["caller_name"] == "alice"
+    assert seen[1]["caller_name"] == "bob"
+    assert "caller_name" not in seen[2] and seen[2]["caller_role"] == "agent"
+    assert "caller_name" not in seen[3]

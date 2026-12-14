@@ -149,3 +149,11 @@ def test_migration_gives_existing_rows_normal_priority(tmp_path):
     assert "priority" in {c["name"] for c in inspect(engine).get_columns("stories")}
     with engine.connect() as conn:
         assert conn.execute(text("SELECT priority FROM stories")).scalar() == "normal"
+
+
+def test_queue_position_documented_as_launch_order(tmp_path, monkeypatch, gateway):
+    with _client(tmp_path, monkeypatch, gateway) as client:
+        schema = client.app.openapi()["components"]["schemas"]["StoryOut"]
+        description = schema["properties"]["queue_position"]["description"]
+    assert "launch order" in description
+    assert "not the grant order" in description

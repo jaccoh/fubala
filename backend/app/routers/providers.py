@@ -18,11 +18,21 @@ from sqlmodel import Session, select
 from ..db import session_scope
 from ..models import Provider, ProviderModel, utcnow
 from ..presets import PRESETS
+from ..providers.claude_code import is_cli_provider
 from ..registry import TIERS
 
 router = APIRouter(prefix="/providers", tags=["providers"])
 
 _SLUG = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+
+
+def _require_supported(provider: Provider) -> None:
+    if provider.kind != "echo" and not is_cli_provider(provider):
+        raise HTTPException(
+            status_code=400,
+            detail="provider must run through the Claude Code CLI "
+            "(kind claude_code, or litellm/anthropic with a base_url) or be echo",
+        )
 
 
 class ProviderCreate(BaseModel):
@@ -140,8 +150,10 @@ def list_providers(request: Request) -> list[dict]:
 @router.get("/limits")
 def list_provider_limits(request: Request) -> list[dict]:
     """Active provider usage-limit holds: a headless 429/usage-limit answer
-    holds the provider until the stated reset time. In-memory state — an
-    empty list right after a restart is normal (the next run re-detects)."""
+    holds the provider until the stated reset time. A one-model limit
+    ("You've reached your Fable limit") holds only that model: `model` names
+    it, None for a provider hold. In-memory state — an empty list right
+    after a restart is normal (the next run re-detects)."""
     runner = getattr(request.app.state, "story_runner", None)
     if runner is None:
         return []
@@ -150,8 +162,9 @@ def list_provider_limits(request: Request) -> list[dict]:
 
 @router.post("/{provider_id}/limits/clear", status_code=status.HTTP_204_NO_CONTENT)
 def clear_provider_limit(provider_id: str, request: Request) -> Response:
-    """Operator escape hatch: forget the provider's usage-limit hold so
-    headless pickup resumes at the next scheduler tick."""
+    """Operator escape hatch: forget the provider's usage-limit hold (and
+    its one-model holds) so headless pickup resumes at the next scheduler
+    tick."""
     runner = getattr(request.app.state, "story_runner", None)
     if runner is None or not runner.clear_provider_hold(provider_id):
         raise HTTPException(status_code=404, detail="no active limit hold")
@@ -182,6 +195,7 @@ def create_provider(payload: ProviderCreate, request: Request) -> dict:
             env_key=payload.env_key if payload.env_key is not None else preset["env_key"],
             api_key=payload.api_key or None,
         )
+        _require_supported(provider)
         db.add(provider)
         for model in preset["models"]:
             db.add(
@@ -201,15 +215,12 @@ def update_provider(provider_id: str, payload: ProviderUpdate, request: Request)
     with session_scope(request.app.state.engine) as db:
         provider = _get_provider(db, provider_id)
         if payload.kind is not None:
-            if payload.kind not in ("litellm", "openai_compatible", "claude_code", "echo"):
-                raise HTTPException(
-                    status_code=400, detail="kind must be litellm|openai_compatible|claude_code"
-                )
             provider.kind = payload.kind
         for field in ("display_name", "base_url", "env_key", "litellm_prefix"):
             value = getattr(payload, field)
             if value is not None:
                 setattr(provider, field, value)
+        _require_supported(provider)
         if payload.limit_reset_tz is not None:
             zone = payload.limit_reset_tz.strip()
             if zone:
@@ -240,6 +251,7 @@ def delete_provider(provider_id: str, request: Request) -> Response:
             select(ProviderModel).where(ProviderModel.provider_id == provider_id)
         ).all():
             db.delete(model)
+        db.flush()
         db.delete(provider)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -310,59 +322,3 @@ def delete_model(provider_id: str, model_row_id: int, request: Request) -> Respo
             raise HTTPException(status_code=404, detail="model not found")
         db.delete(model)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
-
-
-class RefreshBody(BaseModel):
-    remove_missing: bool = False
-
-
-@router.post("/{provider_id}/refresh_models")
-def refresh_models(
-    provider_id: str, payload: RefreshBody | None, request: Request
-) -> dict:
-    """Pull the live model list from the provider and merge it in.
-
-    Existing models keep their tiers; new ones get inferred skill/cost.
-    Set remove_missing to drop rows the provider no longer lists.
-    """
-    from ..model_sync import SyncError, sync_provider_models
-
-    with session_scope(request.app.state.engine) as db:
-        provider = _get_provider(db, provider_id)
-        key = request.app.state.registry.effective_key(provider)
-        try:
-            summary = sync_provider_models(
-                db, provider, key, remove_missing=(payload.remove_missing if payload else False)
-            )
-        except SyncError as e:
-            raise HTTPException(status_code=400, detail=str(e)) from e
-        provider.updated_at = utcnow()
-        db.add(provider)
-        db.flush()
-        out = _provider_out(db, provider, request.app.state.registry)
-        out["sync"] = summary
-        return out
-
-
-@router.get("/{provider_id}/remote_models")
-def remote_models(provider_id: str, request: Request) -> list[dict]:
-    """The provider's live model list with inferred tiers — read-only preview
-    for the searchable add-model combobox (nothing is saved)."""
-    from ..model_sync import SyncError, fetch_remote_models, filter_and_rank, infer_tiers
-
-    with session_scope(request.app.state.engine) as db:
-        provider = _get_provider(db, provider_id)
-        key = request.app.state.registry.effective_key(provider)
-        try:
-            remote = filter_and_rank(fetch_remote_models(provider, key), cap=200)
-        except SyncError as e:
-            raise HTTPException(status_code=400, detail=str(e)) from e
-        return [
-            {
-                "model_id": m.model_id,
-                "skill": tiers[0],
-                "cost": tiers[1],
-            }
-            for m in remote
-            for tiers in [infer_tiers(m.model_id, m.cost_usd_mtok)]
-        ]

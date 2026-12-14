@@ -12,6 +12,7 @@ No sleep-plus-deadline polling.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import threading
 from datetime import timedelta
@@ -19,6 +20,7 @@ from pathlib import Path
 
 import pytest
 from conftest import MINIMAL_SPEC
+from headless_helpers import cli_prompts, install_fake_claude, on_path
 from sqlmodel import Session, select
 from test_execution import init_repo, phase_of
 
@@ -28,14 +30,13 @@ from app import runner as runner_mod
 from app.config import Settings
 from app.db import init_db, make_engine
 from app.events import bus
-from app.models import Story, StoryStatus
-from app.providers import Delta, GatewayError, ToolCall, Usage
+from app.models import Project, Story, StoryStatus
+from app.providers import Delta, GatewayError, Usage
 from app.registry import ProviderRegistry
 from app.runner import SlotPool, StoryRunner
 from app.settings_store import save_settings
 
 SPEC = "=== SPEC REQUEST ==="
-CODE = "=== CODE REQUEST ==="
 AI_REVIEW = "=== AI REVIEW REQUEST ==="
 CODE_REVIEW = "=== CODE REVIEW REQUEST ==="
 WAIT = 30.0  # guard only: every wait below returns on an event
@@ -120,16 +121,6 @@ class SlotGateway:
                 raise GatewayError("429 Too Many Requests: rate limit exceeded")
             if phase == SPEC:
                 yield Delta(text=MINIMAL_SPEC)
-            elif phase == CODE and messages[-1].get("role") != "tool":
-                # the coder's one change, then "done" after the tool result
-                name = f"out-{abs(hash(text)) % 10**8}.txt"
-                yield ToolCall(
-                    id="w1",
-                    name="write_file",
-                    arguments=json.dumps({"path": name, "content": "x\n"}),
-                )
-            elif phase == CODE:
-                yield Delta(text="done")
             else:
                 yield Delta(text="looks right\n\nVERDICT: APPROVED")
             yield Usage(prompt_tokens=1, completion_tokens=1)
@@ -262,6 +253,146 @@ def test_a_cancelled_waiter_leaves_the_queue():
         assert pool.holders() == []
 
     asyncio.run(scenario())
+
+
+async def _queue(pool: SlotPool, sig: Signal, sid: str, granted: list[str], **kw) -> asyncio.Task:
+    async def take() -> None:
+        await pool.acquire(sid, **kw)
+        granted.append(sid)
+        sig.poke()
+
+    task = asyncio.create_task(take())
+    await sig.until(lambda: sid in pool.waiting() or sid in granted)
+    return task
+
+
+def test_one_project_stays_fifo():
+    async def scenario() -> list[str]:
+        sig = Signal()
+        pool = SlotPool("model", 1, sig.poke)
+        await pool.acquire("a", project_id="p1")
+        granted: list[str] = []
+        for sid in ("x", "y", "z"):
+            await _queue(pool, sig, sid, granted, project_id="p1")
+        for n, holder in enumerate(("a", "x", "y"), 1):
+            pool.release(holder)
+            await sig.until(lambda n=n: len(granted) == n)
+        return granted
+
+    assert asyncio.run(scenario()) == ["x", "y", "z"]
+
+
+def test_a_capped_project_is_skipped_for_a_later_project():
+    async def scenario() -> None:
+        sig = Signal()
+        pool = SlotPool("model", 2, sig.poke)
+        await pool.acquire("h1", project_id="p1", max_slots=1)
+        await pool.acquire("h2", project_id="p3")
+        granted: list[str] = []
+        await _queue(pool, sig, "w1", granted, project_id="p1", max_slots=1)
+        await _queue(pool, sig, "w2", granted, project_id="p2")
+        pool.release("h2")
+        await sig.until(lambda: granted == ["w2"])
+        assert pool.waiting() == ["w1"]
+        assert pool.holders() == ["h1", "w2"]
+
+    asyncio.run(scenario())
+
+
+def test_the_fast_path_respects_max_slots():
+    async def scenario() -> None:
+        sig = Signal()
+        pool = SlotPool("model", 3, sig.poke)
+        await pool.acquire("h1", project_id="p1", max_slots=1)
+        granted: list[str] = []
+        await _queue(pool, sig, "w1", granted, project_id="p1", max_slots=1)
+        assert pool.waiting() == ["w1"] and granted == []
+        # another project still gets a free slot at once
+        await pool.acquire("o", project_id="p2")
+        assert pool.holders() == ["h1", "o"]
+
+    asyncio.run(scenario())
+
+
+def test_cancelling_a_waiter_leaks_no_slot_and_regrants():
+    async def scenario() -> None:
+        sig = Signal()
+        pool = SlotPool("model", 2, sig.poke)
+        await pool.acquire("h1", project_id="p1", max_slots=1)
+        await pool.acquire("h2", project_id="p3")
+        granted: list[str] = []
+        first = await _queue(pool, sig, "w1", granted, project_id="p1", max_slots=1)
+        await _queue(pool, sig, "w2", granted, project_id="p2")
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+        assert pool.waiting() == ["w2"]
+        pool.release("h2")
+        await sig.until(lambda: granted == ["w2"])
+        assert pool.holders() == ["h1", "w2"]
+
+    asyncio.run(scenario())
+
+
+def test_an_urgent_waiter_beats_an_earlier_normal_one():
+    async def scenario() -> None:
+        sig = Signal()
+        pool = SlotPool("model", 1, sig.poke)
+        await pool.acquire("h")
+        granted: list[str] = []
+        await _queue(pool, sig, "normal", granted, project_id="p1")
+        await _queue(pool, sig, "urgent", granted, project_id="p2", urgent=True)
+        pool.release("h")
+        await sig.until(lambda: granted == ["urgent"])
+        assert pool.waiting() == ["normal"]
+
+    asyncio.run(scenario())
+
+
+def test_the_weighted_project_gets_the_next_slot():
+    async def scenario() -> None:
+        sig = Signal()
+        pool = SlotPool("model", 3, sig.poke)
+        await pool.acquire("a1", project_id="a", weight=2)
+        await pool.acquire("b1", project_id="b", weight=1)
+        await pool.acquire("x")
+        granted: list[str] = []
+        # b queued first, but a holds 1/2 < b's 1/1
+        await _queue(pool, sig, "wb", granted, project_id="b", weight=1)
+        await _queue(pool, sig, "wa", granted, project_id="a", weight=2)
+        pool.release("x")
+        await sig.until(lambda: granted == ["wa"])
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("which", ["_model_slot", "_test_slot"])
+def test_slot_helpers_pass_project_inputs_to_acquire(tmp_path, monkeypatch, which):
+    runner = make_runner(tmp_path, SlotGateway())
+    with Session(runner.engine) as db:
+        project = Project(name="p", root=str(tmp_path), weight=3, max_slots=2)
+        db.add(project)
+        db.commit()
+        pid = project.id
+    with_project = add_story(runner, "s1", StoryStatus.QUEUED, project_id=pid, priority="urgent")
+    without = add_story(runner, "s2", StoryStatus.QUEUED)
+    pool = runner._model_pool if which == "_model_slot" else runner._test_pool
+    seen: list[tuple[str, dict]] = []
+
+    async def fake_acquire(story_id, **kw) -> None:
+        seen.append((story_id, kw))
+
+    monkeypatch.setattr(pool, "acquire", fake_acquire)
+
+    async def scenario() -> None:
+        for sid in (with_project, without):
+            async with getattr(runner, which)(sid):
+                pass
+
+    asyncio.run(scenario())
+    assert seen == [
+        (with_project, {"project_id": pid, "weight": 3, "max_slots": 2, "urgent": True}),
+        (without, {"project_id": None, "weight": 1, "max_slots": None, "urgent": False}),
+    ]
 
 
 # ---- the scheduler: many stories in flight, N model calls ------------------
@@ -510,15 +641,18 @@ def test_test_slots_one_never_overlaps_two_verify_runs(tmp_path, monkeypatch):
             lambda: len(verify.started) >= 2
             or (len(verify.started) == 1 and len(runner._test_pool.waiting()) == 1)
         )
-        assert verify.started == [a] and runner._test_pool.waiting() == [b]
-        assert runner_mod.slot_state(b) == "waiting_tests"
+        # which task wins the single slot is scheduler-dependent
+        first = verify.started[0]
+        second = b if first == a else a
+        assert verify.started == [first] and runner._test_pool.waiting() == [second]
+        assert runner_mod.slot_state(second) == "waiting_tests"
         verify.gate.set()
         results = await asyncio.wait_for(asyncio.gather(*tasks), WAIT)
         assert all(r["passed"] for r in results)
         return verify
 
     verify = asyncio.run(scenario())
-    assert verify.started == [a, b]
+    assert sorted(verify.started) == sorted([a, b])
     assert verify.peak == 1
 
 
@@ -596,42 +730,74 @@ def test_a_verify_that_raises_or_is_cancelled_frees_the_only_test_slot(
 # ---- coder rounds: pump and headless ---------------------------------------
 
 
-def test_pump_coder_rounds_share_the_model_slots(tmp_path, legacy_review):
-    gw = SlotGateway(block=(CODE,))
+def test_headless_coder_rounds_and_code_reviews_share_the_model_slots(
+    tmp_path, monkeypatch, legacy_review
+):
+    log = tmp_path / "prompts.jsonl"
+    bindir = install_fake_claude(
+        tmp_path,
+        "script",
+        env={
+            "FAKE_CLAUDE_WRITE_PATH": "feature.py",
+            "FAKE_CLAUDE_WRITE_CONTENT": "x\n",
+            "FAKE_CLAUDE_PROMPT_LOG": str(log),
+        },
+    )
+    gw = SlotGateway()
     runner = make_runner(tmp_path, gw, **coder_settings(tmp_path))
     ids = [
-        add_story(runner, f"pump {i}", StoryStatus.EXECUTING, spec=MINIMAL_SPEC)
+        add_story(
+            runner, f"headless {i}", StoryStatus.EXECUTING, spec=MINIMAL_SPEC,
+            execution="headless",
+        )
         for i in range(2)
     ]
+    gate = threading.Event()
+    lock = threading.Lock()
+    state = {"active": 0}
+    real_run_code_stage = headless_exec.run_code_stage
 
     async def scenario() -> None:
-        sig = Signal()
+        sig = Signal(asyncio.get_running_loop())
         gw.sig = sig
         watch(runner, sig)
+
+        def gated_run_code_stage(**kw):
+            with lock:
+                state["active"] += 1
+            sig.poke_threadsafe()
+            try:
+                assert gate.wait(WAIT)
+                return real_run_code_stage(**kw)
+            finally:
+                with lock:
+                    state["active"] -= 1
+
+        monkeypatch.setattr(headless_exec, "run_code_stage", gated_run_code_stage)
         runner._model_pool.resize(1)
-        launch_coders(runner, ids)
-        await sig.until(
-            lambda: gw.active >= 2
-            or (gw.calls(CODE) == 1 and len(runner._model_pool.waiting()) == 1)
-        )
-        # which one asks first depends on its worktree setup; one holds the
-        # slot, the other waits for it
-        pool = runner._model_pool
-        assert gw.active == 1 and sorted(pool.holders() + pool.waiting()) == sorted(ids)
-        gw.review_gate = asyncio.Event()
-        gw.release.set()
-        # the code reviews (the reviewer's stream) share the slot as well
-        await sig.until(
-            lambda: gw.active >= 2
-            or (gw.calls(CODE_REVIEW) == 1 and len(pool.waiting()) == 1)
-        )
-        assert gw.active == 1
-        gw.review_gate.set()
-        await drain(runner)
+        with on_path(bindir):
+            launch_coders(runner, ids)
+            await sig.until(
+                lambda: state["active"] >= 2
+                or (state["active"] == 1 and len(runner._model_pool.waiting()) == 1)
+            )
+            # one CLI run holds the slot, the other story waits for it
+            pool = runner._model_pool
+            assert state["active"] == 1 and sorted(pool.holders() + pool.waiting()) == sorted(ids)
+            gw.review_gate = asyncio.Event()
+            gate.set()
+            # the code reviews (the reviewer's stream) share the slot as well
+            await sig.until(
+                lambda: gw.active >= 2
+                or (gw.calls(CODE_REVIEW) == 1 and len(pool.waiting()) == 1)
+            )
+            assert gw.active == 1
+            gw.review_gate.set()
+            await drain(runner)
 
     asyncio.run(scenario())
     assert gw.calls(CODE_REVIEW) == 2
-    assert gw.calls(CODE) == 4  # per story: the write round, then "done"
+    assert len(cli_prompts(log, "code")) == 2  # one CLI run per story
     assert gw.peak == 1
     assert {status_of(runner, sid) for sid in ids} == {StoryStatus.HUMAN_REVIEW}
 
@@ -811,44 +977,84 @@ def in_cluster(monkeypatch):
     pods._FALLBACK_HELD.clear()
 
 
-def test_coder_pods_are_created_only_inside_a_model_slot(tmp_path, in_cluster):
+def test_coder_pods_are_created_only_inside_a_model_slot(tmp_path, monkeypatch, in_cluster):
     """6 executing stories, model_slots=2, run_executor=pod: all six are in
     flight, but only the two holding a slot have a worker pod."""
-    from test_pod_executor import FakeKube
+    from test_pod_headless import LocalPodKube, kind_of
 
-    kube = FakeKube()
+    class BlockingCoderKube(LocalPodKube):
+        def __init__(self, *a, **kw) -> None:
+            super().__init__(*a, **kw)
+            self.gate = threading.Event()
+            self.lock = threading.Lock()
+            self.active = 0
+            self.peak = 0
+            self.sig: Signal | None = None
+
+        def exec(self, name, argv, stdin_bytes, on_output, timeout):
+            # one /work per pod: concurrent pods must not share a checkout
+            pod = copy.copy(self)
+            pod.root = self.root / name
+            pod.root.mkdir(parents=True, exist_ok=True)
+            run = super(BlockingCoderKube, pod).exec
+            if kind_of(argv) != "headless":
+                return run(name, argv, stdin_bytes, on_output, timeout)
+            with self.lock:
+                self.active += 1
+                self.peak = max(self.peak, self.active)
+            self.sig.poke_threadsafe()
+            try:
+                assert self.gate.wait(WAIT)
+                return run(name, argv, stdin_bytes, on_output, timeout)
+            finally:
+                with self.lock:
+                    self.active -= 1
+                self.sig.poke_threadsafe()
+
+    bindir = install_fake_claude(
+        tmp_path,
+        "script",
+        env={"FAKE_CLAUDE_WRITE_PATH": "feature.py", "FAKE_CLAUDE_WRITE_CONTENT": "x\n"},
+    )
+    # the per-round CLAUDE_CONFIG_DIR travels in the stdin frame, where the
+    # fake cannot remap /work: point it at the fake pod root directly
+    monkeypatch.setattr(pods, "CLAUDE_DIR", str(tmp_path / "pod" / ".claude"))
+    kube = BlockingCoderKube(tmp_path / "pod", bindir)
     pods.set_kube_factory(lambda: kube)
-    gw = SlotGateway(block=(CODE,))
+    gw = SlotGateway()
     runner = make_runner(
         tmp_path, gw, run_executor="pod", worker_image="20261102-1",
         **coder_settings(tmp_path),
     )
     ids = [
-        add_story(runner, f"pod {i}", StoryStatus.EXECUTING, spec=MINIMAL_SPEC)
+        add_story(
+            runner, f"pod {i}", StoryStatus.EXECUTING, spec=MINIMAL_SPEC, execution="headless"
+        )
         for i in range(6)
     ]
 
     async def scenario() -> None:
-        sig = Signal()
+        sig = Signal(asyncio.get_running_loop())
+        kube.sig = sig
         gw.sig = sig
         watch(runner, sig)
         runner._model_pool.resize(2)
         launch_coders(runner, ids)
         assert len(runner._executors) == 6  # executor objects only, no pods
         await sig.until(
-            lambda: (gw.active == 2 and len(runner._model_pool.waiting()) == 4)
+            lambda: (kube.active == 2 and len(runner._model_pool.waiting()) == 4)
             or len(kube.created) > 2
         )
         assert len(kube.created) == 2
         assert sorted(p["metadata"]["labels"][pods.story_label()] for p in kube.created) == sorted(
             runner._model_pool.holders()
         )
-        gw.release.set()
+        kube.gate.set()
         await drain(runner)
 
     asyncio.run(scenario())
     assert len(kube.created) == 6  # every run got its pod, each inside its slot
-    assert gw.peak == 2
+    assert kube.peak == 2
 
 
 def test_spec_pod_sessions_build_their_pod_only_inside_a_model_slot(

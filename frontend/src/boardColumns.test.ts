@@ -9,10 +9,12 @@
  */
 import { describe, expect, it } from "vitest";
 
-import { COLUMNS, belongsToColumn, columnForStatus } from "@/components/boardColumns";
+import { COLUMNS, belongsToColumn, columnForStatus, failKindChip } from "@/components/boardColumns";
 import type { Story, StoryStatus } from "@/types";
 
 const EVERY_STATUS: StoryStatus[] = [
+  "unrefined",
+  "proposed",
   "backlog",
   "queued",
   "in_progress",
@@ -22,6 +24,8 @@ const EVERY_STATUS: StoryStatus[] = [
   "landing",
   "done",
   "failed",
+  "blocked",
+  "waiting",
   "superseded",
 ];
 
@@ -56,6 +60,12 @@ function makeStory(overrides: Partial<Story> = {}): Story {
     ai_verdict: null,
     approved_by: null,
     error: null,
+    fail_kind: null,
+    deliberate_fail_count: 0,
+    wait_reason: null,
+    wait_until: null,
+    wait_then: null,
+    last_fail_tokens: null,
     // push+PR delivery fields: null until approval opens a pull request
     pr_url: null,
     pr_index: null,
@@ -102,5 +112,42 @@ describe("columnForStatus", () => {
     expect(belongsToColumn(claimed, "human_review")).toBe(true);
     expect(belongsToColumn(claimed, "in_progress")).toBe(false);
     expect(belongsToColumn(claimed, "done")).toBe(false);
+  });
+});
+
+describe("failKindChip", () => {
+  it("marks deliberate fails only", () => {
+    expect(failKindChip("deliberate")?.label).toBe("deliberate");
+    expect(failKindChip(null)).toBeNull();
+    expect(failKindChip(undefined)).toBeNull();
+  });
+});
+
+describe("Intake column", () => {
+  it("is first, left of Backlog", () => {
+    expect(COLUMNS[0].status).toBe("unrefined");
+    expect(COLUMNS[0].label).toBe("Intake");
+    expect(COLUMNS[1].status).toBe("proposed");
+    expect(COLUMNS[1].label).toBe("Proposals");
+    expect(COLUMNS[2].status).toBe("backlog");
+  });
+
+  it("holds unrefined stories and no other column does", () => {
+    const story = makeStory({ status: "unrefined" });
+    expect(COLUMNS.filter((c) => belongsToColumn(story, c.status)).map((c) => c.status)).toEqual([
+      "unrefined",
+    ]);
+    expect(belongsToColumn(story, "backlog")).toBe(false);
+  });
+
+  it("keeps blocked stories in their own lane, out of failed", () => {
+    const story = makeStory({ status: "blocked" });
+    expect(columnForStatus("blocked").status).toBe("blocked");
+    expect(belongsToColumn(story, "failed")).toBe(false);
+    expect(belongsToColumn(story, "blocked")).toBe(true);
+  });
+
+  it("falls back to Backlog for an unknown status", () => {
+    expect(columnForStatus("bogus" as StoryStatus).status).toBe("backlog");
   });
 });

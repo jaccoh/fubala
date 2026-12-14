@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 
 import { api } from "@/api";
 import { useStore } from "@/store";
-import type { Project, TrainBatch } from "@/types";
+import type { ConflictRound, Project, TrainBatch } from "@/types";
 
 /** The state badge colors for a train batch. */
 const STATE_STYLES: Record<string, string> = {
@@ -43,6 +43,34 @@ export function FailedTests({ ids }: { ids: string[] }) {
           className="truncate font-mono text-[10px] text-rose-300"
         >
           {id}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** A member's automatic land-conflict rounds: round n of max, files, mode, outcome. */
+export function ConflictRounds({ rounds }: { rounds: ConflictRound[] }) {
+  if (rounds.length === 0) return null;
+  return (
+    <ul
+      className="basis-full space-y-0.5"
+      title="Rounds are counted over the whole story, so a member listed in several batches shows the same rounds in each"
+    >
+      {rounds.map((r) => (
+        <li key={r.round} className="truncate text-[10px] text-zinc-400">
+          round {r.round}/{r.max_rounds}{" "}
+          <span className="font-mono">{r.files.join(", ") || "-"}</span>
+          {" · "}
+          {r.mode ?? "?"}
+          {" · "}
+          {r.outcome === "parked" ? (
+            <span className="text-amber-400">
+              parked{r.park_reason ? `: ${r.park_reason}` : ""}
+            </span>
+          ) : (
+            r.outcome
+          )}
         </li>
       ))}
     </ul>
@@ -154,14 +182,16 @@ export function TrainPanel({ project }: { project: Project }) {
             )}
             <span className="ml-auto flex flex-wrap items-center gap-1">
               {batch.members.map((m) => (
-                <button
-                  key={m.id}
-                  onClick={() => useStore.getState().openStory(m.id)}
-                  title={`${m.title ?? m.id} — ${m.status ?? "?"}`}
-                  className="max-w-40 truncate rounded bg-zinc-800/80 px-1.5 py-0.5 text-[10px] text-zinc-300 transition hover:bg-zinc-700"
-                >
-                  {m.title ?? m.id}
-                </button>
+                <div key={m.id} className="flex flex-col items-end gap-0.5">
+                  <button
+                    onClick={() => useStore.getState().openStory(m.id)}
+                    title={`${m.title ?? m.id} — ${m.status ?? "?"}`}
+                    className="max-w-40 truncate rounded bg-zinc-800/80 px-1.5 py-0.5 text-[10px] text-zinc-300 transition hover:bg-zinc-700"
+                  >
+                    {m.title ?? m.id}
+                  </button>
+                  <ConflictRounds rounds={m.conflict_rounds ?? []} />
+                </div>
               ))}
             </span>
             <FailedTests ids={batch.failed_tests ?? []} />

@@ -38,19 +38,22 @@ from typing import Any
 
 from sqlmodel import Session, select
 
-from . import pr as pr_module
-from . import workspaces
+from . import forge_errors, promote, review_trigger, unblock, workspaces
 from .events import bus
+from .forge import ForgeUnsupported, forge_for, latest_context_states, touches_ci_paths
 from .models import (
     Project,
     ProjectDelivery,
     Story,
+    StoryEvent,
+    StoryNote,
     StoryStatus,
     TrainBatch,
     TrainBatchState,
     utcnow,
 )
 from .schemas import as_utc_iso
+from .target_branch import story_target_branch
 
 log = logging.getLogger(__name__)
 
@@ -170,6 +173,18 @@ INFRA_RETRY_MAX_S = 1800
 INFRA_RETRY_CAP = 3
 INFRA_LOG_TAIL_CHARS = 4000
 _INFRA_RE = re.compile(r"timeout waiting for (test|land) pod", re.IGNORECASE)
+_HARD_INFRA_RE = re.compile(
+    r"\d+/\d+ nodes are available|ImagePullBackOff|ErrImagePull|Evicted|OOMKilled"
+)
+_CONTAINER_STARTED_RE = re.compile(r"Container started")
+_EXIT_CODE_RE = re.compile(r"Process completed with exit code (\d+)")
+_HOUSEKEEPING_RE = re.compile(
+    r"Container started|KEEPING the failed pod|Process completed with exit code"
+    r"|Cleaning up container|^\W*Job failed|^\W*job '.*' failed|kubelet",
+    re.IGNORECASE,
+)
+_PATH_LINE_RE = re.compile(r"([\w./-]+\.\w+):\d+:\d+")
+CODE_FAILURE_TAIL_LINES = 15
 _PYTEST_FAILED_LINE_RE = re.compile(r"^[ \t]*(?:\S+Z[ \t]+)?FAILED (.+)$", re.MULTILINE)
 _PYTEST_FAILED_COUNT_RE = re.compile(r"(?<![\w.])(\d+) failed\b")
 PYTEST_FAILED_IDS_MAX = 50
@@ -190,6 +205,117 @@ def _pytest_failures(text: str) -> list[str] | None:
     if any(int(m.group(1)) > 0 for m in _PYTEST_FAILED_COUNT_RE.finditer(text)):
         return []
     return None
+
+
+_XTRACE_LINE_RE = re.compile(r"^\s*(?:\S+Z\s+)?\++ ")
+_ECHO_WORD_RE = re.compile(r"\becho\b", re.IGNORECASE)
+
+
+def _output_lines(text: str) -> str:
+    """`text` without xtrace lines (optional timestamp, then `+ `) and lines
+    that contain the word echo: what is left is what the job actually printed."""
+    return "\n".join(
+        ln
+        for ln in text.splitlines()
+        if not _XTRACE_LINE_RE.match(ln) and not _ECHO_WORD_RE.search(ln)
+    )
+
+
+def _classify_ci_failure(failure: str, logs: str) -> str:
+    """'pytest', 'infra', 'code' or 'unknown' from the failure text and job log.
+
+    Order: a pytest failure; a hard infra phrase (scheduling, image pull,
+    eviction); the runner's timeout phrase on an OUTPUT line (xtrace lines and
+    lines containing the word echo are dropped first, so a script that merely
+    echoes the phrase does not count); a started container that exited
+    non-zero is a code failure; otherwise unknown."""
+    if _pytest_failures(logs) is not None:
+        return "pytest"
+    text = f"{failure}\n{logs}"
+    if _HARD_INFRA_RE.search(text):
+        return "infra"
+    if _INFRA_RE.search(_output_lines(text)):
+        return "infra"
+    if _CONTAINER_STARTED_RE.search(logs) and any(
+        int(m.group(1)) != 0 for m in _EXIT_CODE_RE.finditer(logs)
+    ):
+        return "code"
+    return "unknown"
+
+
+def _code_failure_lines(logs: str) -> list[str]:
+    lines = [
+        ln.strip()
+        for ln in logs.splitlines()
+        if ln.strip() and not _HOUSEKEEPING_RE.search(ln)
+    ]
+    return lines[-CODE_FAILURE_TAIL_LINES:]
+
+
+def _code_failure_member(
+    db: Session, project: Project, members: list[str], lines: list[str]
+) -> str | None:
+    """The one member whose commits touched the paths named in `lines`, or
+    None when no path is named or the paths do not point at a single member."""
+    paths = {m.group(1) for ln in lines for m in _PATH_LINE_RE.finditer(ln)}
+    if not paths or not project.root:
+        return None
+    repo = workspaces._repo_root(project.root)
+    owners: set[str] = set()
+    for sid in members:
+        story = db.get(Story, sid)
+        if story is None or not story.base_ref:
+            continue
+        try:
+            out = _git(
+                repo, "diff", "--name-only", f"{story.base_ref}...fubala/{sid}"
+            )
+        except workspaces.WorkspaceError:
+            continue
+        touched = {ln.strip() for ln in out.splitlines()}
+        if any(p in touched or p.lstrip("./") in touched for p in paths):
+            owners.add(sid)
+    return next(iter(owners)) if len(owners) == 1 else None
+
+
+def _bounce_code_member(
+    db: Session, project: Project, batch: TrainBatch, sid: str, message: str
+) -> None:
+    """Bounce one member for a CI code failure; the rest retry as a new batch."""
+    members = json.loads(batch.story_ids or "[]")
+    batch.state = TrainBatchState.RED
+    batch.red_runs = batch.red_runs + 1
+    db.add(batch)
+    note = {
+        "delivery": "push",
+        "merge_train": True,
+        "train_batch_id": batch.id,
+        "pr_url": batch.pr_url,
+        "reason": "CI code failure",
+    }
+    story = db.get(Story, sid)
+    if story is not None:
+        _bounce(db, story, message, note)
+    rest = [m for m in members if m != sid]
+    if rest:
+        child = TrainBatch(
+            project_id=project.id,
+            state=TrainBatchState.FORMING,
+            story_ids=json.dumps(rest),
+            parent_batch_id=batch.id,
+            target_branch=batch.target_branch,
+            not_before=train_now(),
+            infra_retries=batch.infra_retries,
+        )
+        db.add(child)
+        db.flush()
+        for m in rest:
+            other = db.get(Story, m)
+            if other is not None:
+                other.train_batch_id = child.id
+                db.add(other)
+    db.commit()
+    _retire(project, batch, "code failure, member bounced")
 
 
 def _record_note(db: Session, story_id: str, data: dict[str, Any]) -> None:
@@ -234,6 +360,11 @@ def train_ready(project: Project | None) -> bool:
     still needed."""
     if project is None:
         return False
+    try:
+        if not forge_for(project).supports_train:
+            return False
+    except ForgeUnsupported:
+        return False
     if (project.delivery or ProjectDelivery.MERGE) != ProjectDelivery.PUSH:
         return False
     return all(
@@ -262,57 +393,65 @@ def join(
     The branch is on the remote (``workspaces.push`` ran in _approve_push);
     no PR is opened here. The story sits in LANDING until its batch lands.
     """
-    batch = db.exec(
-        select(TrainBatch).where(
-            TrainBatch.project_id == project.id,
-            TrainBatch.state == TrainBatchState.FORMING,
-            TrainBatch.not_before == None,  # noqa: E711 — replacements are sealed
-        )
-    ).first()
-    if batch is None:
-        batch = TrainBatch(project_id=project.id, state=TrainBatchState.FORMING)
+    # one writer at a time: a flush snapshot never misses a concurrent join
+    with _TRAIN_LOCK:
+        target = story_target_branch(db, story)
+        batch = db.exec(
+            select(TrainBatch).where(
+                TrainBatch.project_id == project.id,
+                TrainBatch.state == TrainBatchState.FORMING,
+                TrainBatch.not_before == None,  # noqa: E711 — replacements are sealed
+                TrainBatch.target_branch.is_(None)
+                if target is None
+                else TrainBatch.target_branch == target,
+            )
+        ).first()
+        if batch is None:
+            batch = TrainBatch(
+                project_id=project.id, state=TrainBatchState.FORMING, target_branch=target
+            )
+            db.add(batch)
+            db.flush()  # stamp batch.id before it is referenced
+        members = json.loads(batch.story_ids or "[]")
+        members.append(story.id)
+        batch.story_ids = json.dumps(members)
         db.add(batch)
-        db.flush()  # stamp batch.id before it is referenced
-    members = json.loads(batch.story_ids or "[]")
-    members.append(story.id)
-    batch.story_ids = json.dumps(members)
-    db.add(batch)
 
-    story.train_batch_id = batch.id
-    story.pushed_sha = pushed_sha or None
-    story.land_state = None
-    story.error = None
-    story.status = StoryStatus.LANDING
-    _record_note(
-        db,
-        story.id,
-        {
-            "delivery": "push",
-            "merge_train": True,
-            "train_batch_id": batch.id,
-            "batch_members": len(members),
-            "pushed_sha": pushed_sha or None,
-            "approved_by": approved_by,
-        },
-    )
-    from .runner import record_event
+        story.train_batch_id = batch.id
+        story.pushed_sha = pushed_sha or None
+        story.land_state = None
+        story.error = None
+        story.status = StoryStatus.LANDING
+        _record_note(
+            db,
+            story.id,
+            {
+                "delivery": "push",
+                "merge_train": True,
+                "train_batch_id": batch.id,
+                "batch_members": len(members),
+                "pushed_sha": pushed_sha or None,
+                "approved_by": approved_by,
+            },
+        )
+        from .runner import record_event
 
-    record_event(
-        db,
-        story.id,
-        "status",
-        {
-            "from": prev,
-            "to": story.status,
-            "approved_by": approved_by,
-            "pushed": True,
-            "pushed_sha": pushed_sha,
-            "landing": True,
-            "merge_train": True,
-            "train_batch_id": batch.id,
-        },
-    )
-    db.commit()
+        record_event(
+            db,
+            story.id,
+            "status",
+            {
+                "from": prev,
+                "to": story.status,
+                "approved_by": approved_by,
+                "pushed": True,
+                "pushed_sha": pushed_sha,
+                "landing": True,
+                "merge_train": True,
+                "train_batch_id": batch.id,
+            },
+        )
+        db.commit()
     return story
 
 
@@ -332,30 +471,30 @@ def _retire(
     makes the batch obsolete is committed. A failure is logged and recorded
     as a note on the members."""
     try:
-        token = pr_module.read_token(project.pr_token_file or "")
+        token = forge_errors.read_token(project.pr_token_file or "")
         if close and batch.pr_index is not None:
             try:
-                info = pr_module.get_pull(
+                info = forge_for(project).get_pull(
                     project.pr_api_base, project.pr_repo, token, int(batch.pr_index)
                 )
-            except pr_module.PullRequestError:
+            except forge_errors.PullRequestError:
                 info = {"state": "open"}
             if info.get("state") != "closed" and not info.get("merged"):
                 try:
-                    pr_module.close_pull(
+                    forge_for(project).close_pull(
                         project.pr_api_base,
                         project.pr_repo,
                         token,
                         int(batch.pr_index),
                     )
-                except pr_module.PullRequestError as e:
+                except forge_errors.PullRequestError as e:
                     log.warning(
                         "retiring batch %s: closing PR #%s failed: %s",
                         batch.id,
                         batch.pr_index,
                         e,
                     )
-        pr_module.delete_branch(
+        forge_for(project).delete_branch(
             project.pr_api_base, project.pr_repo, token, _batch_branch(batch.id)
         )
     except Exception as e:  # noqa: BLE001 — retiring must never sink the tick
@@ -465,10 +604,10 @@ def _bounce(
 
 def _flush(db: Session, project: Project, batch: TrainBatch, red_runs: int = 0) -> None:
     """Build the batch branch, push it, open the ONE pull request."""
-    from .runner import record_event
+    from .runner import record_event, start_conflict_round
 
     project_root = project.root
-    base = project.pr_base_branch or "main"
+    base = batch.target_branch or project.pr_base_branch or "main"
     members = json.loads(batch.story_ids or "[]")
     if not members:
         batch.state = TrainBatchState.RED
@@ -522,7 +661,11 @@ def _flush(db: Session, project: Project, batch: TrainBatch, red_runs: int = 0) 
                 files = _conflict_files(wt)
                 _abort_merge(wt)
                 conflicted.append(sid)
-                if story is not None:
+                # an automatic conflict round keeps the story in landing
+                # (out of this batch); no round left parks it as before
+                if story is not None and not start_conflict_round(
+                    db, story, files, list(landed)
+                ):
                     detail = (
                         f"land conflict (batch {batch.id}): "
                         + (", ".join(files) if files else "unknown files")
@@ -558,11 +701,11 @@ def _flush(db: Session, project: Project, batch: TrainBatch, red_runs: int = 0) 
         _remove_worktree(project_root, wt)
         return
 
-    token = pr_module.read_token(project.pr_token_file or "")
+    token = forge_errors.read_token(project.pr_token_file or "")
     pr_url: str | None = None
     pr_index: int | None = None
     try:
-        html_url, pr_index = pr_module.create_pull(
+        html_url, pr_index = forge_for(project).create_pull(
             base_url=project.pr_api_base,
             repo=project.pr_repo,
             token=token,
@@ -571,37 +714,37 @@ def _flush(db: Session, project: Project, batch: TrainBatch, red_runs: int = 0) 
             title=f"merge train {batch.id[:8]} ({len(landed)} stories)",
             body="Fubala merge train batch: " + ", ".join(landed),
         )
-        pr_url = pr_module.public_pr_url(
+        pr_url = forge_for(project).public_pr_url(
             html_url,
             api_base=project.pr_api_base,
             web_base=project.pr_web_base,
             repo=project.pr_repo,
             index=pr_index,
         )
-    except pr_module.PullRequestConflictError:
+    except forge_errors.PullRequestConflictError:
         # crash between the push and the PR create: adopt the one that exists
         try:
-            found = pr_module.find_open_pull(
+            found = forge_for(project).find_open_pull(
                 base_url=project.pr_api_base,
                 repo=project.pr_repo,
                 token=token,
                 head=branch,
             )
-        except pr_module.PullRequestError:
+        except forge_errors.PullRequestError:
             found = None
         if found is None:
             log.warning("train batch %s: existing PR not adoptable", batch.id)
             _remove_worktree(project_root, wt)
             return
         found_url, pr_index = found
-        pr_url = pr_module.public_pr_url(
+        pr_url = forge_for(project).public_pr_url(
             found_url,
             api_base=project.pr_api_base,
             web_base=project.pr_web_base,
             repo=project.pr_repo,
             index=pr_index,
         )
-    except pr_module.PullRequestError as e:
+    except forge_errors.PullRequestError as e:
         log.warning("train batch %s PR create failed: %s", batch.id, e)
         _remove_worktree(project_root, wt)
         return
@@ -610,6 +753,51 @@ def _flush(db: Session, project: Project, batch: TrainBatch, red_runs: int = 0) 
             _remove_worktree(project_root, wt)
         except Exception:  # noqa: BLE001 — cleanup must never fail the flush
             log.exception("batch worktree cleanup failed for %s", batch.id)
+
+    # safety net: a writer outside the lock may have added members after the
+    # snapshot; their commit is not in this branch, so they move to the next batch
+    db.refresh(batch)
+    extras = [
+        sid for sid in json.loads(batch.story_ids or "[]") if sid not in members
+    ]
+    if extras:
+        nxt = db.exec(
+            select(TrainBatch).where(
+                TrainBatch.project_id == project.id,
+                TrainBatch.state == TrainBatchState.FORMING,
+                TrainBatch.not_before == None,  # noqa: E711 — replacements are sealed
+                TrainBatch.target_branch.is_(None)
+                if batch.target_branch is None
+                else TrainBatch.target_branch == batch.target_branch,
+                TrainBatch.id != batch.id,
+            )
+        ).first()
+        if nxt is None:
+            nxt = TrainBatch(
+                project_id=project.id,
+                state=TrainBatchState.FORMING,
+                target_branch=batch.target_branch,
+            )
+            db.add(nxt)
+            db.flush()
+        nxt.story_ids = json.dumps(json.loads(nxt.story_ids or "[]") + extras)
+        db.add(nxt)
+        for sid in extras:
+            late = db.get(Story, sid)
+            if late is not None:
+                late.train_batch_id = nxt.id
+                db.add(late)
+            _record_note(
+                db,
+                sid,
+                {
+                    "merge_train": True,
+                    "train_batch_id": nxt.id,
+                    "moved_from": batch.id,
+                    "reason": f"joined batch {batch.id} after its branch was built; "
+                    f"moved to batch {nxt.id}",
+                },
+            )
 
     batch.state = TrainBatchState.OPEN
     batch.story_ids = json.dumps(landed)
@@ -686,14 +874,14 @@ def _refresh_head(project: Project, batch: TrainBatch) -> str | None:
     if not project.pr_api_base or not project.pr_repo:
         return batch.head_sha
     try:
-        token = pr_module.read_token(project.pr_token_file or "")
-        head = pr_module.branch_head(
+        token = forge_errors.read_token(project.pr_token_file or "")
+        head = forge_for(project).branch_head(
             project.pr_api_base,
             project.pr_repo,
             token,
             _batch_branch(batch.id),
         )
-    except pr_module.PullRequestError as e:
+    except forge_errors.PullRequestError as e:
         log.warning("batch %s head refresh failed: %s", batch.id, e)
         return batch.head_sha
     if head:
@@ -750,7 +938,7 @@ def _land_batch(db: Session, project: Project, batch: TrainBatch) -> None:
     from .runner import record_event
 
     project_root = project.root
-    base = project.pr_base_branch or "main"
+    base = batch.target_branch or project.pr_base_branch or "main"
     base_ref = f"origin/{base}"
     try:
         _fetch_origin(project_root)
@@ -834,7 +1022,13 @@ def _land_batch(db: Session, project: Project, batch: TrainBatch) -> None:
                 "pr_url": batch.pr_url,
             },
         )
+        resumed = unblock.resume_blocked_dependents(db, story)
+        promoted = promote.on_story_done(db, story)
         _publish_story(db, story)
+        promote.delete_branch(db, promoted)
+        if not batch.target_branch:
+            review_trigger.mark_dirty(story.project_id)
+        unblock.publish(resumed)
         # the branch is in main now — the worktree has no purpose left.
         # Discarded ONLY here: while the batch is open/red the member keeps
         # its worktree, so a bisect bounce leaves the coder something to
@@ -865,6 +1059,11 @@ def _split(
     if failed_tests is not None:
         batch.failed_tests = json.dumps(failed_tests)
     db.add(batch)
+    from .runner import record_event
+
+    for sid in members:
+        # wakes wait_for_events callers watching for a red train batch
+        record_event(db, sid, "train_red", {"batch_id": batch.id, "reason": failure[:200]})
     if len(members) < 2:
         # a 1-member batch is never split: the story goes back to its coder
         story = db.get(Story, members[0]) if members else None
@@ -912,6 +1111,7 @@ def _split(
             state=TrainBatchState.FORMING,
             story_ids=json.dumps(child_members),
             parent_batch_id=batch.id,
+            target_branch=batch.target_branch,
             not_before=train_now(),
             infra_retries=batch.infra_retries,
         )
@@ -951,7 +1151,7 @@ def _split(
 
 def _re_run(db: Session, project: Project, batch: TrainBatch, failure: str) -> None:
     """First confirmed red: one flake re-run, then judge the NEW head."""
-    token = pr_module.read_token(project.pr_token_file or "")
+    token = forge_errors.read_token(project.pr_token_file or "")
     # COMMIT the red count BEFORE firing update_branch: a crash in between
     # then resumes with red_runs=1 already stored, so the re-run is never
     # fired twice (idempotent across crashes, per the flake-path contract).
@@ -959,13 +1159,13 @@ def _re_run(db: Session, project: Project, batch: TrainBatch, failure: str) -> N
     db.add(batch)
     db.commit()
     try:
-        pr_module.update_branch(
+        forge_for(project).update_branch(
             base_url=project.pr_api_base,
             repo=project.pr_repo,
             token=token,
             index=int(batch.pr_index),
         )
-    except pr_module.PullRequestError as e:
+    except forge_errors.PullRequestError as e:
         log.warning("batch %s re-run failed: %s", batch.id, e)
         # update_branch could not fix the branch (main moved and the merge
         # conflicts): re-flush from current main, keeping the red count
@@ -979,6 +1179,7 @@ def _re_run(db: Session, project: Project, batch: TrainBatch, failure: str) -> N
             state=TrainBatchState.FORMING,
             story_ids=json.dumps(members),
             parent_batch_id=batch.parent_batch_id,
+            target_branch=batch.target_branch,
         )
         db.add(child)
         db.flush()
@@ -1068,6 +1269,7 @@ def _infra_retry(
         state=TrainBatchState.FORMING,
         story_ids=json.dumps(members),
         parent_batch_id=batch.parent_batch_id,
+        target_branch=batch.target_branch,
         red_runs=batch.red_runs,
         infra_retries=batch.infra_retries + 1,
         not_before=not_before,
@@ -1132,12 +1334,12 @@ def _judge(db: Session, project: Project, batch: TrainBatch) -> None:
         # crash between the push and the PR create: finish the flush
         _flush(db, project, batch, red_runs=batch.red_runs)
         return
-    token = pr_module.read_token(project.pr_token_file or "")
+    token = forge_errors.read_token(project.pr_token_file or "")
     try:
-        info = pr_module.get_pull(
+        info = forge_for(project).get_pull(
             project.pr_api_base, project.pr_repo, token, int(batch.pr_index)
         )
-    except pr_module.PullRequestError as e:
+    except forge_errors.PullRequestError as e:
         log.warning("batch %s poll failed: %s", batch.id, e)
         return
     head = _refresh_head(project, batch)
@@ -1171,10 +1373,10 @@ def _judge(db: Session, project: Project, batch: TrainBatch) -> None:
     if not head:
         return
     try:
-        status = pr_module.combined_status(
+        status = forge_for(project).combined_status(
             project.pr_api_base, project.pr_repo, token, str(head)
         )
-    except pr_module.PullRequestError as e:
+    except forge_errors.PullRequestError as e:
         log.warning("batch %s status read failed: %s", batch.id, e)
         return
     if status:
@@ -1186,13 +1388,13 @@ def _judge(db: Session, project: Project, batch: TrainBatch) -> None:
         db.commit()
         return
     try:
-        failure = pr_module.status_description(
+        failure = forge_for(project).status_description(
             project.pr_api_base, project.pr_repo, token, str(head)
         )
-    except pr_module.PullRequestError:
+    except forge_errors.PullRequestError:
         failure = None
     failure = (failure or "").strip() or "CI status failure"
-    logs = pr_module.failed_job_logs(
+    logs, run_id = forge_for(project).failed_job_logs_with_run(
         project.pr_api_base, project.pr_repo, token, str(head)
     )
     if logs is None:
@@ -1200,19 +1402,74 @@ def _judge(db: Session, project: Project, batch: TrainBatch) -> None:
             "merge train: cannot classify CI failure, job logs API unavailable"
         )
     else:
-        ids = _pytest_failures(logs)
-        if ids is not None:
+        kind = _classify_ci_failure(failure, logs)
+        if kind == "pytest":
             # a real red run: pytest already reran with --reruns 2
-            _split(db, project, batch, failure, failed_tests=ids, logs=logs)
+            _split(
+                db, project, batch, failure, failed_tests=_pytest_failures(logs), logs=logs
+            )
             return
-        if _INFRA_RE.search(f"{failure}\n{logs}"):
+        if kind == "infra":
             _infra_retry(db, project, batch, failure, logs)
+            return
+        if kind == "code":
+            lines = _code_failure_lines(logs)
+            run_url = (
+                f"{project.pr_api_base.rstrip('/')}/{project.pr_repo}/actions/runs/{run_id}"
+                if run_id is not None
+                else "CI"
+            )
+            code_failure = f"CI code failure in {run_url}: " + " | ".join(lines)
+            members = json.loads(batch.story_ids or "[]")
+            owner = (
+                _code_failure_member(db, project, members, lines)
+                if len(members) > 1
+                else None
+            )
+            if owner is not None:
+                _bounce_code_member(
+                    db, project, batch, owner, f"land failed: {code_failure}"
+                )
+            else:
+                _split(db, project, batch, code_failure, logs=logs)
             return
     if batch.red_runs == 0:
         _re_run(db, project, batch, failure)
     else:
         # second red on the stored head: bisect (or bounce a 1-member batch)
         _split(db, project, batch, failure)
+
+
+def retire_target_batches(db: Session, project: Project, target: str) -> list[str]:
+    """Retire the FORMING and OPEN batches of a prototype branch that is being
+    abandoned: batch RED, landing members SUPERSEDED, PR closed. Returns the
+    retired batch ids. MERGED batches are left alone."""
+    batches = db.exec(
+        select(TrainBatch).where(
+            TrainBatch.project_id == project.id,
+            TrainBatch.target_branch == target,
+            TrainBatch.state.in_((TrainBatchState.FORMING, TrainBatchState.OPEN)),
+        )
+    ).all()
+    for batch in batches:
+        batch.state = TrainBatchState.RED
+        db.add(batch)
+    db.commit()
+    for batch in batches:
+        for sid in json.loads(batch.story_ids or "[]"):
+            member = db.get(Story, sid)
+            if (
+                member is not None
+                and member.train_batch_id == batch.id
+                and member.status == StoryStatus.LANDING
+            ):
+                member.status = StoryStatus.SUPERSEDED
+                member.land_state = None
+                db.add(member)
+                db.add(StoryNote(story_id=sid, body="prototype abandoned", author="system"))
+        db.commit()
+        _retire(project, batch, "prototype abandoned", close=True)
+    return [b.id for b in batches]
 
 
 def unland(db: Session, project: Project, story: Story, by: str | None) -> None:
@@ -1410,6 +1667,69 @@ def train_tick(db: Session) -> None:
             log.exception("merge train tick failed for project %s", project.id)
 
 
+def _member_conflict_rounds(
+    db: Session, story_ids: list[str]
+) -> dict[str, list[dict[str, Any]]]:
+    """Per member, the automatic land-conflict rounds from the story's note
+    events (one query for the whole batch). Counted over the whole story, not
+    per batch. A finished round carries `outcome`/`park_reason`; older notes
+    are classified from their text. A round in progress comes from the newest
+    `conflict_round_pending` note while `land_state` says so."""
+    from .runner import CONFLICT_ROUND_PREFIX, MAX_CONFLICT_ROUNDS
+
+    out: dict[str, list[dict[str, Any]]] = {sid: [] for sid in story_ids}
+    if not story_ids:
+        return out
+    pending: dict[str, dict[str, Any]] = {}
+    events = db.exec(
+        select(StoryEvent)
+        .where(StoryEvent.story_id.in_(story_ids), StoryEvent.kind == "note")
+        .order_by(StoryEvent.id)
+    ).all()
+    for ev in events:
+        try:
+            data = json.loads(ev.data or "{}")
+        except ValueError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        if data.get("conflict_round") is True:
+            reason = str(data.get("reason") or "")
+            outcome = data.get("outcome")
+            park_reason = data.get("park_reason")
+            if outcome not in ("re-landing", "parked"):
+                outcome = "re-landing" if reason.endswith("-> re-landing") else "parked"
+                park_reason = reason.rsplit("-> ", 1)[-1] if outcome == "parked" else None
+            out[ev.story_id].append(
+                {
+                    "round": data.get("round"),
+                    "max_rounds": MAX_CONFLICT_ROUNDS,
+                    "files": list(data.get("files") or []),
+                    "landed_ids": list(data.get("landed_ids") or []),
+                    "mode": data.get("mode"),
+                    "outcome": outcome,
+                    "park_reason": park_reason,
+                }
+            )
+        elif data.get("conflict_round_pending"):
+            pending[ev.story_id] = data
+    for sid, data in pending.items():
+        story = db.get(Story, sid)
+        if story and (story.land_state or "").startswith(CONFLICT_ROUND_PREFIX):
+            out[sid].append(
+                {
+                    "round": data.get("conflict_round_pending"),
+                    "max_rounds": MAX_CONFLICT_ROUNDS,
+                    "files": list(data.get("files") or []),
+                    "landed_ids": list(data.get("landed_ids") or []),
+                    "mode": None,
+                    "outcome": "running",
+                    "park_reason": None,
+                }
+            )
+    return out
+
+
 def _batch_dict(
     db: Session,
     batch: TrainBatch,
@@ -1417,13 +1737,16 @@ def _batch_dict(
     with_contexts: bool = False,
 ) -> dict[str, Any]:
     members = []
-    for sid in json.loads(batch.story_ids or "[]"):
+    story_ids = json.loads(batch.story_ids or "[]")
+    rounds = _member_conflict_rounds(db, story_ids)
+    for sid in story_ids:
         story = db.get(Story, sid)
         members.append(
             {
                 "id": sid,
                 "title": (story.title if story else None),
                 "status": (story.status if story else None),
+                "conflict_rounds": rounds.get(sid, []),
             }
         )
     created = _as_utc(batch.created_at)
@@ -1459,13 +1782,13 @@ def _read_contexts(project: Project, batch: TrainBatch) -> dict[str, str] | None
     if not batch.head_sha or not project.pr_api_base or not project.pr_repo:
         return None
     try:
-        token = pr_module.read_token(project.pr_token_file or "")
-        statuses = pr_module.all_statuses(
+        token = forge_errors.read_token(project.pr_token_file or "")
+        statuses = forge_for(project).all_statuses(
             project.pr_api_base, project.pr_repo, token, str(batch.head_sha)
         )
-    except pr_module.PullRequestError:
+    except forge_errors.PullRequestError:
         return None
-    return pr_module.latest_context_states(statuses)
+    return latest_context_states(statuses)
 
 
 def train_report(
@@ -1590,17 +1913,17 @@ def rerun_batch(
         if batch.state != TrainBatchState.OPEN:
             raise TrainOpError(409, f"batch is {batch.state}, only an open batch can rerun")
         try:
-            token = pr_module.read_token(project.pr_token_file or "")
+            token = forge_errors.read_token(project.pr_token_file or "")
             head = _refresh_head(project, batch)
             run_id = (
-                pr_module.find_latest_workflow_run(base, repo, token, str(head))
+                forge_for(project).find_latest_workflow_run(base, repo, token, str(head))
                 if head
                 else None
             )
             if run_id is None:
                 raise TrainOpError(409, f"no workflow run found for head {head}")
-            pr_module.rerun_workflow_run(base, repo, token, run_id)
-        except pr_module.PullRequestError as e:
+            forge_for(project).rerun_workflow_run(base, repo, token, run_id)
+        except forge_errors.PullRequestError as e:
             raise TrainOpError(502, f"rerun failed: {e}") from e
         batch.ci_status = "pending"
         db.add(batch)
@@ -1674,6 +1997,7 @@ def bounce_member(
                 state=TrainBatchState.FORMING,
                 story_ids=json.dumps(rest),
                 parent_batch_id=batch.id,
+                target_branch=batch.target_branch,
                 not_before=train_now(),
                 infra_retries=batch.infra_retries,
                 red_runs=0,
@@ -1710,17 +2034,17 @@ def _ci_green(project: Project, batch: TrainBatch) -> str:
     must exist: the fallback is never weaker than the protection rule."""
     base, repo = _wired(project)
     try:
-        token = pr_module.read_token(project.pr_token_file or "")
+        token = forge_errors.read_token(project.pr_token_file or "")
         head = _refresh_head(project, batch)
         if not head:
             raise TrainOpError(409, "batch has no head sha")
-        states = pr_module.latest_context_states(
-            pr_module.all_statuses(base, repo, token, str(head))
+        states = latest_context_states(
+            forge_for(project).all_statuses(base, repo, token, str(head))
         )
-        required = pr_module.required_contexts(
-            base, repo, token, project.pr_base_branch or "main"
+        required = forge_for(project).required_contexts(
+            base, repo, token, batch.target_branch or project.pr_base_branch or "main"
         )
-    except pr_module.PullRequestError as e:
+    except forge_errors.PullRequestError as e:
         raise TrainOpError(502, f"cannot read CI status: {e}") from e
     if required:
         rule = "required checks: " + ", ".join(required)
@@ -1762,17 +2086,18 @@ def _merge_batch(
         rule = _ci_green(project, batch)
         db.add(batch)
         db.commit()
-        token = pr_module.read_token(project.pr_token_file or "")
+        token = forge_errors.read_token(project.pr_token_file or "")
         try:
             if not forced:
-                touched = pr_module.pull_files(base, repo, token, int(batch.pr_index))
-                if any(name.startswith(".gitea/") for name in touched):
+                touched = forge_for(project).pull_files(base, repo, token, int(batch.pr_index))
+                paths = forge_for(project).ci_paths()
+                if touches_ci_paths(touched, paths):
                     raise TrainOpError(
                         409,
-                        "batch touches .gitea/: CI changes are not landed here, "
-                        "use force-merge with a reason",
+                        f"batch touches {', '.join(paths)}: CI changes are not "
+                        "landed here, use force-merge with a reason",
                     )
-            pr_module.merge_pull(
+            forge_for(project).merge_pull(
                 base,
                 repo,
                 token,
@@ -1780,7 +2105,7 @@ def _merge_batch(
                 str(batch.head_sha),
                 force=forced,
             )
-        except pr_module.ProtectedFilesError as e:
+        except forge_errors.ProtectedFilesError as e:
             if not forced:
                 raise TrainOpError(502, f"merge failed: {e}") from e
             _note_members(
@@ -1800,7 +2125,7 @@ def _merge_batch(
                 "the PR token may not merge protected files: give it that right "
                 f"or merge by hand ({e})",
             ) from e
-        except pr_module.PullRequestError as e:
+        except forge_errors.PullRequestError as e:
             raise TrainOpError(502, f"merge failed: {e}") from e
         note: dict[str, Any] = {
             "by": by,
@@ -1827,6 +2152,6 @@ def land_batch_now(
 def force_merge_batch(
     db: Session, project: Project, batch_id: str, by: str, reason: str
 ) -> dict[str, Any]:
-    """Like land-now but skips the .gitea/ path refusal. Operator only: no
+    """Like land-now but skips the CI-paths refusal. Operator only: no
     code path in the pipeline calls this."""
     return _merge_batch(db, project, batch_id, by, force_reason=reason)

@@ -283,16 +283,23 @@ def kill_group(
             )
             _signal_group(pgid, signal.SIGKILL)
 
+    def _alive() -> bool:
+        # reap the dead leader first: without /proc a zombie still answers
+        # killpg(pgid, 0), so the loops would wait out the whole grace
+        if proc is not None:
+            proc.poll()
+        return group_alive(pgid)
+
     timer = threading.Timer(grace, escalate)
     timer.daemon = True
     timer.start()
     _signal_group(pgid, signal.SIGTERM)
 
-    dead = not group_alive(pgid)
+    dead = not _alive()
     if wait and not dead:
         deadline = time.monotonic() + grace
         while time.monotonic() < deadline:
-            if not group_alive(pgid):
+            if not _alive():
                 dead = True
                 break
             time.sleep(0.05)
@@ -301,10 +308,10 @@ def kill_group(
             _signal_group(pgid, signal.SIGKILL)
             deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline:
-                if not group_alive(pgid):
+                if not _alive():
                     break
                 time.sleep(0.05)
-        dead = not group_alive(pgid)
+        dead = not _alive()
     if dead:
         timer.cancel()
     if proc is not None:

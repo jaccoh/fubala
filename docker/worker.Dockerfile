@@ -5,8 +5,10 @@
 # backend/pyproject.toml's [tool.fubala] (backend/tests/test_worker_image_parity.py).
 # code-review-graph is installed on Python 3.12 (UV_PYTHON=3.12): tree-sitter has
 # no cp315 aarch64 wheel and this image has no C compiler to build it.
-ARG NODE_IMAGE=node:24.22.1-bookworm-slim
-ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.6
+ARG NODE_IMAGE=node:24.24.0-bookworm-slim
+# 0.13.15 is the first uv release that lists CPython 3.15.3 ("Add CPython 3.14.11 and
+# 3.15.3"): https://github.com/astral-sh/uv/releases/tag/0.13.15
+ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.15
 
 FROM ${UV_IMAGE} AS uv
 
@@ -24,12 +26,12 @@ RUN groupadd --gid 10003 fubala \
  && chown -R 10003:10003 /opt/uv-python /opt/claude-code /opt/uv-tools /home/fubala
 USER 10003
 ENV HOME=/home/fubala
-RUN uv python install 3.12 3.15 \
+RUN uv python install 3.12 3.14 3.15 3.15.3 \
  && UV_PYTHON=3.12 UV_TOOL_DIR=/opt/uv-tools UV_TOOL_BIN_DIR=/opt/uv-tools/bin uv tool install code-review-graph==2.3.9 \
  && npm_config_cache=/tmp/npm-build-cache npm install -g --prefix /opt/claude-code @anthropic-ai/claude-code@2.1.314 \
  && rm -rf /tmp/npm-build-cache
 USER root
-RUN ln -s "$(su -s /bin/sh fubala -c 'uv python find 3.12')" /usr/local/bin/python3 \
+RUN ln -s "$(su -s /bin/sh fubala -c 'uv python find 3.14')" /usr/local/bin/python3 \
  && ln -s /usr/local/bin/python3 /usr/local/bin/python
 # PostgreSQL server binaries + libpq for project verify suites (ems S4
 # ec696e73: tools/ephemeral_pg.sh runs initdb from /usr/lib/postgresql/*/bin).

@@ -13,7 +13,6 @@ from pathlib import Path
 import pytest
 
 from app import pods, procs, settings_store
-from app.agent_tools import ToolBox
 from app.runner import _run_verify_command
 
 SETTINGS = {
@@ -127,13 +126,56 @@ def spec(**kw):
     return pods.build_pod_spec(**{**args, **kw})
 
 
+def test_require_dev_node_keeps_only_the_dev_term():
+    s = spec(dev_node_label="example.org/dev", require_dev_node=True)["spec"]
+    terms = s["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"][
+        "nodeSelectorTerms"
+    ]
+    assert terms == [
+        {"matchExpressions": [{"key": "example.org/dev", "operator": "In", "values": ["true"]}]}
+    ]
+    assert "kubernetes.io/hostname" not in json.dumps(s)
+    assert s["tolerations"][0]["key"] == "example.org/dev"
+
+
+def test_cap0_pending_waits_with_heartbeats(monkeypatch):
+    monkeypatch.setenv("FUBALA_DEV_NODE_LABEL", "example.org/dev")
+
+    class Slow(FakeKube):
+        def __init__(self, clock):
+            super().__init__(phases=("Pending",))
+            self.clock = clock
+
+        def read_pod(self, name):
+            if self.clock.now >= 700:
+                self.phases = ["Running"]
+            return super().read_pod(name)
+
+    clock = Clock()
+    kube = Slow(clock)
+    lines: list[str] = []
+    ex = executor(kube, lines, clock, worker_fallback_parallel=0, worker_pending_limit_s=1800)
+    ex.prepare()
+    assert len(kube.created) == 1
+    beats = [ln for ln in lines if "Pending: waiting for the dev node" in ln]
+    assert len(beats) == 2
+    assert "(5 min)" in beats[0]
+    assert "kubernetes.io/hostname" not in json.dumps(kube.created[0])
+
+
+def test_pending_limit_helper():
+    assert pods.pending_limit({}) == 1800
+    assert pods.pending_limit({"worker_pending_limit_s": None}) == 1800
+    assert pods.pending_limit({"worker_pending_limit_s": 0}) == 0
+
+
 # Frozen from build_pod_spec before the homelab values became settings.
 FROZEN_HOUSEHOLD_SPEC = {
     "apiVersion": "v1",
     "kind": "Pod",
     "metadata": {
         "name": "p",
-        "labels": {"app.kubernetes.io/managed-by": "fubala", "fubala.hoeve.nu/story": "abc123"},
+        "labels": {"app.kubernetes.io/managed-by": "fubala", "fubala.example.org/story": "abc123"},
         "ownerReferences": [
             {
                 "apiVersion": "v1",
@@ -151,7 +193,7 @@ FROZEN_HOUSEHOLD_SPEC = {
         "enableServiceLinks": False,
         "activeDeadlineSeconds": 100,
         "tolerations": [
-            {"key": "hoeve.nu/dev", "operator": "Equal", "value": "true", "effect": "NoSchedule"}
+            {"key": "example.org/dev", "operator": "Equal", "value": "true", "effect": "NoSchedule"}
         ],
         "affinity": {
             "nodeAffinity": {
@@ -159,7 +201,7 @@ FROZEN_HOUSEHOLD_SPEC = {
                     "nodeSelectorTerms": [
                         {
                             "matchExpressions": [
-                                {"key": "hoeve.nu/dev", "operator": "In", "values": ["true"]}
+                                {"key": "example.org/dev", "operator": "In", "values": ["true"]}
                             ]
                         },
                         {
@@ -178,7 +220,7 @@ FROZEN_HOUSEHOLD_SPEC = {
                         "weight": 100,
                         "preference": {
                             "matchExpressions": [
-                                {"key": "hoeve.nu/dev", "operator": "In", "values": ["true"]}
+                                {"key": "example.org/dev", "operator": "In", "values": ["true"]}
                             ]
                         },
                     }
@@ -234,7 +276,7 @@ FROZEN_HOUSEHOLD_SPEC = {
 
 def test_household_env_reproduces_the_frozen_spec():
     # the household values come from the homelab2 deployment env
-    body = spec(story_label="fubala.hoeve.nu/story", dev_node_label="hoeve.nu/dev")
+    body = spec(story_label="fubala.example.org/story", dev_node_label="example.org/dev")
     assert body == FROZEN_HOUSEHOLD_SPEC
     assert json.dumps(body) == json.dumps(FROZEN_HOUSEHOLD_SPEC)
 
@@ -519,26 +561,6 @@ def test_sweep_pods_spares_running_and_live():
     assert pods.sweep_pods(set()) == ["old", "busy"]
 
 
-def test_toolbox_train_ci_does_not_cut_workers_on_a_dev_node(tmp_path, monkeypatch):
-    from app import train
-
-    monkeypatch.setattr(train, "train_ci_hold", lambda db: object())
-    from sqlmodel import create_engine
-
-    kube = FakeKube(node="dev1")
-    ex = executor(kube)
-    box = ToolBox(engine=create_engine("sqlite://"), project_root=str(tmp_path), executor=ex)
-    cmd, note = box._train_ci_adjust("pytest -n 4")
-    assert cmd == "pytest -n 4"
-    assert "pod on dev node, workers not cut" in note
-
-    local = FakeKube(node="stor01")
-    box = ToolBox(
-        engine=create_engine("sqlite://"), project_root=str(tmp_path),
-        executor=executor(local),
-    )  # fmt: skip
-    cmd, note = box._train_ci_adjust("pytest -n 4")
-    assert cmd == "pytest -n 1" and "1 worker" in note
 
 
 def test_startup_pod_sweep_runs_before_the_first_tick(tmp_path, monkeypatch):
@@ -844,6 +866,18 @@ def _fake_proc(root: Path, pid: int, comm: str, state: str, sid: int, cmdline: s
 
 
 def test_reap_script_spares_the_watchdog_heartbeat_and_zombies(tmp_path):
+    probe = tmp_path / "nul"
+    probe.write_bytes(b"a\0b\0")
+    out = subprocess.run(
+        ["sh", "-c", 'IFS= read -r ca < "$1"; printf %s "$ca"', "sh", str(probe)],
+        capture_output=True,
+        text=True,
+    ).stdout
+    if out != "ab":
+        pytest.skip(
+            "host sh read stops at NUL (bash 3.2 /bin/sh on macOS); "
+            "the pod's sh drops NULs as REAP_SCRIPT assumes"
+        )
     root = tmp_path / "proc"
     root.mkdir()
     (root / "uptime").write_text("1000.50 2000.00\n")

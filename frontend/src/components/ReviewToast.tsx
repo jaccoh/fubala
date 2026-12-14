@@ -3,11 +3,12 @@ import { useEffect, useState } from "react";
 interface ReviewToastProps {
   storyId: string;
   title: string;
+  proposed?: boolean;
   onDismiss: () => void;
   onClick: (storyId: string) => void;
 }
 
-export function ReviewToast({ storyId, title, onDismiss, onClick }: ReviewToastProps) {
+export function ReviewToast({ storyId, title, proposed, onDismiss, onClick }: ReviewToastProps) {
   const [visible, setVisible] = useState(true);
 
   useEffect(() => {
@@ -31,7 +32,9 @@ export function ReviewToast({ storyId, title, onDismiss, onClick }: ReviewToastP
 
       {/* Content */}
       <div className="min-w-0 flex-1">
-        <p className="text-xs font-semibold text-violet-100">Review needed</p>
+        <p className="text-xs font-semibold text-violet-100">
+          {proposed ? "Proposal filed" : "Review needed"}
+        </p>
         <p className="mt-0.5 truncate text-xs text-violet-200">{title}</p>
       </div>
 

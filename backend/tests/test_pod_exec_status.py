@@ -59,6 +59,6 @@ def test_headless_script_timeout_returns_124(tmp_path):
 
 
 def test_scripts_pin_setsid_wait():
-    for script in (pods._EXEC_OUTER, pods.HEADLESS_SCRIPT):
-        assert "exec setsid --wait sh -c" in script
-        assert "exec setsid sh" not in script
+    for script in (pods._EXEC_OUTER, pods._MUTATE_SCRIPT, pods.HEADLESS_SCRIPT):
+        assert "setsid --wait sh -c" in script
+        assert "setsid sh" not in script

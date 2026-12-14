@@ -1,0 +1,13 @@
+# <path-glob> <kind> [<line>]  # reason
+# No entry contains matched text.
+.gitea/workflows/* internal-domain  # runtime hosts; moving them to repo variables needs its own story
+.gitea/workflows/* hostname  # in-cluster service URLs used at runtime; a .gitea change never auto-lands
+.gitea/workflows/* email  # CI bot git identity set at runtime; a .gitea change never auto-lands
+backend/tests/test_delivery_push.py hostname  # tests the rewrite from in-cluster URLs to public URLs
+backend/tests/test_guardrails.py secret  # fake tokens, fixtures for the redaction guardrail tests
+backend/tests/test_postmerge_run.py secret  # fake token, fixture for redaction tests
+backend/tests/test_project_post_merge_out.py secret  # fake private-key header, fixture for redaction tests
+backend/tests/test_repo_secret_canary.py secret  # fake sentinel token, fixture for the canary test
+backend/tests/test_repos_model.py secret  # fake token, fixture for redaction tests
+backend/tests/test_schedules_pulls.py secret  # fake token, fixture for redaction tests
+backend/tests/test_stories.py secret  # fake provider key, fixture for message-redaction test

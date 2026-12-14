@@ -139,8 +139,8 @@ def ensure_exited(
 
     for sig in (signal.SIGTERM, signal.SIGKILL):
         for signal_it in (
-            lambda: os.killpg(pid, sig),  # primary: server runs in its own group
-            lambda: os.kill(pid, sig),  # fallback: pid may not lead its group
+            lambda sig=sig: os.killpg(pid, sig),  # primary: server runs in its own group
+            lambda sig=sig: os.kill(pid, sig),  # fallback: pid may not lead its group
         ):
             try:
                 signal_it()

@@ -3,9 +3,10 @@ in-cluster with a mounted ServiceAccount token)."""
 
 import os
 
+from fastapi.testclient import TestClient
+
 from app import pods
 from app.main import create_app
-from fastapi.testclient import TestClient
 
 
 def test_in_cluster_env_is_cleared_by_the_autouse_fixture():
