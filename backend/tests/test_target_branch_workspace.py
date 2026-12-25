@@ -252,6 +252,9 @@ def _run_spec(client, monkeypatch, pid, eid, seen, sid=None):
 
     engine = client.app.state.engine
     if sid is None:
+        # scheduler hard-off: the live scheduler (0.05 s poll) would pick up
+        # the IN_PROGRESS story and race this run on the same spec checkout
+        client.portal.call(client.app.state.story_runner.stop)
         with Session(engine) as db:
             story = Story(
                 title="s", project_id=pid, epic_id=eid, model="echo/dev",

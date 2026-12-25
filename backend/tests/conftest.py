@@ -1,8 +1,11 @@
+import glob
 import logging
 import os
+import shutil
 import subprocess
 import uuid
 from collections.abc import AsyncIterator
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -11,8 +14,9 @@ from sqlalchemy import create_engine, text
 from app import retention, settings_store
 from app.db import init_db, session_scope
 from app.main import create_app
-from app.models import Project
+from app.models import Project, StoryStatus
 from app.providers import Delta, Usage
+from app.routers import stories as stories_router
 from app.runner import StoryRunner
 
 # the shipped defaults, snapshotted before any fixture touches them
@@ -196,25 +200,45 @@ def _pg_admin_engine():
 def _postgres_schema_per_test(monkeypatch, _pg_admin_engine):
     """With FUBALA_TEST_DATABASE_URL set, every test gets its own schema and
     the app reaches it through FUBALA_DATABASE_URL (search_path in the URL).
-    Without it this does nothing and tests use tmp SQLite as before."""
+    Without it this does nothing and tests use tmp SQLite as before.
+
+    Yields `new_schema()`, which gives the test a further fresh schema partway
+    through (see `fresh_pg_schema`). All schemas are dropped at teardown, after
+    `_dispose_engines` has closed their connections (it is set up later, so it
+    is torn down earlier)."""
     if _pg_admin_engine is None:
-        yield
+        yield lambda: None
         return
     base = os.environ[TEST_PG_ENV]
-    schema = f"t_{uuid.uuid4().hex}"
-    with _pg_admin_engine.connect() as conn:
-        conn.execute(text(f'CREATE SCHEMA "{schema}"'))
-    sep = "&" if "?" in base else "?"
-    monkeypatch.setenv(
-        "FUBALA_DATABASE_URL", f"{base}{sep}options=-csearch_path%3D{schema}"
-    )
-    yield
-    try:
+    schemas: list[str] = []
+
+    def new_schema():
+        schema = f"t_{uuid.uuid4().hex}"
         with _pg_admin_engine.connect() as conn:
-            conn.execute(text("SET lock_timeout='5s'"))
-            conn.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
-    except Exception as exc:
-        _log.warning("could not drop schema %s: %s", schema, exc)
+            conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+        schemas.append(schema)
+        sep = "&" if "?" in base else "?"
+        monkeypatch.setenv(
+            "FUBALA_DATABASE_URL", f"{base}{sep}options=-csearch_path%3D{schema}"
+        )
+
+    new_schema()
+    yield new_schema
+    for schema in schemas:
+        try:
+            with _pg_admin_engine.connect() as conn:
+                conn.execute(text("SET lock_timeout='5s'"))
+                conn.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+        except Exception as exc:
+            _log.warning("could not drop schema %s: %s", schema, exc)
+
+
+@pytest.fixture
+def fresh_pg_schema(_postgres_schema_per_test):
+    """Call it before building each further app or DB in a test that treats
+    them as independent: on Postgres FUBALA_DATABASE_PATH isolates nothing, so
+    without it they all share the test's one schema. A no-op on SQLite."""
+    return _postgres_schema_per_test
 
 
 @pytest.fixture(autouse=True)
@@ -239,6 +263,78 @@ def _dispose_engines(monkeypatch, _pg_admin_engine):
     for engine in made:
         if engine is not _pg_admin_engine:
             engine.dispose()
+
+
+_EPHEMERAL_PG = Path(__file__).resolve().parents[1] / "tools" / "ephemeral_pg.sh"
+
+
+def _has_pg_binaries() -> bool:
+    bindirs = glob.glob("/usr/lib/postgresql/*/bin")
+    if shutil.which("pg_config"):
+        found = subprocess.run(["pg_config", "--bindir"], capture_output=True, text=True)
+        bindirs.append(found.stdout.strip())
+    return any(os.access(os.path.join(d, "initdb"), os.X_OK) for d in bindirs)
+
+
+@pytest.fixture(scope="session")
+def _memory_pg_server():
+    """FUBALA_TEST_DATABASE_URL, else a throwaway server for the session."""
+    url = os.environ.get(TEST_PG_ENV)
+    if url:
+        yield url
+        return
+    if os.geteuid() == 0:
+        pytest.skip("initdb refuses to run as root")
+    if not _has_pg_binaries():
+        pytest.skip("no Postgres binaries")
+    started = subprocess.run(
+        ["bash", str(_EPHEMERAL_PG), "start"], capture_output=True, text=True, timeout=120
+    )
+    if started.returncode != 0:
+        raise RuntimeError(f"ephemeral_pg.sh start failed: {started.stderr}")
+    datadir = started.stderr.strip().splitlines()[-1]
+    try:
+        yield started.stdout.strip().splitlines()[-1]
+    finally:
+        subprocess.run(["bash", str(_EPHEMERAL_PG), "stop", datadir], check=True, timeout=60)
+
+
+@pytest.fixture
+def memory_pg(monkeypatch, _memory_pg_server):
+    """A fresh Postgres schema for one test, reached through FUBALA_DATABASE_URL."""
+    base = _memory_pg_server
+    admin = create_engine(
+        base.replace("postgresql://", "postgresql+psycopg://", 1), isolation_level="AUTOCOMMIT"
+    )
+    schema = f"m_{uuid.uuid4().hex}"
+    with admin.connect() as conn:
+        conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+    sep = "&" if "?" in base else "?"
+    monkeypatch.setenv("FUBALA_DATABASE_URL", f"{base}{sep}options=-csearch_path%3D{schema}")
+    yield
+    try:
+        with admin.connect() as conn:
+            conn.execute(text("SET lock_timeout='5s'"))
+            conn.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+    except Exception as exc:
+        _log.warning("could not drop schema %s: %s", schema, exc)
+
+
+def pytest_terminal_summary(terminalreporter):
+    """One line that shows whether the memory tests really ran on Postgres."""
+    counts = {
+        outcome: sum(
+            1
+            for report in terminalreporter.stats.get(outcome, [])
+            if report.nodeid.startswith("tests/test_memory.py::")
+        )
+        for outcome in ("passed", "failed", "error", "skipped")
+    }
+    if any(counts.values()):
+        terminalreporter.write_line(
+            f"test_memory.py on Postgres: {counts['passed']} passed, "
+            f"{counts['failed'] + counts['error']} failed, {counts['skipped']} skipped"
+        )
 
 
 class FakeGateway:
@@ -385,6 +481,20 @@ def env(tmp_path):
         pid = project.id
     runner = StoryRunner(engine, gateway=None, registry=None)  # type: ignore[arg-type]
     return runner, engine, root, pid
+
+
+@pytest.fixture
+def land_calls(monkeypatch):
+    calls: list[tuple] = []
+
+    def fake_land(engine, tasks, db, story, prev, by, **kw):
+        calls.append((story.id, prev, by))
+        story.status = StoryStatus.DONE
+        db.add(story)
+        db.commit()
+
+    monkeypatch.setattr(stories_router, "_land_executed_story", fake_land)
+    return calls
 
 
 @pytest.fixture

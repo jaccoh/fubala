@@ -133,7 +133,7 @@ DEFAULTS: dict[str, Any] = {
     # "" runs the phase on the story's own model; an effort of "" sends no
     # --effort flag. Effort is only ever sent to claude_code providers.
     # review_* cover both the AI review and the code review (one reviewer path).
-    "spec_model": "claude-max/claude-opus-5-5",
+    "spec_model": "claude-max/claude-opus-5-6",
     "review_model": "",
     "spec_effort": "high",
     "code_effort": "medium",
@@ -220,6 +220,17 @@ def _with_aliases(merged: dict[str, Any]) -> dict[str, Any]:
     return {**merged, **{old: merged[new] for old, new in DEPRECATED_ALIASES.items()}}
 
 
+def _remember_worker_image(engine: Engine, settings: dict[str, Any]) -> None:
+    """Keep the last seen worker_image on the engine, for probes (no DB)."""
+    engine.worker_image = str(settings.get("worker_image") or "").strip()
+
+
+def cached_worker_image(engine: Engine) -> str:
+    """The worker_image of the last load or save on this engine, or "" when
+    nothing has been loaded yet. Reads memory only."""
+    return getattr(engine, "worker_image", "")
+
+
 def load_settings(engine: Engine) -> dict[str, Any]:
     with Session(engine) as db:
         row = db.get(AppSetting, SETTINGS_KEY)
@@ -228,6 +239,7 @@ def load_settings(engine: Engine) -> dict[str, Any]:
         if old in stored and new not in stored:
             stored[new] = stored[old]
     merged = {**DEFAULTS, **{k: v for k, v in stored.items() if k in DEFAULTS}}
+    _remember_worker_image(engine, merged)
     return _with_aliases(merged)
 
 
@@ -247,6 +259,7 @@ def save_settings(engine: Engine, partial: dict[str, Any]) -> dict[str, Any]:
         row.value = json.dumps(merged)
         db.add(row)
         db.commit()
+    _remember_worker_image(engine, merged)
     return _with_aliases(merged)
 
 

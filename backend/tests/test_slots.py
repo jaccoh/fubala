@@ -390,8 +390,10 @@ def test_slot_helpers_pass_project_inputs_to_acquire(tmp_path, monkeypatch, whic
 
     asyncio.run(scenario())
     assert seen == [
-        (with_project, {"project_id": pid, "weight": 3, "max_slots": 2, "urgent": True}),
-        (without, {"project_id": None, "weight": 1, "max_slots": None, "urgent": False}),
+        (with_project, {"project_id": pid, "weight": 3, "max_slots": 2, "urgent": True,
+                        "waited_s": 0}),
+        (without, {"project_id": None, "weight": 1, "max_slots": None, "urgent": False,
+                   "waited_s": 0}),
     ]
 
 
@@ -727,6 +729,118 @@ def test_a_verify_that_raises_or_is_cancelled_frees_the_only_test_slot(
     asyncio.run(scenario())
 
 
+# ---- bounded waiting --------------------------------------------------------
+
+
+class PoolClock:
+    now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@pytest.mark.parametrize(
+    ("waited", "first"),
+    [(runner_mod.SLOT_WAIT_LIMIT_S, "normal"), (runner_mod.SLOT_WAIT_LIMIT_S - 1, "u0")],
+    ids=["past-the-limit", "below-the-limit"],
+)
+def test_a_normal_waiter_goes_before_newer_urgent_ones_only_past_the_limit(waited, first):
+    async def scenario() -> None:
+        sig, clock, granted = Signal(), PoolClock(), []
+        pool = SlotPool("test", 1, sig.poke, clock=clock)
+        await pool.acquire("holder")
+        tasks = [await _queue(pool, sig, "normal", granted)]
+        tasks.append(await _queue(pool, sig, "u0", granted, urgent=True))
+        clock.now = waited
+        holder = "holder"
+        for i in range(1, 4):  # the urgent supply never runs dry
+            tasks.append(await _queue(pool, sig, f"u{i}", granted, urgent=True))
+            done = len(granted)
+            pool.release(holder)
+            await sig.until(lambda done=done: len(granted) > done)
+            holder = granted[-1]
+        assert granted[0] == first
+        assert ("normal" in granted) == (first == "normal")
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_an_aged_waiter_at_max_slots_is_skipped():
+    async def scenario() -> None:
+        sig, clock, granted = Signal(), PoolClock(), []
+        pool = SlotPool("test", 2, sig.poke, clock=clock)
+        await pool.acquire("p1", project_id="p")
+        await pool.acquire("holder", project_id="q")
+        capped = await _queue(pool, sig, "capped", granted, project_id="p", max_slots=1)
+        clock.now = runner_mod.SLOT_WAIT_LIMIT_S
+        later = await _queue(pool, sig, "later", granted, project_id="q", urgent=True)
+        pool.release("holder")
+        await asyncio.wait_for(later, WAIT)
+        assert granted == ["later"] and pool.waiting() == ["capped"]
+        assert [sid for sid, _ in pool.take_long_waits()] == ["capped"]
+        capped.cancel()
+        await asyncio.gather(capped, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("replaced", [True, False], ids=["new-pod", "same-pod"])
+def test_a_replaced_pod_starts_a_fresh_session_with_the_test_result(
+    tmp_path, monkeypatch, replaced
+):
+    runner = make_runner(
+        tmp_path, SlotGateway(), **coder_settings(tmp_path, verify_command="true")
+    )
+    a = add_story(
+        runner, "headless", StoryStatus.EXECUTING, spec=MINIMAL_SPEC, execution="headless"
+    )
+    segments: list[tuple[str, tuple[str, str] | None]] = []
+
+    class StubPod:
+        is_pod = True
+        mode = "pod"
+        disabled = False
+        pod_name = None
+        settings: dict = {}
+
+        def run_headless(self, prompt, config, on_event, *, workspace, resume=None, **kw):
+            self.pod_name = self.pod_name or "pod-1"
+            segments.append((prompt, resume))
+            (Path(workspace) / "feature.py").write_text("x = 1\n")
+            return headless_exec.HeadlessOutcome(
+                outcome="run_tests" if len(segments) == 1 else "ok",
+                num_turns=1, duration_ms=1, session_id="sid", config_dir="/work/.claude/1",
+            )
+
+        def close(self) -> None:
+            pass
+
+    stub = StubPod()
+
+    def verify(*args, **kw):
+        if replaced:
+            stub.pod_name = "pod-2"
+        return 0, "1 passed in 0.01s\n"
+
+    monkeypatch.setattr(runner, "_make_executor", lambda story_id, loop: stub)
+    monkeypatch.setattr(runner_mod, "_run_verify_command", verify)
+
+    async def scenario() -> None:
+        launch_coders(runner, [a])
+        await drain(runner)
+
+    asyncio.run(scenario())
+    (first, _), (second, resume) = segments[:2]
+    assert "=== TEST RESULT ===" in second
+    if replaced:
+        assert resume is None and second.startswith(first)
+    else:
+        assert resume == ("sid", "/work/.claude/1") and first not in second
+
+
 # ---- coder rounds: pump and headless ---------------------------------------
 
 
@@ -958,6 +1072,56 @@ def test_a_fourth_suite_request_ends_the_round_as_ok_and_cuts_are_logged(
     assert sum("targeted test run cut at" in t for t in logs) == 4
     assert not (tmp_path / "kept").exists()
     assert status_of(runner, a) != StoryStatus.EXECUTING
+
+
+@pytest.mark.parametrize(
+    ("enabled", "builds_ok"),
+    [
+        ([True], [True, False]),
+        ([True], [False, True]),
+        ([False, True], [True]),
+    ],
+    ids=["build-then-fails", "build-fails-then-works", "setting-turned-on"],
+)
+def test_a_resumed_session_keeps_its_mcp_config(tmp_path, monkeypatch, enabled, builds_ok):
+    """`enabled` and `builds_ok` give the value for the first segment, then
+    for every later one."""
+    runner = make_runner(
+        tmp_path, SlotGateway(), **coder_settings(tmp_path, verify_command="true")
+    )
+    a = add_story(
+        runner, "headless", StoryStatus.EXECUTING, spec=MINIMAL_SPEC, execution="headless"
+    )
+    seen: list[str | None] = []
+
+    def build(worktree, out_dir):
+        return out_dir if builds_ok[min(len(seen), len(builds_ok) - 1)] else None
+
+    def fake_code_stage(*, story_id, worktree, prompt, config, on_event, **resume):
+        seen.append(config.mcp_config)  # the value now: the object is mutable
+        (Path(worktree) / "feature.py").write_text("x = 1\n")
+        return headless_exec.HeadlessOutcome(
+            outcome="run_tests", num_turns=1, duration_ms=1, session_id="sid",
+            config_dir=str(tmp_path / "kept"),
+        )
+
+    monkeypatch.setattr(
+        runner,
+        "_code_graph_project",
+        lambda story_id: (None, enabled[min(len(seen), len(enabled) - 1)]),
+    )
+    monkeypatch.setattr(runner_mod.code_graph, "build", build)
+    monkeypatch.setattr(headless_exec, "run_code_stage", fake_code_stage)
+    monkeypatch.setattr(runner_mod, "_run_verify_command", lambda *a, **kw: (0, "1 passed\n"))
+    (tmp_path / "kept").mkdir()
+
+    async def scenario() -> None:
+        launch_coders(runner, [a])
+        await drain(runner)
+
+    asyncio.run(scenario())
+    assert len(seen) == 4 and seen == [seen[0]] * 4
+    assert (seen[0] is not None) == (enabled[0] and builds_ok[0])
 
 
 # ---- worker pods only inside a slot ----------------------------------------
@@ -1198,3 +1362,65 @@ def test_one_tick_gives_the_first_model_slot_to_an_urgent_story(tmp_path, monkey
         await drain(runner)
 
     asyncio.run(scenario())
+
+
+# ---- the start wait brought into the model slot queue ------------------------
+
+
+@pytest.mark.parametrize(
+    ("waited", "first"),
+    [(runner_mod.SLOT_WAIT_LIMIT_S, "normal"), (runner_mod.SLOT_WAIT_LIMIT_S - 1, "urgent")],
+    ids=["past-the-limit", "below-the-limit"],
+)
+def test_the_start_wait_counts_towards_the_slot_limit(waited, first):
+    async def scenario() -> None:
+        sig, clock, granted = Signal(), PoolClock(), []
+        pool = SlotPool("model", 1, sig.poke, clock=clock)
+        await pool.acquire("holder")
+        tasks = [
+            await _queue(pool, sig, "urgent", granted, urgent=True),
+            await _queue(pool, sig, "normal", granted, waited_s=waited),
+        ]
+        pool.release("holder")
+        await sig.until(lambda: granted)
+        assert granted == [first]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_the_longest_start_wait_goes_first_and_is_noted_by_queue_time():
+    async def scenario() -> None:
+        sig, clock, granted = Signal(), PoolClock(), []
+        pool = SlotPool("model", 1, sig.poke, clock=clock)
+        await pool.acquire("holder")
+        limit = runner_mod.SLOT_WAIT_LIMIT_S
+        newer = await _queue(pool, sig, "newer", granted, waited_s=limit + 1)
+        older = await _queue(pool, sig, "older", granted, waited_s=limit + 2)
+        assert pool.take_long_waits() == []  # nothing has queued that long here
+        pool.release("holder")
+        await asyncio.wait_for(older, WAIT)
+        assert granted == ["older"]
+        newer.cancel()
+        await asyncio.gather(newer, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_a_spec_run_without_a_gate_clears_the_start_clock(tmp_path):
+    runner = make_runner(tmp_path, SlotGateway())
+    since = runner_mod.utcnow() - timedelta(seconds=runner_mod.SLOT_WAIT_LIMIT_S + 1)
+    sid = add_story(runner, "s", StoryStatus.QUEUED, startable_since=since)
+    assert runner._slot_inputs(sid)["waited_s"] > runner_mod.SLOT_WAIT_LIMIT_S
+
+    async def scenario() -> None:
+        runner._next_proc_sweep = float("inf")
+        await runner._tick(1)
+        await drain(runner)
+
+    asyncio.run(scenario())
+    with Session(runner.engine) as db:
+        story = db.get(Story, sid)
+        assert story.status == StoryStatus.HUMAN_REVIEW and story.startable_since is None

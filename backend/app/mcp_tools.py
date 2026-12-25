@@ -264,6 +264,8 @@ def _verify_block(verify: dict, *, external: bool = False) -> str:
             f"- result: {verdict} (exit_code {verify.get('exit_code')})"
             f", fix rounds: {max(attempts - 1, 0)}"
         )
+    if verify.get("reused"):
+        lines.append(f"- reused: in-round suite of {verify.get('ran_at')}")
     counts = verify.get("counts")
     if isinstance(counts, dict) and counts.get("totals") is not None:
         t = counts["totals"]
@@ -284,6 +286,11 @@ def _verify_block(verify: dict, *, external: bool = False) -> str:
     baseline = verify.get("baseline")
     if isinstance(baseline, dict) and baseline.get("flag"):
         lines.append(f"- baseline flag: {baseline['flag']}")
+    if failed := verify.get("failed_tests"):
+        lines.append("- failed tests:")
+        lines.extend(f"  - {i}" for i in failed)
+        if omitted := verify.get("failed_tests_omitted"):
+            lines.append(f"  - ... and {omitted} more")
     output = (verify.get("output") or "").rstrip()
     if output:
         lines.append("- output (last 60 lines):")
@@ -851,6 +858,8 @@ def _compact_text(story: dict) -> str:
                 f"{verify.get('passed_count')} · failed {verify.get('failed_count')}"
                 f" · skipped {verify.get('skipped_count')}"
             ]
+            if verify.get("reused"):
+                lines.append(f"reused: in-round suite of {verify.get('ran_at')}")
             if verify.get("output_tail"):
                 lines.append("output (last 30 lines):")
                 lines.append(verify["output_tail"])
@@ -1873,6 +1882,8 @@ def _train_batch_lines(b: dict) -> str:
         f", red_runs {b.get('red_runs')}, infra_retries {b.get('infra_retries')}"
         f", age {b.get('age_s')}s"
     )
+    if b.get("error"):
+        line += f", error {_short(b['error'], 300)}"
     lines = [line]
     for m in b["members"]:
         if m.get("conflict_rounds"):
@@ -2028,6 +2039,7 @@ async def create_epic(
     out_of_scope: str | None = None,
     done_criterion: str | None = None,
     target_branch: str | None = None,
+    verify_command: str | None = None,
     projects: list[str] | None = None,
     asked_by: str | None = None,
     asked_at: str | None = None,
@@ -2048,6 +2060,7 @@ async def create_epic(
         out_of_scope=out_of_scope,
         done_criterion=done_criterion,
         target_branch=target_branch,
+        verify_command=verify_command,
         projects=projects,
         asked_by=asked_by,
         asked_at=asked_at,
@@ -2069,6 +2082,7 @@ async def update_epic(
     out_of_scope: str | None = None,
     done_criterion: str | None = None,
     target_branch: str | None = None,
+    verify_command: str | None = None,
     projects: list[str] | None = None,
     asked_by: str | None = None,
     asked_at: str | None = None,
@@ -2084,7 +2098,10 @@ async def update_epic(
     epic is human-only (403): file a proposal instead (create_story with
     proposal_grows, proposal_why, proposal_unlocks). target_branch is a
     "proto/..." name; it is locked (409) once a story of the epic has started.
-    Clearing it needs the REST API (explicit null)."""
+    Clearing it needs the REST API (explicit null). verify_command is a shell
+    command that replaces the project verify command for stories of a prototype
+    epic (one with a target_branch); "" clears it. Promote stories and stories
+    targeting main keep the project command."""
     body = _drop_none(
         title=title,
         description=description,
@@ -2094,6 +2111,7 @@ async def update_epic(
         out_of_scope=out_of_scope,
         done_criterion=done_criterion,
         target_branch=target_branch,
+        verify_command=verify_command,
         projects=projects,
         asked_by=asked_by,
         asked_at=asked_at,
@@ -2892,6 +2910,152 @@ async def get_workspace_brief(raw: bool = False) -> str:
     return "\n\n".join(parts)
 
 
+# ---- memory ------------------------------------------------------------------
+
+
+def _fact_line(f: dict) -> str:
+    source = f["source"]
+    said = " ".join(
+        str(part)
+        for part in (source["type"], source.get("id"), source.get("date"))
+        if part
+    )
+    if source.get("quote"):
+        said += f': "{source["quote"]}"'
+    return (
+        f"- {f['id']} [{f['state']}] {f['kind']}/{f['scope']}: {f['text']}"
+        + (f" (why: {f['why']})" if f.get("why") else "")
+        + f"\n  source: {said}; trust {f['trust']};"
+        f" confirmed {f['confirmed_at']}; age {f['age_days']}d"
+    )
+
+
+def _history_text(f: dict) -> str:
+    lines = [_fact_line(f), "history:"]
+    for h in f["history"]:
+        lines.append(
+            f"- {h['at']} {h['action']} by {h['by']} ({h['role']}) -> {h['after']['state']}"
+            + (f": {h['reason']}" if h.get("reason") else "")
+        )
+    return "\n".join(lines)
+
+
+@_tool
+async def remember_fact(
+    by: str,
+    kind: str,
+    scope: str,
+    text: str,
+    source_type: str,
+    source_id: str | None = None,
+    source_quote: str | None = None,
+    source_date: str | None = None,
+    project: str | None = None,
+    epic: str | None = None,
+    why: str | None = None,
+    words: str | None = None,
+    tags: list[str] | None = None,
+    trust: str | None = None,
+    valid_from: str | None = None,
+    carried_by: str | None = None,
+    relation: str | None = None,
+    raw: bool = False,
+) -> str:
+    """Record a fact in the shared memory (Postgres only). kind: owner_rule |
+    decision | fact | lesson | open_point. scope: general | project (pass
+    `project`) | epic (pass `epic`). text is English, at most 400 characters;
+    words holds Dutch and English search words. An owner_rule needs
+    source_quote and source_date (YYYY-MM-DD) and a human or coordinator as
+    `by`; other agents' facts are stored as candidate. trust: owner |
+    coordinator | pipeline | outside. A 409 lists similar facts in the same
+    scope: repeat the call with relation "same" (renews the most similar one),
+    "addition" (stores a new fact) or "replaces:<id>" (the old one becomes
+    replaced). Equal text only renews the existing fact. Never put secrets in
+    any field."""
+    body = _drop_none(
+        by=by,
+        kind=kind,
+        scope=scope,
+        text=text,
+        project=project,
+        epic=epic,
+        why=why,
+        words=words,
+        tags=tags,
+        trust=trust,
+        valid_from=valid_from,
+        carried_by=carried_by,
+        relation=relation,
+    )
+    body["source"] = _drop_none(
+        type=source_type, id=source_id, quote=source_quote, date=source_date
+    )
+    data, err = await _call("POST", "/memory/facts", body, "remember failed")
+    return err or _out(raw, data, lambda d: f"{d['result']}\n{_fact_line(d)}")
+
+
+@_tool
+async def get_fact(fact_id: str, raw: bool = False) -> str:
+    """One memory fact by id (m-...), with its history, oldest first."""
+    path = f"/memory/facts/{quote(fact_id, safe='')}"
+    data, err = await _call("GET", path, None, "get fact failed")
+    return err or _out(raw, data, _history_text)
+
+
+@_tool
+async def set_fact_state(
+    fact_id: str,
+    action: str,
+    by: str,
+    reason: str,
+    owner_quote: str | None = None,
+    owner_date: str | None = None,
+    raw: bool = False,
+) -> str:
+    """Change a memory fact's state. action: accept (candidate to current),
+    confirm (current or doubtful; renews confirmed_at), doubt (current to
+    doubtful), retire, restore. Needs a human or a coordinator as `by`, except
+    that any agent may retire a candidate. Retiring or restoring an owner_rule
+    needs owner_quote and owner_date (YYYY-MM-DD)."""
+    body = _drop_none(
+        action=action, by=by, reason=reason, quote=owner_quote, date=owner_date
+    )
+    path = f"/memory/facts/{quote(fact_id, safe='')}/state"
+    data, err = await _call("POST", path, body, "set fact state failed")
+    return err or _out(raw, data, _fact_line)
+
+
+@_tool
+async def search_memory(
+    phrasings: list[str],
+    scope: str | None = None,
+    project: str | None = None,
+    epic: str | None = None,
+    kinds: list[str] | None = None,
+    since: str | None = None,
+    limit: int | None = None,
+    raw: bool = False,
+) -> str:
+    """Search the shared memory (Postgres only). Pass 1 to 6 phrasings of at
+    most 200 characters, both in Dutch and in English. Filters only narrow:
+    scope, project, epic, kinds, since (updated since, ISO time). limit:
+    default 20, at most 50. Current facts come first, then doubtful, candidate,
+    and replaced or retired ones. "not known" means nothing matched."""
+    body = _drop_none(
+        phrasings=phrasings,
+        scope=scope,
+        project=project,
+        epic=epic,
+        kinds=kinds,
+        since=since,
+        limit=limit,
+    )
+    data, err = await _call("POST", "/memory/search", body, "search failed")
+    return err or _out(
+        raw, data, lambda d: "\n".join(map(_fact_line, d["hits"])) or d["answer"]
+    )
+
+
 # ---- working rules -----------------------------------------------------------
 
 INSTRUCTIONS_PATH = Path(__file__).resolve().parents[2] / "docs" / "mcp-instructions.md"
@@ -3063,6 +3227,11 @@ _HUMAN_TOKENS = (
 )
 
 ROUTE_TOOLS: dict[str, str] = {
+    # memory
+    "POST /api/v1/memory/facts": "remember_fact",
+    "GET /api/v1/memory/facts/{fact_id}": "get_fact",
+    "POST /api/v1/memory/facts/{fact_id}/state": "set_fact_state",
+    "POST /api/v1/memory/search": "search_memory",
     # stories
     "POST /api/v1/stories": "create_story",
     "POST /api/v1/stories/tasks": "create_task",

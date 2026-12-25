@@ -35,6 +35,15 @@ describe("epic api", () => {
     expect(lastCall().body).toMatchObject({ target_branch: "proto/a" });
   });
 
+  it("store patchEpicVerifyCommand sends a trimmed verify_command, empty clears", async () => {
+    useStore.setState({ refreshEpics: async () => {} });
+    await useStore.getState().patchEpicVerifyCommand("e1", "  make test-fast ");
+    expect(lastCall()).toMatchObject({ method: "PATCH", body: { verify_command: "make test-fast" } });
+    fetchMock.mockClear();
+    await useStore.getState().patchEpicVerifyCommand("e1", " ");
+    expect(lastCall().body).toEqual({ verify_command: "" });
+  });
+
   it("sync, promote and abandon POST to their routes", async () => {
     await api.syncEpicMain("e1");
     expect(lastCall()).toMatchObject({ url: "/api/v1/epics/e1/sync-main", method: "POST" });

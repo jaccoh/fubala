@@ -24,6 +24,7 @@ from app.providers import Delta
 from app.registry import UnknownModelError
 from app.routers import stories as stories_router
 from app.runner import (
+    CONFLICT_REVIEW_MAX_DIFF_CHARS,
     CONFLICT_REVIEW_MAX_OUTPUT_TOKENS,
     MAX_CONFLICT_ROUNDS,
     StoryRunner,
@@ -132,20 +133,6 @@ class Env:
 
     def run(self) -> None:
         asyncio.run(self.runner._conflict_round(self.sid))
-
-
-@pytest.fixture
-def land_calls(monkeypatch):
-    calls: list[tuple] = []
-
-    def fake_land(engine, tasks, db, story, prev, by, **kw):
-        calls.append((story.id, prev, by))
-        story.status = StoryStatus.DONE
-        db.add(story)
-        db.commit()
-
-    monkeypatch.setattr(stories_router, "_land_executed_story", fake_land)
-    return calls
 
 
 def stub_coder(monkeypatch, env: Env, resolved: dict[str, str], prompts: list[str]):
@@ -1072,3 +1059,204 @@ def test_round_lands_after_a_green_post_merge_run_clears_the_pause(
 
     assert land_calls == [(env.sid, StoryStatus.LANDING, "auto (conflict round)")]
     assert env.story().status == StoryStatus.DONE
+
+
+def _scope_env(tmp_path, monkeypatch, path: str, prior: dict | None = None):
+    """An add/add conflict on `path`, resolved by the coder stub; returns the
+    env and the list of commands the fake verify runner receives."""
+    env = Env(tmp_path)
+    env.main_commit("b.txt", "b2\n")
+    (env.wt / path).parent.mkdir(parents=True, exist_ok=True)
+    (env.wt / path).write_text("story\n")
+    workspaces.commit(str(env.repo), env.sid, f"story {env.sid}: more")
+    (env.repo / path).parent.mkdir(parents=True, exist_ok=True)
+    env.main_commit(path, "main\n")
+    with Session(env.engine) as db:
+        project = db.exec(select(Project)).one()
+        project.test_command = "pytest -q"
+        story = db.get(Story, env.sid)
+        story.verify_result = json.dumps(prior if prior is not None else {"passed": True})
+        db.add(project)
+        db.add(story)
+        db.commit()
+    stub_coder(monkeypatch, env, {path: "both\n"}, [])
+    assert env.conflict([path])
+    return env
+
+
+def _fake_slot(monkeypatch, rcs: list[int]) -> list[str]:
+    from contextlib import asynccontextmanager
+
+    commands: list[str] = []
+
+    @asynccontextmanager
+    async def slot(self, story_id):
+        yield
+
+    def fake_verify(wt, command, timeout, *rest):
+        commands.append(command)
+        return rcs[min(len(commands), len(rcs)) - 1], "out"
+
+    monkeypatch.setattr(StoryRunner, "_test_slot", slot)
+    monkeypatch.setattr(runner_module, "_run_verify_command", fake_verify)
+    return commands
+
+
+def test_test_only_conflict_verifies_just_the_touched_tests(tmp_path, monkeypatch, land_calls):
+    env = _scope_env(tmp_path, monkeypatch, "tests/test_a.py")
+    commands = _fake_slot(monkeypatch, [0])
+    env.run()
+    assert commands == ["pytest -q tests/test_a.py"]
+    assert len(land_calls) == 1
+    result = json.loads(env.story().verify_result)
+    assert result["scope"] == "touched"
+    assert result["tests"] == ["tests/test_a.py"]
+    assert result["command"] == "pytest -q tests/test_a.py"
+    assert result["attempts"] == 1
+
+
+def test_source_conflict_verifies_the_full_suite(tmp_path, monkeypatch, land_calls):
+    env = _scope_env(tmp_path, monkeypatch, "src/mod.py")
+    commands = _fake_slot(monkeypatch, [0])
+    env.run()
+    assert commands == ["true"]
+    assert len(land_calls) == 1
+    result = json.loads(env.story().verify_result)
+    assert result["scope"] == "full"
+    assert "tests" not in result
+
+
+def test_test_only_conflict_without_a_green_prior_run_is_full(tmp_path, monkeypatch, land_calls):
+    env = _scope_env(tmp_path, monkeypatch, "tests/test_a.py", prior={"passed": False})
+    commands = _fake_slot(monkeypatch, [0])
+    env.run()
+    assert commands == ["true"]
+
+
+def test_verify_timeout_retries_once_then_lands(tmp_path, monkeypatch, land_calls):
+    env = _scope_env(tmp_path, monkeypatch, "src/mod.py")
+    commands = _fake_slot(monkeypatch, [124, 0])
+    env.run()
+    assert len(commands) == 2
+    assert len(land_calls) == 1
+    assert json.loads(env.story().verify_result)["attempts"] == 2
+    assert len([n for n in env.notes() if n.get("conflict_round_verify_retry")]) == 1
+
+
+def test_verify_timeout_twice_parks_after_two_runs(tmp_path, monkeypatch, land_calls):
+    env = _scope_env(tmp_path, monkeypatch, "src/mod.py")
+    commands = _fake_slot(monkeypatch, [124, 124])
+    env.run()
+    assert len(commands) == 2
+    assert land_calls == []
+    story = env.story()
+    assert story.status == StoryStatus.HUMAN_REVIEW
+    assert "verify red" in (story.error or "")
+
+
+def _big_text(tag: str) -> str:
+    return "".join(f"{tag} line {i}\n" for i in range(2000))
+
+
+def _review_delta(env: Env) -> str:
+    (start,) = [n for n in env.notes() if n.get("conflict_round_start_head")]
+    delta, _ = workspaces.conflict_review_delta(
+        str(env.repo), env.sid, start["conflict_round_start_head"], ["a.txt"]
+    )
+    return delta
+
+
+def test_stale_base_reviews_only_the_resolution(tmp_path, monkeypatch, land_calls):
+    env = Env(tmp_path)
+    env.main_commit("big.txt", _big_text("first"))
+    git(env.wt, "merge", "-q", "--no-edit", "main")  # base_ref stays at the old fork
+    env.main_commit("big2.txt", _big_text("second"))
+    env.main_commit("a.txt", "uno\ntwo\nthree\n")
+    stub_coder(monkeypatch, env, {"a.txt": "ONE and uno\ntwo\nthree\n"}, [])
+    env.conflict(["a.txt"])
+
+    env.run()
+
+    assert env.story().error is None
+    assert len(land_calls) == 1
+    (call,) = env.gateway.calls
+    prompt = call["messages"][-1]["content"]
+    assert "big.txt" not in prompt and "big2.txt" not in prompt
+    delta = _review_delta(env)
+    assert [x for x in delta.splitlines() if x.startswith("diff --git")] == [
+        "diff --git a/a.txt b/a.txt"
+    ]
+    assert len(delta) < CONFLICT_REVIEW_MAX_DIFF_CHARS
+
+
+def test_coder_edit_of_a_clean_file_is_in_the_review_delta(tmp_path, monkeypatch, land_calls):
+    env = Env(tmp_path)
+    env.main_commit("a.txt", "uno\ntwo\nthree\n")
+    stub_coder(
+        monkeypatch,
+        env,
+        {"a.txt": "ONE and uno\ntwo\nthree\n", "c.txt": "drive-by\n"},
+        [],
+    )
+    env.conflict(["a.txt"])
+
+    env.run()
+
+    delta = _review_delta(env)
+    assert "diff --git a/c.txt b/c.txt" in delta and "+drive-by" in delta
+
+
+def test_a_large_resolution_parks_without_a_review(tmp_path, monkeypatch, land_calls):
+    env = Env(tmp_path)
+    env.main_commit("a.txt", "uno\ntwo\nthree\n")
+    stub_coder(monkeypatch, env, {"a.txt": _big_text("resolved")}, [])
+    env.conflict(["a.txt"])
+
+    env.run()
+
+    assert land_calls == []
+    assert env.gateway.calls == []
+    assert env.story().status == StoryStatus.HUMAN_REVIEW
+    assert env.story().error == (
+        "land failed: conflict review skipped: delta too large "
+        f"(cap {CONFLICT_REVIEW_MAX_DIFF_CHARS} chars; large resolutions always "
+        "park for a human)"
+    )
+
+
+def test_clean_merge_is_reviewed_with_an_empty_delta(tmp_path, land_calls):
+    env = Env(tmp_path)
+    env.main_commit("b.txt", "b changed on main\n")
+    env.conflict(["a.txt"])
+
+    env.run()
+
+    assert _review_delta(env) == ""
+    (call,) = env.gateway.calls
+    assert "automatic merge was committed unchanged" in call["messages"][-1]["content"]
+    assert len(land_calls) == 1
+
+
+def test_rerun_after_the_merge_commit_still_reviews_the_resolution(
+    tmp_path, monkeypatch, land_calls
+):
+    env = Env(tmp_path)
+    env.main_commit("a.txt", "uno\ntwo\nthree\n")
+    prompts: list[str] = []
+    stub_coder(monkeypatch, env, {"a.txt": "ONE and uno\ntwo\nthree\n"}, prompts)
+    env.conflict(["a.txt"])
+
+    def restart(*args):
+        raise RuntimeError("restart")
+
+    with monkeypatch.context() as m:
+        m.setattr(runner_module, "_run_verify_command", restart)
+        with pytest.raises(RuntimeError, match="restart"):
+            env.run()
+
+    env.run()
+
+    assert len(prompts) == 1
+    assert len(land_calls) == 1
+    (call,) = env.gateway.calls
+    assert "+ONE and uno" in call["messages"][-1]["content"]

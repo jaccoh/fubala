@@ -103,7 +103,7 @@ def test_unland_open_pr_keeps_pr(tmp_path, monkeypatch, forge_name):
 @pytest.mark.parametrize("forge_name", ["gitea", "azure_devops"])
 def test_unland_merged_pr_409_and_done(tmp_path, monkeypatch, forge_name):
     fake = FakeForge({"merged": True, "state": "closed"})
-    client, sid = _setup(tmp_path, monkeypatch, forge_name, fake)
+    client, sid = _setup(tmp_path, monkeypatch, forge_name, fake, stop_runner=True)
     r = client.post(f"/api/v1/stories/{sid}/unland", json={"by": "human"})
     assert r.status_code == 409 and "already merged" in r.text
     assert client.get(f"/api/v1/stories/{sid}").json()["status"] == "done"

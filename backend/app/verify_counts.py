@@ -78,6 +78,11 @@ MAX_E_RUNS = 5
 MAX_E_RUN_LINES = 20
 MAX_LINE = 300
 PRIORITY_MARKER = "\n... [kept failures and summaries] ...\n"
+MAX_FAILED_TESTS = 50
+# one space after the word: captured log lines ("ERROR    root:x.py:5 msg") pad it
+_FAILED_ID = re.compile(
+    r"^(?:FAILED|ERROR) (?P<id>[^\s:]+::.+?|[^\s:]+\.py)(?: - |\s*$)"
+)
 
 
 def _drop_noise(text: str) -> str:
@@ -191,6 +196,27 @@ def trim_output(output: str, cap: int = MAX_UNCUT) -> str:
         parts.append(PRIORITY_MARKER + body)
     parts.append(tail)
     return "".join(parts)
+
+
+def failed_tests(output: str) -> tuple[list[str], int]:
+    """(failing pytest ids in first-seen order, count left out by the cap)."""
+    seen: dict[str, None] = {}
+    for line in _ANSI.sub("", output).splitlines():
+        m = _FAILED_ID.match(line)
+        if m:
+            seen.setdefault(m.group("id"))
+    ids = [i[:MAX_LINE] for i in seen]
+    return ids[:MAX_FAILED_TESTS], max(len(ids) - MAX_FAILED_TESTS, 0)
+
+
+def failed_tests_block(ids: list[str], omitted: int) -> str:
+    """The prompt section naming the failing tests; "" when there are none."""
+    if not ids:
+        return ""
+    lines = [f"## Failing tests ({len(ids) + omitted})", *ids]
+    if omitted:
+        lines.append(f"... and {omitted} more")
+    return "\n".join(lines)
 
 
 def count_mismatch(rc: int, counts: dict | None) -> str | None:

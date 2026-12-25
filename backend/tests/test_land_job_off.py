@@ -4,15 +4,16 @@ first poll, with no dwell and no branch update. land_job=true stays as is."""
 import time
 
 from headless_helpers import use_script_fake  # noqa: F401
+
 from tests.test_delivery_push import (
     _fake_gitea,
     _green_statuses,
+    _merge_calls,  # noqa: F401
     _start_race_story,
     _update_calls,
     note_events,
     wait_status,
 )
-from tests.test_delivery_push import _merge_calls  # noqa: F401
 
 
 def _server(**kw):

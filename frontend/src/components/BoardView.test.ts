@@ -202,6 +202,7 @@ describe("target branch badge", () => {
     done_count: 0,
     waiting_count: 0,
     target_branch: null,
+    verify_command: null,
     ...over,
   });
   const storyIn = (over: Partial<Story> = {}): Story =>
@@ -223,6 +224,18 @@ describe("target branch badge", () => {
 
     setStore({ epics: [epicOf()] });
     expect(card()).not.toContain("proto/");
+  });
+
+  it("renders the verify command input with the project default as placeholder", () => {
+    const target = epicOf({ target_branch: "proto/x" });
+    setStore({ epics: [target], stories: [], projects: [] });
+    const html = renderToStaticMarkup(createElement(EpicScopePanel, { epic: target }));
+    expect(html).toContain("verify command");
+    expect(html).toContain('placeholder="project default"');
+    const set = epicOf({ target_branch: "proto/x", verify_command: "sh t.sh a" });
+    expect(renderToStaticMarkup(createElement(EpicScopePanel, { epic: set }))).toContain(
+      'value="sh t.sh a"',
+    );
   });
 
   it("leaves a null-target epic panel exactly as before", () => {

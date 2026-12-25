@@ -113,7 +113,7 @@ PHASE_KEYS = ("spec_model", "review_model", "spec_effort", "code_effort", "revie
 
 def test_phase_defaults_are_the_agreed_ones():
     assert {k: PRODUCT_DEFAULTS[k] for k in PHASE_KEYS} == {
-        "spec_model": "claude-max/claude-opus-5-5",
+        "spec_model": "claude-max/claude-opus-5-6",
         "review_model": "",
         "spec_effort": "high",
         "code_effort": "medium",
@@ -370,3 +370,9 @@ def test_owner_name_default_for_old_stored_blob(client):
     body = client.get("/api/v1/settings").json()
     assert body["owner_name"] == "owner"
     assert body["test_slots"] == 1
+
+
+def test_verify_timeout_accepts_up_to_7200(client):
+    assert client.patch("/api/v1/settings", json={"verify_timeout": 7200}).status_code == 200
+    assert client.get("/api/v1/settings").json()["verify_timeout"] == 7200
+    assert client.patch("/api/v1/settings", json={"verify_timeout": 7201}).status_code == 422

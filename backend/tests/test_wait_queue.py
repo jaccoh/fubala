@@ -6,6 +6,7 @@ import asyncio
 import json
 from datetime import timedelta
 
+import pytest
 from conftest import FakeGateway
 from sqlmodel import Session, select
 from test_my_work import _get as my_work_get
@@ -244,3 +245,21 @@ def test_parse_wait_field():
     fail = parse_fail(BLOCK + "fubala_wait: 2030-01-02T03:00:00Z reason: data\n")
     assert fail.wait[1] == "data" and fail.wait[0].hour == 3
     assert parse_fail(BLOCK).wait is None
+
+
+@pytest.mark.parametrize(
+    ("status", "kept"),
+    [("waiting", False), ("backlog", False), ("failed", False), ("in_progress", True)],
+)
+def test_leaving_the_start_queue_drops_the_start_clock(client, status, kept):
+    engine = client.app.state.engine
+    sid = _story(client, status="backlog", startable_since=utcnow())
+    for new in ("queued", status):
+        with Session(engine) as db:
+            story = db.get(Story, sid)
+            story.status = new
+            if new == "queued":
+                story.startable_since = utcnow()
+            db.add(story)
+            db.commit()
+    assert (_row(engine, sid).startable_since is not None) is kept

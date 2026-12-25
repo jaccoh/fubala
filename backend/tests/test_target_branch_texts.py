@@ -47,11 +47,14 @@ def test_execute_conflict_prompt():
 def test_conflict_review_prompts():
     sm, um = runner_mod._conflict_review_prompts("T", "a", "m", "main")
     assert "re-applied on top of a newer main." in sm
-    assert "against current main)" in um
+    assert "against the automatic merge with main)" in um
     sp, up = runner_mod._conflict_review_prompts("T", "a", "m", "proto/x")
     assert "newer proto/x." in sp
-    assert "against current proto/x)" in up
+    assert "against the automatic merge with proto/x)" in up
     assert "main" not in sp + up
+    _, empty = runner_mod._conflict_review_prompts("T", "a", "", "main", ["a.py", "b.py"])
+    assert "Conflicting files: a.py, b.py" in empty
+    assert "the automatic merge was committed unchanged" in empty
 
 
 def _done(id_, epic_id, ran):

@@ -8,7 +8,7 @@
 ARG NODE_IMAGE=node:24.24.0-bookworm-slim
 # 0.13.15 is the first uv release that lists CPython 3.15.3 ("Add CPython 3.14.11 and
 # 3.15.3"): https://github.com/astral-sh/uv/releases/tag/0.13.15
-ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.15
+ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.14.0
 
 FROM ${UV_IMAGE} AS uv
 
@@ -28,7 +28,7 @@ USER 10003
 ENV HOME=/home/fubala
 RUN uv python install 3.12 3.14 3.15 3.15.3 \
  && UV_PYTHON=3.12 UV_TOOL_DIR=/opt/uv-tools UV_TOOL_BIN_DIR=/opt/uv-tools/bin uv tool install code-review-graph==2.3.9 \
- && npm_config_cache=/tmp/npm-build-cache npm install -g --prefix /opt/claude-code @anthropic-ai/claude-code@2.1.314 \
+ && npm_config_cache=/tmp/npm-build-cache npm install -g --prefix /opt/claude-code @anthropic-ai/claude-code@2.1.355 \
  && rm -rf /tmp/npm-build-cache
 USER root
 RUN ln -s "$(su -s /bin/sh fubala -c 'uv python find 3.14')" /usr/local/bin/python3 \
@@ -48,6 +48,13 @@ RUN mkdir -p /etc/postgresql-common/createcluster.d \
  && "$dir/initdb" --version \
  && /usr/local/bin/python3 -c "import ctypes; ctypes.CDLL('libpq.so.5')" \
  && for d in /var/lib/postgresql/*/main; do ! test -e "$d" || { echo "unexpected cluster $d"; exit 1; }; done
+# Headless Chromium so a project'"'"'s browser tests run in verify instead of skipping.
+# Binary: `chromium` on PATH. Flags a project's tests need in the pod: --headless and
+# --no-sandbox (non-root uid, no user namespaces), --disable-dev-shm-usage (do not rely on
+# the 64 MB /dev/shm), --disable-gpu, and a writable --user-data-dir under $TMPDIR.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends chromium fonts-dejavu-core fonts-liberation \
+ && rm -rf /var/lib/apt/lists/*
 ENV PATH=/opt/claude-code/bin:/opt/uv-tools/bin:$PATH DISABLE_AUTOUPDATER=1
 COPY --chown=10003:10003 docker/worker-smoke.sh /usr/local/bin/worker-smoke
 USER 10003

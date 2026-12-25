@@ -125,6 +125,8 @@ def test_retry_path_adds_no_second_status_event(client):
     """After POST /retry the existing restore already ran; the done hook in
     routers/stories.py:_commit_and_publish finds nothing to do."""
     engine = client.app.state.engine
+    # Park the scheduler so it cannot pick the restored story up mid-test.
+    client.patch("/api/v1/settings", json={"story_poll_interval": 3600})
     dep = _add(engine, "dep", StoryStatus.FAILED, kind=StoryKind.INFO, spec="s")
     queued = _add(engine, "q", StoryStatus.QUEUED, [dep])
     _block(engine, queued, "queued", dep)

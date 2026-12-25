@@ -1022,6 +1022,8 @@ def _compact_verify(verify: dict | None) -> StoryCompactVerify | None:
         skipped_count=totals.get("skipped", 0) if totals else None,
         exit_code=verify.get("exit_code"),
         output_tail="\n".join(output.splitlines()[-30:]),
+        reused=bool(verify.get("reused")),
+        ran_at=verify.get("ran_at"),
     )
 
 
@@ -2765,28 +2767,40 @@ def reject_story(story_id: str, payload: RejectBody, request: Request) -> StoryO
                 status_code=409,
                 detail=f"only stories in human review can be rejected (story is {story.status})",
             )
+        project_id, base_ref, pushed_sha = story.project_id, story.base_ref, story.pushed_sha
+    # pool rule: no git (and no nested session) while a DB session is open
+    head = None
+    if base_ref:
+        project_root = story_project_root(request.app.state.engine, project_id)
+        if project_root:
+            try:
+                # a landed-and-discarded push branch has no local head: the
+                # pushed commit is the head the rerun must move past. A
+                # branch an old reject reset to main lacks the pushed work:
+                # pushed_sha is the head then too
+                head = workspaces.branch_head(project_root, story_id)
+                if pushed_sha and not (
+                    head and workspaces.branch_contains(project_root, story_id, pushed_sha)
+                ):
+                    head = pushed_sha
+                head = head or None
+            except workspaces.WorkspaceError:
+                # an unreadable repo must never block the reject itself
+                head = pushed_sha or None
+        else:
+            head = pushed_sha or None
+    with session_scope(request.app.state.engine) as db:
+        story = _get_story(db, story_id)
+        _refuse_task(story)
+        # re-check: the story may have moved on during the git reads
+        if story.status != StoryStatus.HUMAN_REVIEW:
+            raise HTTPException(
+                status_code=409,
+                detail=f"only stories in human review can be rejected (story is {story.status})",
+            )
         gate = "code" if story.base_ref else "spec"
-        if story.base_ref:
-            project_root = story_project_root(request.app.state.engine, story.project_id)
-            story.code_reject_head = None
-            if project_root:
-                try:
-                    # a landed-and-discarded push branch has no local head: the
-                    # pushed commit is the head the rerun must move past. A
-                    # branch an old reject reset to main lacks the pushed work:
-                    # pushed_sha is the head then too
-                    head = workspaces.branch_head(project_root, story_id)
-                    if story.pushed_sha and not (
-                        head
-                        and workspaces.branch_contains(project_root, story_id, story.pushed_sha)
-                    ):
-                        head = story.pushed_sha
-                    story.code_reject_head = head or None
-                except workspaces.WorkspaceError:
-                    # an unreadable repo must never block the reject itself
-                    story.code_reject_head = story.pushed_sha or None
-            else:
-                story.code_reject_head = story.pushed_sha or None
+        if gate == "code":
+            story.code_reject_head = head
         prev = story.status
         story.status = StoryStatus.QUEUED
         story.queued_at = utcnow()
@@ -2948,6 +2962,50 @@ def _reopen_cascade_dependents(
         _reopen_cascade_dependents(db, dependent, visited)
 
 
+def _refuse_retry(db: Session, story: Story, stage: str, fresh_branch: bool) -> None:
+    """Every retry refusal that reads the story, in order. Read-only.
+    `fresh_branch=True` means only the checks that precede the project root;
+    `False` means the full plain list."""
+    _refuse_task(story)
+    if not fresh_branch and story.status == StoryStatus.PROPOSED:
+        raise HTTPException(status_code=409, detail=PROPOSAL_DETAIL)
+    if story.status not in RETRYABLE_STATUSES or story.status == StoryStatus.PROPOSED:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"only failed, backlog or queued stories can be retried "
+                f"(story is {story.status})"
+            ),
+        )
+    if fresh_branch:
+        project = db.get(Project, story.project_id) if story.project_id else None
+        if effective_execution(story, project.executor if project else None) == (
+            StoryExecution.EXTERNAL
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="fresh_branch is not available for externally executed stories",
+            )
+        return
+    if stage == "landing" and story.pr_index is None:
+        raise HTTPException(status_code=409, detail="story has no pull request")
+    if story.status == StoryStatus.BACKLOG:
+        _refuse_planned_epic_queue(db, story)
+    if not (story.spec or "").strip() and stage in ("executing", "ai_review", "human_review"):
+        raise HTTPException(
+            status_code=409,
+            detail="story has no spec: use respec_story (or retry with stage queued)",
+        )
+
+
+def _retry_project_root(engine, project_id: str | None) -> str:
+    """The retried story's project root, or 409. Opens its own session."""
+    project_root = story_project_root(engine, project_id)
+    if not project_root:
+        raise HTTPException(status_code=409, detail="no project root configured")
+    return project_root
+
+
 def _fresh_branch_reset(story_id: str, payload: RetryBody, request: Request) -> dict:
     """retry's fresh_branch half: close the PR, drop the story's branch and
     resolve the target tip it restarts from. Touches no DB row; the retry's
@@ -2961,23 +3019,8 @@ def _fresh_branch_reset(story_id: str, payload: RetryBody, request: Request) -> 
     sync_env: dict[str, str] | None = None
     with session_scope(engine) as db:
         story = _get_story(db, story_id)
-        _refuse_task(story)
-        if story.status not in RETRYABLE_STATUSES or story.status == StoryStatus.PROPOSED:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"only failed, backlog or queued stories can be retried "
-                    f"(story is {story.status})"
-                ),
-            )
+        _refuse_retry(db, story, payload.stage, True)
         project = db.get(Project, story.project_id) if story.project_id else None
-        if effective_execution(story, project.executor if project else None) == (
-            StoryExecution.EXTERNAL
-        ):
-            raise HTTPException(
-                status_code=409,
-                detail="fresh_branch is not available for externally executed stories",
-            )
         old_base_ref = story.base_ref
         project_id = story.project_id
         target = story_target_branch(db, story)
@@ -3000,9 +3043,7 @@ def _fresh_branch_reset(story_id: str, payload: RetryBody, request: Request) -> 
                 project.pr_token_file,
                 int(story.pr_index),
             )
-    project_root = story_project_root(engine, project_id)
-    if not project_root:
-        raise HTTPException(status_code=409, detail="no project root configured")
+    project_root = _retry_project_root(engine, project_id)
     try:
         new_base_ref = workspaces.resolve_target_tip(
             project_root, target, delivery=delivery, repo_row=repo_row, extra_env=sync_env
@@ -3022,6 +3063,23 @@ def _fresh_branch_reset(story_id: str, payload: RetryBody, request: Request) -> 
             status_code=409, detail=f"could not reset the branch: {redact_secrets(str(e))}"
         ) from e
     return {"old_base_ref": old_base_ref, "new_base_ref": new_base_ref}
+
+
+def _retry_preflight(engine, story_id: str, stage: str, fresh_branch: bool) -> None:
+    """Every refusal retry_story can raise from the story, in the order it
+    raises them, with no side effect. Runs before _fresh_branch_reset so a
+    refused retry has not touched the branch, the PR or the worktree. The fresh
+    path keeps its own order: _refuse_retry's fresh checks, then the project
+    root, then the plain list. Read-only; story_project_root opens its own
+    session, so it runs outside any."""
+    if fresh_branch:
+        with session_scope(engine) as db:
+            story = _get_story(db, story_id)
+            _refuse_retry(db, story, stage, True)
+            project_id = story.project_id
+        _retry_project_root(engine, project_id)
+    with session_scope(engine) as db:
+        _refuse_retry(db, _get_story(db, story_id), stage, False)
 
 
 def _spec_phase_fail(db, story: Story) -> bool:
@@ -3078,40 +3136,20 @@ def retry_story(story_id: str, payload: RetryBody, request: Request) -> StoryOut
                 detail="failed in its spec phase: use respec_story",
             )
     fresh: dict | None = None
+    if payload.fresh_branch and stage not in ("queued", "executing"):
+        raise HTTPException(
+            status_code=400,
+            detail="fresh_branch needs stage queued or executing",
+        )
+    _retry_preflight(request.app.state.engine, story_id, stage, bool(payload.fresh_branch))
     if payload.fresh_branch:
-        if stage not in ("queued", "executing"):
-            raise HTTPException(
-                status_code=400,
-                detail="fresh_branch needs stage queued or executing",
-            )
         fresh = _fresh_branch_reset(story_id, payload, request)
     with session_scope(request.app.state.engine) as db:
         story = _get_story(db, story_id)
-        _refuse_task(story)
-        if story.status == StoryStatus.PROPOSED:
-            raise HTTPException(status_code=409, detail=PROPOSAL_DETAIL)
-        if story.status not in RETRYABLE_STATUSES:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"only failed, backlog or queued stories can be retried "
-                    f"(story is {story.status})"
-                ),
-            )
+        # False even for fresh_branch: the branch is already reset, so no EXTERNAL check here.
+        _refuse_retry(db, story, stage, False)
         prev = story.status
-        if stage == "landing" and story.pr_index is None:
-            raise HTTPException(
-                status_code=409,
-                detail="story has no pull request",
-            )
-        if prev == StoryStatus.BACKLOG:
-            _refuse_planned_epic_queue(db, story)
         no_spec = not (story.spec or "").strip()
-        if no_spec and stage in ("executing", "ai_review", "human_review"):
-            raise HTTPException(
-                status_code=409,
-                detail="story has no spec: use respec_story (or retry with stage queued)",
-            )
         story.status = RETRY_STAGES[stage]
         # retry clears the failure bookkeeping but keeps base_ref/spec: the
         # scheduler uses them to route. land_state too — a stale conflict

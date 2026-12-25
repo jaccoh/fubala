@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+import asyncio
 import logging
+from datetime import timedelta
 
 import pytest
 from test_fallback_cap import _setup, _state
+from test_fallback_cap import env as pod_env  # noqa: F401
 from test_pod_executor import FakeKube, executor
 
 from app import pods
-from app.models import StoryStatus
+from app.db import session_scope
+from app.models import Story, StoryStatus, utcnow
+from app.runner import SLOT_WAIT_LIMIT_S
 
 
 class QuotaKube(FakeKube):
@@ -107,3 +112,41 @@ def test_runner_silent_requeue_writes_quota_note(tmp_path, monkeypatch):
     _, notes, _ = _state(r)
     assert "waiting: namespace quota full (pods 8/8)" in notes
     assert not [n for n in notes if "dev-node slot" in n]
+
+
+@pytest.mark.usefixtures("pod_env")
+def test_freed_quota_place_goes_to_the_story_past_the_start_limit(tmp_path, monkeypatch):
+    kube = QuotaKube({"hard": {"pods": "8"}, "used": {"pods": "8"}})
+    r = _setup(tmp_path, monkeypatch, kube, mode="pod")
+    r.registry.seed_if_empty()
+    with session_scope(r.engine) as db:
+        aged = db.get(Story, "s3")
+        aged.status = StoryStatus.QUEUED
+        aged.model = "echo/dev"
+        aged.startable_since = utcnow() - timedelta(seconds=SLOT_WAIT_LIMIT_S + 1)
+        db.add(Story(id="u1", title="u", status=StoryStatus.IN_PROGRESS, priority="urgent"))
+
+    def since():
+        with session_scope(r.engine) as db:
+            return db.get(Story, "s3").startable_since
+
+    async def gate(story_id):
+        r._executors[story_id] = r._make_executor(story_id, asyncio.get_running_loop())
+        return await r._fallback_gate(story_id)
+
+    async def scenario():
+        before = since()
+        for _ in range(2):
+            r._silent_pickup.add("s3")
+            assert await gate("s3") is False
+        assert any("namespace quota full" in n for n in _state(r)[1])
+        assert since() == before
+
+        kube.quota = None  # one place comes free; the urgent story asks first
+        assert await gate("u1") is False
+        r._silent_pickup.add("s3")
+        assert await gate("s3") is True
+        assert since() is None
+        assert _state(r)[0] == StoryStatus.IN_PROGRESS
+
+    asyncio.run(scenario())

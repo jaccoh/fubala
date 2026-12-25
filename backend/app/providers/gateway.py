@@ -79,6 +79,11 @@ class StreamIdleTimeout(GatewayError):
     agent's round retries run out."""
 
 
+class OutputLimitError(GatewayError):
+    """A CLI answer is over the output limit, or its parts cannot be joined
+    with certainty. Never retried: the text is not usable."""
+
+
 class ProviderGateway(Protocol):
     def stream_chat(
         self,

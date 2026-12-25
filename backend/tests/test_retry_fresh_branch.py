@@ -54,6 +54,7 @@ from test_pod_executor import SETTINGS, FakeKube
 
 from app import mcp_tools, pods, workspaces
 from app.models import ProjectDelivery
+from app.routers.stories import PROPOSAL_DETAIL
 
 SPEC = "## Goal\nx\n\n## Implementation steps\n1. y\n\n## Acceptance checks\n- [ ] z\n"
 
@@ -195,6 +196,91 @@ def test_fresh_branch_refuses_external_execution(client, tmp_path):
     )
     assert r.status_code == 409, r.text
     assert _events(client, sid, "branch_reset") == []
+
+
+def _empty_spec_story(client, tmp_path, root, **extra):
+    sid = _new_story(client, root)
+    _story_with_old_attempt(root, sid, push=False)
+    force_row(
+        tmp_path / "test.db", "stories", sid,
+        status="failed", spec="", base_ref=git(root, "rev-parse", "HEAD"), **extra,
+    )  # fmt: skip
+    return sid
+
+
+def _snapshot(client, root, sid) -> dict:
+    wt = workspaces.worktree_path(str(root), sid)
+    story = client.get(f"/api/v1/stories/{sid}").json()
+    return {
+        "branch": git(root, "rev-parse", f"fubala/{sid}"),
+        "worktree": wt.exists(),
+        "worktree_head": git(wt, "rev-parse", "HEAD") if wt.exists() else None,
+        "row": {
+            k: story[k] for k in ("status", "base_ref", "error", "pr_index", "pr_url")
+        },
+        "events": story["events"],
+    }
+
+
+def test_refused_empty_spec_fresh_retry_has_no_side_effects(client, tmp_path):
+    root = make_merge(tmp_path)
+    sid = _empty_spec_story(client, tmp_path, root, pr_index=7, pr_url="http://x/7", error="boom")
+    before = _snapshot(client, root, sid)
+    assert before["worktree"] and before["row"]["status"] == "failed"
+    r = client.post(
+        f"/api/v1/stories/{sid}/retry",
+        json={"stage": "executing", "fresh_branch": True, "by": "t"},
+    )
+    assert r.status_code == 409, r.text
+    assert "respec_story" in r.json()["detail"]
+    assert _snapshot(client, root, sid) == before
+
+
+_PROPOSED_FRESH = (
+    "only failed, backlog or queued stories can be retried (story is proposed)"
+)
+
+
+def test_fresh_retry_proposed_empty_spec_gets_the_status_detail(client, tmp_path):
+    root = make_merge(tmp_path)
+    sid = _empty_spec_story(client, tmp_path, root)
+    force_row(tmp_path / "test.db", "stories", sid, status="proposed")
+    before = _snapshot(client, root, sid)
+    r = client.post(
+        f"/api/v1/stories/{sid}/retry", json={"stage": "executing", "fresh_branch": True}
+    )
+    assert r.status_code == 409, r.text
+    assert r.json()["detail"] == _PROPOSED_FRESH
+    assert _snapshot(client, root, sid) == before
+
+
+def test_fresh_retry_external_empty_spec_gets_the_external_detail(client, tmp_path):
+    root = make_merge(tmp_path)
+    sid = _empty_spec_story(client, tmp_path, root, execution="external")
+    r = client.post(
+        f"/api/v1/stories/{sid}/retry", json={"stage": "executing", "fresh_branch": True}
+    )
+    assert r.status_code == 409, r.text
+    assert r.json()["detail"] == "fresh_branch is not available for externally executed stories"
+
+
+def test_plain_retry_proposed_empty_spec_gets_the_proposal_detail(client, tmp_path):
+    root = make_merge(tmp_path)
+    sid = _empty_spec_story(client, tmp_path, root)
+    force_row(tmp_path / "test.db", "stories", sid, status="proposed")
+    r = client.post(f"/api/v1/stories/{sid}/retry", json={"stage": "executing"})
+    assert r.status_code == 409, r.text
+    assert r.json()["detail"] == PROPOSAL_DETAIL
+
+
+def test_plain_retry_external_empty_spec_gets_the_no_spec_detail(client, tmp_path):
+    root = make_merge(tmp_path)
+    sid = _empty_spec_story(client, tmp_path, root, execution="external")
+    r = client.post(f"/api/v1/stories/{sid}/retry", json={"stage": "executing"})
+    assert r.status_code == 409, r.text
+    assert r.json()["detail"] == (
+        "story has no spec: use respec_story (or retry with stage queued)"
+    )
 
 
 def _status_after_retry(client, sid) -> list[str]:

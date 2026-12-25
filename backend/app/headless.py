@@ -216,6 +216,8 @@ class HeadlessOutcome:
     config_dir: str | None = None
     # targeted test runs the CLI cut at the short timeout
     targeted_cuts: int = 0
+    # file paths of the session's Edit/Write/MultiEdit/NotebookEdit calls
+    edited_files: list[str] = field(default_factory=list)
     # fail outcome only: the parsed FUBALA_FAIL block
     fail: DeliberateFail | None = None
     # the raw stdout lines (redacted, capped, last 5) of the CLI-generated
@@ -346,11 +348,10 @@ class TokenCeilingHit(Exception):
 class UsageTally:
     """Running token total of a stream-json session. The CLI repeats a
     message's usage on every content block, so each `message.id` counts once
-    with its latest usage. Also keeps the last `result` event line."""
+    with its latest usage."""
 
     def __init__(self) -> None:
         self._by_id: dict[str, int] = {}
-        self.result_line: str | None = None
 
     @property
     def tokens(self) -> int:
@@ -364,9 +365,7 @@ class UsageTally:
             return self.tokens
         if not isinstance(event, dict):
             return self.tokens
-        if event.get("type") == "result":
-            self.result_line = line.strip()
-        elif event.get("type") == "assistant":
+        if event.get("type") == "assistant":
             msg = event.get("message")
             if isinstance(msg, dict) and isinstance(msg.get("usage"), dict):
                 usage = msg["usage"]
@@ -890,6 +889,9 @@ def _is_test_cut(event: dict[str, Any]) -> bool:
     return False
 
 
+EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
+
+
 class StreamReader:
     """Per-line stream-json handling, shared by the local and the pod path:
     parse, keep the `result` event, relay tool_use summaries and the
@@ -905,11 +907,28 @@ class StreamReader:
         self.session_id: str | None = None
         self.targeted_cuts = 0
         self.synthetic_raw: list[str] = []
+        self.edited_files: list[str] = []
 
     def _note_session(self, event: dict[str, Any]) -> None:
         value = event.get("session_id")
         if isinstance(value, str) and value:
             self.session_id = value
+
+    def _note_edits(self, event: dict[str, Any]) -> None:
+        message = event.get("message")
+        if not isinstance(message, dict):
+            return
+        for block in _content_blocks(message):
+            raw = block.get("input")
+            if block.get("type") != "tool_use" or block.get("name") not in EDIT_TOOLS:
+                continue
+            if not isinstance(raw, dict):
+                continue
+            path = raw.get("file_path") or raw.get("notebook_path")
+            if isinstance(path, str) and path:
+                path = _redact(path, self.secrets)
+                if path not in self.edited_files:
+                    self.edited_files.append(path)
 
     def feed(self, line: str) -> None:
         parsed = parse_stream_line(line)
@@ -933,6 +952,7 @@ class StreamReader:
         if _is_test_cut(parsed):
             self.targeted_cuts += 1
             self.relay({"type": "test_cut"})
+        self._note_edits(parsed)
         for summary in tool_use_summaries(parsed):
             self.relay(summary)
         summary_event = summarize_stream_event(parsed, self.secrets)
@@ -1126,6 +1146,7 @@ def map_outcome(
     outcome.session_id = stream.session_id
     outcome.synthetic_raw = list(stream.synthetic_raw)
     outcome.targeted_cuts = stream.targeted_cuts
+    outcome.edited_files = list(stream.edited_files)
     return outcome
 
 
@@ -1477,7 +1498,9 @@ def run_code_stage(
                 child.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 pass
-            return timeout_outcome(int((time.monotonic() - started) * 1000))
+            timeout = timeout_outcome(int((time.monotonic() - started) * 1000))
+            timeout.edited_files = list(stream.edited_files)
+            return timeout
     except FileNotFoundError:
         return HeadlessOutcome(
             outcome="fix",

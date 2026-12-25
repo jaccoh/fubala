@@ -1767,6 +1767,46 @@ def test_code_reject_records_the_pushed_sha_as_head(tmp_path, monkeypatch, how):
         server.server_close()
 
 
+def test_code_reject_rechecks_the_status_after_the_git_reads(tmp_path, monkeypatch):
+    from app.db import session_scope
+    from app.models import Story, StoryStatus
+
+    repo, _bare, token_file, server, gw, _log = _stale_client_env(
+        tmp_path, monkeypatch, "reject-recheck"
+    )
+    try:
+        with TestClient(create_app(gateway=gw)) as client:
+            _client_settings(client, repo)
+            sid, pushed, _wt = _gate_with_stale_worktree(client, repo, server, token_file)
+
+            def _move_to_backlog(*_a, **_k):
+                with session_scope(client.app.state.engine) as db:
+                    row = db.get(Story, sid)
+                    row.status = StoryStatus.BACKLOG
+                    db.add(row)
+                return pushed
+
+            with monkeypatch.context() as m:
+                m.setattr("app.workspaces.branch_head", _move_to_backlog)
+                res = client.post(
+                    f"/api/v1/stories/{sid}/reject",
+                    json={"by": "t", "reason": "too late"},
+                )
+            assert res.status_code == 409, res.text
+            assert res.json()["detail"] == (
+                "only stories in human review can be rejected (story is backlog)"
+            )
+            story = client.get(f"/api/v1/stories/{sid}").json()
+            assert story["status"] == "backlog"
+            assert not [
+                n for n in note_events(story)
+                if n.get("code_reject") or n.get("reason") == "too late"
+            ]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_create_pull_409_adopts_the_existing_open_pr(tmp_path, monkeypatch):
     """Second shape of the incident: the recorded PR (7) was closed by a
     human, so the re-approval falls through to create_pull — which 409s

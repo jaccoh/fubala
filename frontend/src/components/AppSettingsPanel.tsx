@@ -766,7 +766,7 @@ export function AppSettingsPanel() {
             label="Verify timeout (s)"
             value={settings.verify_timeout}
             min={10}
-            max={3600}
+            max={7200}
             hint="per verify run"
             onCommit={(v) => patch({ verify_timeout: v })}
           />
@@ -949,7 +949,7 @@ export function AppSettingsPanel() {
             label="Tool time budget (s)"
             value={settings.tools_timeout_seconds}
             min={5}
-            max={3600}
+            max={7200}
             hint="wall clock per run"
             onCommit={(v) => patch({ tools_timeout_seconds: v })}
           />

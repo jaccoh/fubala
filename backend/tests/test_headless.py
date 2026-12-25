@@ -2055,7 +2055,8 @@ def test_map_outcome_real_limit_text_wins_over_unrecognized_model():
 
 def test_unrecognized_model_requeues_and_holds_the_provider(client, tmp_path, monkeypatch):
     runner = client.app.state.story_runner
-    client.portal.call(runner.stop)  # race: live scheduler re-picks the story after clear_provider_hold
+    # race: live scheduler re-picks the story after clear_provider_hold
+    client.portal.call(runner.stop)
     monkeypatch.delenv("FUBALA_UNRECOGNIZED_MODEL_HOLD_S", raising=False)
     sid = _executing_max_story(client, tmp_path)
     reason = "headless exit 1: " + UNRECOGNIZED_MODEL_STDERR.strip()
@@ -2194,6 +2195,7 @@ def test_unrecognized_model_in_spec_or_review_session_requeues_and_holds(
     client, tmp_path, monkeypatch, status
 ):
     runner = client.app.state.story_runner
+    client.portal.call(runner.stop)  # race: live scheduler re-picks the requeued story
     monkeypatch.delenv("FUBALA_UNRECOGNIZED_MODEL_HOLD_S", raising=False)
     sid = _executing_max_story(client, tmp_path)
     _unrecognized_model_session(client, monkeypatch, sid, status)

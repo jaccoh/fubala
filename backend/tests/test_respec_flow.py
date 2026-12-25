@@ -502,6 +502,7 @@ def _runner() -> object:
 
     runner = object.__new__(StoryRunner)
     runner._devnode_wait_since = {}
+    runner._devnode_wait_reason = {}
     return runner
 
 

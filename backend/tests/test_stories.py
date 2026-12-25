@@ -1418,7 +1418,14 @@ def test_queued_story_waits_for_unapproved_ref_then_runs(client):
     target = create_story(c, title="ref target")
     waiter = create_story(c, title="ref waiter", refs=[f"story:{target['id']}"])
     assert c.post(f"/api/v1/stories/{waiter['id']}/queue").status_code == 200
-    time.sleep(1.0)
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        got = c.get(f"/api/v1/stories/{waiter['id']}").json()
+        waits = [n for n in got["notes"] if n["body"].startswith("waiting for ref ")]
+        if waits:
+            break
+        time.sleep(0.05)
+    time.sleep(0.5)
     got = c.get(f"/api/v1/stories/{waiter['id']}").json()
     assert got["status"] == "queued" and not got["error"], got
     waits = [n for n in got["notes"] if n["body"].startswith("waiting for ref ")]

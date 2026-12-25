@@ -1,5 +1,6 @@
 """CI first: while a merge-train batch has CI pending on the shared node, the
-scheduler starts no story and pipeline verifies wait (30 min cap).
+scheduler starts no story for at most TRAIN_CI_PICKUP_HOLD_S (5 min) and
+pipeline verifies wait up to TRAIN_CI_HOLD_CAP_S (30 min).
 
 The hold is driven through the batch row (`ci_status` / `state` / `created_at`)
 and the scheduler is stepped by calling `_tick` directly with the loop HARD-off:
@@ -125,7 +126,7 @@ def test_hold_cap_lifts_with_one_warning(client, tmp_path, monkeypatch, caplog):
     _set_batch(
         runner,
         batch_id,
-        created_at=utcnow() - timedelta(seconds=train_module.TRAIN_CI_HOLD_CAP_S + 5),
+        created_at=utcnow() - timedelta(seconds=train_module.TRAIN_CI_PICKUP_HOLD_S + 5),
     )
     # two queued stories: three ticks reach the expired branch several times
     first = _queue(client, project["id"])
@@ -272,3 +273,75 @@ def test_disabled_project_queued_story_is_not_picked_up(client, tmp_path, monkey
     client.patch(f"/api/v1/projects/{project['id']}", json={"enabled": True})
     _tick(client, runner)
     assert _status(runner, sid) != "queued"
+
+
+def test_pickup_hold_is_shorter_than_the_verify_hold(client, tmp_path, monkeypatch, caplog):
+    runner, project, batch_id = _setup(client, tmp_path)
+    _no_judge(monkeypatch)
+    _set_batch(
+        runner,
+        batch_id,
+        created_at=utcnow() - timedelta(seconds=train_module.TRAIN_CI_PICKUP_HOLD_S + 5),
+    )
+    assert train_module.TRAIN_CI_PICKUP_HOLD_S < train_module.TRAIN_CI_HOLD_CAP_S
+    sid = _queue(client, project["id"])
+    with runner_session(runner) as db:
+        assert train_module.train_ci_hold(db).id == batch_id  # verify still waits
+        assert train_module.train_ci_pickup_hold(db) is None
+    with caplog.at_level(logging.INFO, logger="app.runner"):
+        assert client.portal.call(lambda: runner._train_ci_gate()) is False
+        _tick(client, runner)
+    assert _status(runner, sid) != "queued"
+
+
+def test_holding_pickups_logs_once_per_batch(client, tmp_path, monkeypatch, caplog):
+    runner, project, batch_id = _setup(client, tmp_path)
+    _no_judge(monkeypatch)
+    with caplog.at_level(logging.INFO, logger="app.runner"):
+        for _ in range(3):
+            assert client.portal.call(lambda: runner._train_ci_gate()) is True
+    held = [r for r in caplog.records if "holding pickups" in r.getMessage()]
+    assert len(held) == 1
+
+
+def test_a_prototype_batch_never_holds_pickups(client, tmp_path, monkeypatch, caplog):
+    runner, project, batch_id = _setup(client, tmp_path)
+    _no_judge(monkeypatch)
+    _set_batch(runner, batch_id, target_branch="proto/x")
+    sid = _queue(client, project["id"])
+    _tick(client, runner)
+    assert _status(runner, sid) != "queued"
+
+    _set_batch(
+        runner,
+        batch_id,
+        created_at=utcnow() - timedelta(seconds=train_module.TRAIN_CI_PICKUP_HOLD_S + 5),
+    )
+    with caplog.at_level(logging.WARNING, logger="app.runner"):
+        assert client.portal.call(lambda: runner._train_ci_gate()) is False
+    assert not [r for r in caplog.records if "train CI hold lifted" in r.getMessage()]
+
+
+def test_a_main_batch_behind_a_prototype_batch_still_holds(client, tmp_path, monkeypatch):
+    runner, project, batch_id = _setup(client, tmp_path)
+    _no_judge(monkeypatch)
+    _set_batch(
+        runner,
+        batch_id,
+        target_branch="proto/x",
+        created_at=utcnow() - timedelta(seconds=30),
+    )
+    with runner_session(runner) as db:
+        db.add(
+            TrainBatch(
+                project_id=project["id"],
+                state=TrainBatchState.OPEN,
+                pr_index=101,
+                ci_status="pending",
+                created_at=utcnow(),
+            )
+        )
+        db.commit()
+    sid = _queue(client, project["id"])
+    _tick(client, runner)
+    assert _status(runner, sid) == "queued"

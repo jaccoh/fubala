@@ -20,13 +20,14 @@ from pathlib import Path
 import pytest
 from conftest import MINIMAL_SPEC
 from sqlmodel import select
+from test_claude_code import stream_of, two_part_stream
 from test_pod_executor import FakeKube
 from test_proc_groups import _make_runner
 
 from app import code_graph, pods, procs, review_evidence, settings_store, workspaces
 from app.db import session_scope
 from app.models import Project, Story, StoryEvent, StoryGate, StoryNote, StoryStatus
-from app.providers import Delta, ToolCall, Usage
+from app.providers import Delta, OutputLimitError, ToolCall, Usage
 from app.providers import claude_code as cc
 from app.runner import _HeadlessRequeued, parse_verdict
 
@@ -634,7 +635,7 @@ def test_pod_review_runs_sessions_tests_and_mutations_in_the_pod(
 
 
 def test_slotless_review_runs_write_the_phase_notes_of_one_run(
-    tmp_path, monkeypatch, cluster
+    tmp_path, monkeypatch, cluster, fresh_pg_schema
 ):
     monkeypatch.setenv("FUBALA_DEV_NODE_LABEL", "node-role/dev")
 
@@ -643,6 +644,7 @@ def test_slotless_review_runs_write_the_phase_notes_of_one_run(
 
     sessions = [(0, _result(REVIEW_A)), (0, _result("VERDICT: APPROVED"))]
     (tmp_path / "ref").mkdir()
+    fresh_pg_schema()
     ref, _ = _pod_setup(
         tmp_path / "ref", monkeypatch, ScriptedKube(list(sessions), node="dev1")
     )
@@ -651,6 +653,7 @@ def test_slotless_review_runs_write_the_phase_notes_of_one_run(
     assert expected >= 2
 
     (tmp_path / "wait").mkdir()
+    fresh_pg_schema()
     kube = ScriptedKube(list(sessions), phases=("Pending",), node=None)
     r, _ = _pod_setup(
         tmp_path / "wait", monkeypatch, kube,
@@ -1285,3 +1288,43 @@ def test_red_frontend_baseline_skips_only_frontend_mutations(tmp_path, monkeypat
     )
     assert [m.mutation.path for m in ledger.mutations] == ["calc.py"]
     assert ledger.skipped == [(front[0], "the frontend changed-test baseline failed (rc 1)")]
+
+
+def _split(text: str) -> str:
+    return two_part_stream(text[:7], text[7:])
+
+
+@pytest.mark.parametrize("in_pod", [False, True], ids=["local", "pod"])
+def test_cli_review_over_two_messages_is_joined(tmp_path, monkeypatch, cluster, in_pod):
+    outs = [_split(REVIEW_A), _split("Fine.\n\nVERDICT: APPROVED")]
+    if in_pod:
+        kube = ScriptedKube([(0, o) for o in outs], node="dev1")
+        r, _wt = _pod_setup(tmp_path, monkeypatch, kube, gate=StoryGate.HUMAN)
+    else:
+        r, _wt = _setup(tmp_path, monkeypatch, gate=StoryGate.HUMAN)
+        resolved = _resolved(r)
+        monkeypatch.setattr(type(r), "_claude_code_target", lambda self, m: (resolved, TOKEN))
+
+        async def spawn(argv, **kw):
+            return 0, outs.pop(0).encode(), b""
+
+        monkeypatch.setattr(cc, "_spawn", spawn)
+    _run(r)
+    status, verdict, review, _e, _n = _state(r)
+    assert (status, verdict) == (StoryStatus.HUMAN_REVIEW, "approved"), review
+    assert "Looks right." in review and "Fine.\n\nVERDICT: APPROVED" in review
+
+
+def test_an_incomplete_code_review_fails_and_stores_no_review(tmp_path, monkeypatch, cluster):
+    cut = stream_of(result="VERDICT: APPROVED", stop_reason="max_tokens")
+    kube = ScriptedKube([(0, cut)], node="dev1")
+    r, _wt = _pod_setup(tmp_path, monkeypatch, kube)
+    with pytest.raises(OutputLimitError) as e:
+        _run(r)
+    r._handle_gateway_error("s1", e.value)  # what _run_coder does with it
+    status, verdict, review, error, _n = _state(r)
+    assert (status, verdict, review) == (StoryStatus.FAILED, None, "")
+    assert error == (
+        "answer over the output limit (CLI default, "
+        "CLAUDE_CODE_MAX_OUTPUT_TOKENS, no Fubala setting)"
+    )

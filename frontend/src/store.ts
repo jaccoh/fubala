@@ -1,6 +1,6 @@
 import { create } from "zustand";
 
-import { api, UnauthorizedError } from "@/api";
+import { api, isUnauthorized } from "@/api";
 import { playReviewDing } from "@/utils/softDing";
 import { parseActivityEvent } from "@/types";
 import { parseLocation } from "@/url";
@@ -124,6 +124,8 @@ interface FubalaState {
    * deep-link params before the restore has happened.
    */
   urlRestored: boolean;
+  /** Init loads that failed (non-401), shown by the init error banner. */
+  initErrors: { part: string; message: string }[];
   models: ModelsResponse | null;
   stories: Story[];
   openStoryId: string | null;
@@ -245,6 +247,7 @@ interface FubalaState {
   createEpic: (title: string, projectId?: string, targetBranch?: string) => Promise<Epic | null>;
   /** "locked" when the server refused with 409 (a story has started). */
   patchEpicTargetBranch: (id: string, targetBranch: string) => Promise<"ok" | "locked" | "error">;
+  patchEpicVerifyCommand: (id: string, command: string) => Promise<boolean>;
   syncEpicMain: (id: string, project?: string) => Promise<void>;
   promoteEpic: (id: string, by: string, project?: string) => Promise<void>;
   abandonEpic: (id: string) => Promise<void>;
@@ -354,6 +357,7 @@ function activityFromEvents(
 export const useStore = create<FubalaState>()((set, get) => ({
   view: "board",
   urlRestored: false,
+  initErrors: [],
   models: null,
   stories: [],
   openStoryId: null,
@@ -374,40 +378,52 @@ export const useStore = create<FubalaState>()((set, get) => ({
   authRequired: false,
 
   init: async () => {
-    const [
-      models,
-      stories,
-      providers,
-      providerLimits,
-      appSettings,
-      projects,
-      epics,
-    ] = await Promise.all([
-        api.models(),
-        api.listStories(),
-        api.listProviders(),
-        api.fetchProviderLimits(),
-        api.getSettings(),
-        api.listProjects(),
-        api.listEpics(),
-      ]).catch((e: unknown) => {
-        // A 401 here means the silent loopback mint failed too: the browser
-        // is remote and has no session cookie. Show the sign-in gate rather
-        // than a generic failure; the error still rejects so App.tsx skips
-        // its normal error log for this expected case.
-        if (e instanceof UnauthorizedError) set({ authRequired: true });
-        throw e;
-      });
-    set({
-      models,
-      stories,
-      storyRunningTools: runningToolsOf(stories),
-      providers,
-      providerLimits,
-      appSettings,
-      projects,
-      epics,
+    const calls: [string, () => Promise<unknown>][] = [
+      ["models", () => api.models()],
+      ["stories", () => api.listStories()],
+      ["providers", () => api.listProviders()],
+      ["providers/limits", () => api.fetchProviderLimits()],
+      ["settings", () => api.getSettings()],
+      ["projects", () => api.listProjects()],
+      ["epics", () => api.listEpics()],
+    ];
+    const results = await Promise.allSettled(calls.map(([, fn]) => fn()));
+    // A 401 on any load means the silent loopback mint failed too: the
+    // browser is remote and has no session cookie. Show the sign-in gate and
+    // reject so App.tsx skips its normal error log for this expected case.
+    const unauthorized = results.find(
+      (r): r is PromiseRejectedResult => r.status === "rejected" && isUnauthorized(r.reason),
+    );
+    if (unauthorized) {
+      set({ authRequired: true });
+      throw unauthorized.reason;
+    }
+    const [models, stories, providers, providerLimits, appSettings, projects, epics] = results;
+    const patch: Partial<FubalaState> = {};
+    if (models.status === "fulfilled") patch.models = models.value as ModelsResponse;
+    if (stories.status === "fulfilled") {
+      const list = stories.value as Story[];
+      patch.stories = list;
+      patch.storyRunningTools = runningToolsOf(list);
+    }
+    if (providers.status === "fulfilled") patch.providers = providers.value as ProviderInfo[];
+    if (providerLimits.status === "fulfilled") {
+      patch.providerLimits = providerLimits.value as ProviderLimit[];
+    }
+    if (appSettings.status === "fulfilled") patch.appSettings = appSettings.value as AppSettings;
+    if (projects.status === "fulfilled") patch.projects = projects.value as Project[];
+    if (epics.status === "fulfilled") patch.epics = epics.value as Epic[];
+    const initErrors: { part: string; message: string }[] = [];
+    results.forEach((r, i) => {
+      if (r.status === "rejected") {
+        const e = r.reason;
+        initErrors.push({
+          part: calls[i][0],
+          message: e instanceof Error ? e.message : String(e),
+        });
+      }
     });
+    set({ ...patch, initErrors });
     get().connectBoard();
     await get().applyLocation(document.location);
   },
@@ -792,6 +808,17 @@ export const useStore = create<FubalaState>()((set, get) => ({
       const msg = (e as Error).message;
       alert(msg);
       return /locked/i.test(msg) ? "locked" : "error";
+    }
+  },
+
+  patchEpicVerifyCommand: async (id, command) => {
+    try {
+      await api.patchEpic(id, { verify_command: command.trim() });
+      await get().refreshEpics();
+      return true;
+    } catch (e) {
+      alert((e as Error).message);
+      return false;
     }
   },
 

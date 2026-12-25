@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 from conftest import MINIMAL_SPEC
+from test_claude_code import two_part_stream
 from test_claude_code_phases import MODEL, TOKEN, _story, _wait_spec
 from test_headless import _events, _headless_client, _init_repo, _notes, _wait_for_status
 from test_pod_executor import FakeKube
@@ -356,6 +357,19 @@ def test_pod_spec_fail_block_is_a_deliberate_fail(tmp_path, monkeypatch, gateway
         _wait_for_status(client, story["id"], "failed", 60)
         assert_deliberate(client, story["id"], tokens=13, phase="spec")
         assert len(kube.frames) == 1  # no nudge
+        assert no_local_cli == []
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_pod_spec_over_two_messages_is_stored_whole(
+    tmp_path, monkeypatch, gateway, no_local_cli
+):
+    kube = SpecKube([two_part_stream(MINIMAL_SPEC[:20], MINIMAL_SPEC[20:])])
+    client = pod_client(tmp_path, monkeypatch, gateway, kube)
+    try:
+        story, _proj = _story(client, tmp_path)
+        assert MINIMAL_SPEC.strip() in _wait_spec(client, story["id"])["spec"]
         assert no_local_cli == []
     finally:
         client.__exit__(None, None, None)

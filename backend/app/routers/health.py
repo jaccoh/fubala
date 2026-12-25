@@ -7,9 +7,10 @@ from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
-from .. import __version__
+from .. import __version__, worker_tags
 from ..models import utcnow
 from ..schemas import HealthOut, VersionOut
+from ..settings_store import cached_worker_image
 
 router = APIRouter(tags=["system"])
 
@@ -39,7 +40,9 @@ router = APIRouter(tags=["system"])
 #   finally ends. The scheduler
 #   heartbeat rides in the body for the board banner, on a SHORT stall
 #   bound: max(SCHEDULER_BANNER_STALL_GRACE_SECONDS, 3x the observed poll
-#   interval). A banner-visible stall is a warning, not an outage.
+#   interval). A banner-visible stall is a warning, not an outage. The
+#   worker-image fields in the body come from memory (the last settings load
+#   or save, and the tag cache): the SELECT 1 is a probe's only DB access.
 # - /health/live answers "is the scheduler really alive?" from memory only —
 #   no DB, so a busy pool never restarts the pod. 503 only when the last
 #   COMPLETED tick is older than max(SCHEDULER_LIVE_STALL_GRACE_SECONDS, 10x
@@ -147,6 +150,26 @@ def _stalled(request: Request, *, multiplier: float, floor: float) -> tuple[str 
     return (last_tick.isoformat() if last_tick is not None else None), stalled
 
 
+def _worker_image_fields(request: Request) -> dict:
+    """Worker image tag, age and staleness from the last seen settings value
+    and the tag cache (memory only, no DB). Any failure leaves the fields
+    out."""
+    try:
+        current = cached_worker_image(request.app.state.engine)
+        if not current:
+            return {}
+        newest, stale = worker_tags.staleness(current)
+        return {
+            "worker_image": current,
+            "worker_image_age_days": worker_tags.tag_age_days(current),
+            "worker_image_newest": newest,
+            "worker_image_stale": stale,
+            "worker_image_warning": worker_tags.warning(current, newest) if stale else None,
+        }
+    except Exception:  # noqa: BLE001 - a probe never fails on this
+        return {}
+
+
 @router.get("/health", response_model=HealthOut)
 async def health(request: Request) -> HealthOut | Response:
     """Readiness probe: 200 while the process answers and the DB answers
@@ -165,6 +188,7 @@ async def health(request: Request) -> HealthOut | Response:
         version=__version__,
         scheduler_last_tick=last_tick,
         scheduler_stalled=stalled,
+        **(_worker_image_fields(request) if ready else {}),
     )
     if not ready:
         return JSONResponse(status_code=503, content=body.model_dump())

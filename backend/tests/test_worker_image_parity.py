@@ -112,3 +112,40 @@ def test_worker_smoke_fails_when_compiler_present():
     assert "for compiler in cc gcc c++" in text
     assert 'command -v "$compiler"' in text
     assert "exit 1" in text
+
+
+def apt_packages(text: str) -> set[str]:
+    """Package names on the `apt-get install` lines of a Dockerfile."""
+    pkgs: set[str] = set()
+    for m in re.finditer(r"apt-get install([^&|;\n]*(?:\\\n[^&|;\n]*)*)", text):
+        for tok in m.group(1).replace("\\\n", " ").split():
+            if not tok.startswith("-"):
+                pkgs.add(tok)
+    return pkgs
+
+
+def browser_problems(text: str) -> list[str]:
+    pkgs = apt_packages(text)
+    problems = []
+    if "chromium" not in pkgs:
+        problems.append("chromium")
+    if not any(p.startswith("fonts-") for p in pkgs):
+        problems.append("fonts")
+    return problems
+
+
+def test_worker_dockerfile_installs_chromium_and_fonts():
+    assert browser_problems(WORKER.read_text()) == []
+
+
+def test_removing_chromium_or_fonts_is_reported():
+    text = WORKER.read_text()
+    assert browser_problems(text.replace("chromium fonts-", "fonts-", 1)) == ["chromium"]
+    no_fonts = re.sub(r"fonts-[\w-]+", "", text)
+    assert browser_problems(no_fonts) == ["fonts"]
+
+
+def test_worker_smoke_runs_headless_chromium():
+    text = SMOKE.read_text()
+    for needle in ("chromium", "--headless", "--no-sandbox", "--dump-dom", "data:text/html"):
+        assert needle in text, needle

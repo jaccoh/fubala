@@ -174,10 +174,11 @@ def test_coordinator_agent_activates_plans_and_logs(tmp_path, monkeypatch):
         assert rows[kind]["actor_role"] == "agent" and rows[kind]["by"] == " lead "
 
 
-def test_non_coordinator_agent_refused(tmp_path, monkeypatch):
+def test_non_coordinator_agent_refused(tmp_path, monkeypatch, fresh_pg_schema):
     cases = (("Lead", {"by": "other"}), ("Lead", None), ("", {"by": "lead"}))
     for i, (coordinator, body) in enumerate(cases):
         (tmp_path / str(i)).mkdir()
+        fresh_pg_schema()
         app = _agent_client(tmp_path / str(i), monkeypatch, coordinator)
         with TestClient(app) as c:
             h = _agent(c)

@@ -5,7 +5,7 @@ not an API key: sent as x-api-key the API answers "credit balance too low",
 because the subscription does not pay for raw API calls. Only the Claude Code
 CLI may use it. So every non-code phase (spec, AI review, chat) runs as one
 non-interactive `claude -p` call with no tools, the prompt on stdin and the
-result read from `--output-format json`.
+result read from `--output-format stream-json`.
 
 The token exists only in the child env dict (the same one the headless code
 phase builds) and the child's memory: never in argv, never logged, and every
@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import signal
 import tempfile
@@ -27,7 +28,7 @@ from typing import Any
 from .. import code_graph
 from .. import headless as hx
 from ..registry import ResolvedModel
-from .gateway import Delta, GatewayError, StreamEvent, Usage
+from .gateway import Delta, GatewayError, OutputLimitError, StreamEvent, Usage
 
 # wall-clock bound for one completion; a spec on a big story can take minutes
 CLI_TIMEOUT_SECONDS = 600.0
@@ -41,6 +42,13 @@ LIMIT_MARKERS = (
 )
 
 RESULT_CAP = 2000
+
+# the setting named by OutputLimitError when the caller sends no output limit
+CLI_DEFAULT_SETTING = "CLAUDE_CODE_MAX_OUTPUT_TOKENS, no Fubala setting"
+OUTPUT_LIMIT_MARKERS = ("output token maximum", "claude_code_max_output_tokens")
+# how a restarted or repeated continuation is recognised in a joined answer
+RESTART_PREFIX = 80
+OVERLAP_MIN = 40
 
 # never available to any CLI session, whatever --tools says: nothing a session
 # may write, run or fetch with (the phases that read get Read, Grep, Glob only)
@@ -103,7 +111,7 @@ async def _spawn_streaming(
 ) -> tuple[int, bytes, bytes]:
     """Like _spawn, but reads stdout line by line into a usage tally and kills
     the group once it passes `ceiling` (TokenCeilingHit). The returned stdout
-    is the `result` event line, which is what parse_cli_result reads."""
+    is every line read."""
     proc = await asyncio.create_subprocess_exec(
         *argv,
         stdin=asyncio.subprocess.PIPE,
@@ -115,6 +123,7 @@ async def _spawn_streaming(
         limit=64 * 1024 * 1024,
     )
     tally = hx.UsageTally()
+    lines: list[bytes] = []
     assert proc.stdin and proc.stdout and proc.stderr
 
     async def pump() -> bytes:
@@ -127,6 +136,7 @@ async def _spawn_streaming(
             except (BrokenPipeError, ConnectionResetError):
                 pass
             async for raw in proc.stdout:  # type: ignore[union-attr]
+                lines.append(raw)
                 if tally.feed(raw.decode("utf-8", "replace")) > ceiling:
                     _kill(proc.pid)
                     await proc.wait()
@@ -145,8 +155,7 @@ async def _spawn_streaming(
     except asyncio.CancelledError:
         _kill(proc.pid)
         raise
-    out = (tally.result_line or "").encode()
-    return proc.returncode or 0, out, err
+    return proc.returncode or 0, b"".join(lines), err
 
 
 def _kill(pid: int) -> None:
@@ -156,19 +165,92 @@ def _kill(pid: int) -> None:
         pass
 
 
-def _parse(stdout: bytes) -> dict[str, Any] | None:
-    """The `result` object of --output-format json (an array in some CLI
-    versions: take the last result entry)."""
+def _parse(stdout: bytes) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """(events, result object) of the CLI's stdout: stream-json lines, one
+    result object, or an array (some CLI versions)."""
+    text = stdout.decode("utf-8", "replace")
     try:
-        data = json.loads(stdout.decode("utf-8", "replace"))
+        parsed = json.loads(text)
     except ValueError:
+        parsed = []
+        for line in text.split("\n"):
+            try:
+                parsed.append(json.loads(line))
+            except ValueError:
+                continue
+    events = [e for e in (parsed if isinstance(parsed, list) else [parsed]) if isinstance(e, dict)]
+    data = next((e for e in reversed(events) if e.get("type") == "result"), None)
+    if data is None and isinstance(parsed, dict) and "type" not in parsed:
+        data = parsed
+    return events, data
+
+
+def _final_messages(events: list[dict[str, Any]]) -> tuple[list[list[str]], str | None]:
+    """(text blocks per message of the final answer, stop_reason of the last
+    message). The final answer starts after the last tool call or result;
+    subagent events and repeated events are ignored."""
+    messages: dict[object, list[str]] = {}
+    seen: set[str] = set()
+    stop = None
+    for n, event in enumerate(events):
+        kind = event.get("type")
+        msg = event.get("message")
+        if event.get("parent_tool_use_id") is not None or not isinstance(msg, dict):
+            continue
+        uuid = event.get("uuid")
+        if uuid:
+            if uuid in seen:
+                continue
+            seen.add(uuid)
+        content = msg.get("content")
+        blocks = [c for c in content if isinstance(c, dict)] if isinstance(content, list) else []
+        if kind == "user" and any(c.get("type") == "tool_result" for c in blocks):
+            messages.clear()
+        elif kind == "assistant":
+            stop = msg.get("stop_reason")
+            for block in blocks:
+                if block.get("type") == "tool_use":
+                    messages.clear()
+                elif block.get("type") == "text" and block.get("text"):
+                    messages.setdefault(msg.get("id") or n, []).append(str(block["text"]))
+    return list(messages.values()), stop
+
+
+def _overlaps(before: str, after: str) -> bool:
+    """True when at least OVERLAP_MIN characters ending `before` also start
+    `after`."""
+    if len(after) < OVERLAP_MIN:
+        return False
+    head = after[:OVERLAP_MIN]
+    at = before.find(head)
+    while at != -1:
+        if after.startswith(before[at:]):
+            return True
+        at = before.find(head, at + 1)
+    return False
+
+
+def _is_json(line: str) -> bool:
+    try:
+        json.loads(line)
+    except ValueError:
+        return False
+    return True
+
+
+def _join(parts: list[str], result: str) -> str | None:
+    """The parts of one answer joined, or None when the join is uncertain."""
+    joined = "".join(parts)
+    if not joined.endswith(result):
         return None
-    if isinstance(data, list):
-        data = next(
-            (d for d in reversed(data) if isinstance(d, dict) and d.get("type") == "result"),
-            None,
-        )
-    return data if isinstance(data, dict) else None
+    if any(line.startswith("{") and not _is_json(line) for line in joined.split("\n")):
+        return None
+    for i in range(1, len(parts)):
+        if any(parts[i].startswith(p[:RESTART_PREFIX]) for p in parts[:i]):
+            return None
+        if _overlaps("".join(parts[:i]), parts[i]):
+            return None
+    return joined
 
 
 def _fail(
@@ -208,7 +290,6 @@ def build_cli_session(
     effort: str | None = None,
     mcp_config: str | None = None,
     add_dirs: list[str] | None = None,
-    stream: bool = False,
 ) -> tuple[list[str], dict[str, str], str]:
     """Pure: (argv, env, prompt) of one `claude -p` session. `cli_tools` is
     the --tools value ("" = no tools); `effort` is the --effort level, no flag
@@ -237,8 +318,7 @@ def build_cli_session(
         env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(max_output_tokens)
     argv = [
         hx.CLAUDE_BIN, "-p",
-        *(["--output-format", "stream-json", "--verbose"] if stream
-          else ["--output-format", "json"]),
+        "--output-format", "stream-json", "--verbose",
         "--model", resolved.model_id, "--tools", cli_tools, "--no-session-persistence",
         "--disallowedTools", *DISALLOWED_TOOLS,
     ]
@@ -270,25 +350,50 @@ def parse_cli_result(
     *,
     allow_turn_cap: bool = False,
     model: str | None = None,
+    max_output_tokens: int | None = None,
+    output_setting: str = CLI_DEFAULT_SETTING,
 ) -> tuple[str, Usage]:
     """Pure: the finished session's (rc, stdout, stderr) -> (result text,
     usage), or GatewayError (limit markers map to `rate limit`); every string
     is redacted of the token. A session that hit its --max-turns cap (result
     subtype `error_max_turns`) reports it as `usage.turn_cap`; with
-    `allow_turn_cap` it is returned (text possibly empty) instead of raised."""
+    `allow_turn_cap` it is returned (text possibly empty) instead of raised.
+    A final answer spread over several messages is joined; one over the output
+    limit, or with an uncertain join, raises OutputLimitError naming
+    `max_output_tokens` and `output_setting`."""
     out = stdout.encode() if isinstance(stdout, str) else stdout
     err = stderr.encode() if isinstance(stderr, str) else stderr
-    data = _parse(out)
+    events, data = _parse(out)
     capped = bool(data) and data.get("subtype") == MAX_TURNS_SUBTYPE  # type: ignore[union-attr]
     if capped and allow_turn_cap:
         text = data.get("result")  # type: ignore[union-attr]
         return _redact(text, key) if isinstance(text, str) else "", Usage(
             prompt_tokens=0, completion_tokens=0, finish_reason="stop", turn_cap=True
         )
+    parts, last_stop = _final_messages(events)
+
+    def over_limit(reported: str = "") -> OutputLimitError:
+        found = re.search(r"(\d+) output token maximum", reported)
+        limit = max_output_tokens or (found.group(1) if found else "CLI default")
+        return OutputLimitError(
+            f"answer over the output limit ({limit}, {output_setting})", model=model
+        )
+
+    if {(data or {}).get("stop_reason"), last_stop} & {"max_tokens", "length"}:
+        raise over_limit()
     if data is None or data.get("is_error") or rc != 0:
         text = str((data or {}).get("result") or "")
+        if data is not None and data.get("is_error"):
+            reported = f"{text} {json.dumps(data)}"
+            if any(marker in reported.lower() for marker in OUTPUT_LIMIT_MARKERS):
+                raise over_limit(reported)
         if not text:
-            text = (err or out).decode("utf-8", "replace")[-RESULT_CAP:] or f"exit code {rc}"
+            # never stream content: a stray "429" there would read as a limit
+            if any("type" in e for e in events):
+                fallback = err or (json.dumps(data).encode() if data else b"")
+            else:
+                fallback = err or out
+            text = fallback.decode("utf-8", "replace")[-RESULT_CAP:] or f"exit code {rc}"
         raise _fail(provider_id, text, key, model=model)
     text = data.get("result")
     if not isinstance(text, str) or not text.strip():
@@ -296,16 +401,20 @@ def parse_cli_result(
             f"[{provider_id}] claude CLI returned an empty result "
             f"({data.get('subtype') or 'no subtype'})"
         )
+    if len(parts) >= 2:
+        joined = _join(["".join(blocks) for blocks in parts], text)
+        if joined is None:
+            raise over_limit()
+        text = joined
     usage = data.get("usage") or {}
     prompt_tokens = sum(
         int(usage.get(k) or 0)
         for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
     )
-    stop = data.get("stop_reason")
     return _redact(text, key), Usage(
         prompt_tokens=prompt_tokens,
         completion_tokens=int(usage.get("output_tokens") or 0),
-        finish_reason="length" if stop in ("max_tokens", "length") else "stop",
+        finish_reason="stop",
         turn_cap=capped,
     )
 
@@ -325,6 +434,7 @@ async def _run_cli(
     allow_turn_cap: bool = False,
     add_dirs: list[str] | None = None,
     token_ceiling: int = 0,
+    output_setting: str = CLI_DEFAULT_SETTING,
 ) -> tuple[str, Usage]:
     """One local `claude -p` session; returns (result text, usage) or raises
     GatewayError."""
@@ -332,7 +442,7 @@ async def _run_cli(
     argv, claude_env, prompt = build_cli_session(
         resolved, key, messages, cli_tools=cli_tools, max_turns=max_turns,
         max_output_tokens=max_output_tokens, effort=effort, mcp_config=mcp_config,
-        add_dirs=add_dirs, stream=token_ceiling > 0,
+        add_dirs=add_dirs,
     )
     assert key  # build_cli_session raised otherwise
     env = {**hx._host_env(), **claude_env}
@@ -360,7 +470,8 @@ async def _run_cli(
         shutil.rmtree(workdir, ignore_errors=True)
     return parse_cli_result(
         provider.id, key, rc, out, err, allow_turn_cap=allow_turn_cap,
-        model=resolved.canonical,
+        model=resolved.canonical, max_output_tokens=max_output_tokens,
+        output_setting=output_setting,
     )
 
 
@@ -381,7 +492,7 @@ async def stream_claude_code(
         )
     text, usage = await _run_cli(
         resolved, key, messages, cli_tools="", max_output_tokens=max_output_tokens,
-        effort=effort,
+        effort=effort, output_setting="FUBALA_MAX_OUTPUT_TOKENS",
     )
     yield Delta(text)
     yield usage
@@ -407,6 +518,7 @@ async def run_cli_agent(
     allow_turn_cap: bool = False,
     add_dirs: list[str] | None = None,
     token_ceiling: int = 0,
+    output_setting: str = CLI_DEFAULT_SETTING,
 ) -> tuple[str, Usage]:
     """A tool phase (spec) as ONE Claude Code agent session in `cwd` with the
     built-in tools instead of Fubala's tool loop. The final result text is
@@ -415,5 +527,5 @@ async def run_cli_agent(
         resolved, key, messages, cli_tools=cli_tools, cwd=cwd,
         max_turns=max_turns, max_output_tokens=max_output_tokens, timeout=timeout,
         effort=effort, mcp_config=mcp_config, allow_turn_cap=allow_turn_cap,
-        add_dirs=add_dirs, token_ceiling=token_ceiling,
+        add_dirs=add_dirs, token_ceiling=token_ceiling, output_setting=output_setting,
     )

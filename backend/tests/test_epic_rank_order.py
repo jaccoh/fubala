@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from sqlmodel import Session
 from test_provider_hold_wait import _runner
 from test_slots import make_runner
@@ -18,6 +19,7 @@ from app.models import (
     StoryStatus,
 )
 from app.runner import (
+    SLOT_WAIT_LIMIT_S,
     epic_rank_order,
     epic_ranks,
     fair_order_key,
@@ -159,3 +161,22 @@ def test_pickup_order_matches_tick_launch(tmp_path, monkeypatch):
     assert fair != expected
     asyncio.run(runner._tick(1))
     assert launched == expected
+
+
+@pytest.mark.parametrize(
+    ("waited", "order"),
+    [(SLOT_WAIT_LIMIT_S, ["n", "u"]), (SLOT_WAIT_LIMIT_S - 1, ["u", "n"])],
+    ids=["past-the-limit", "below-the-limit"],
+)
+def test_start_limit_puts_a_normal_story_before_a_newer_urgent_one(waited, order):
+    normal, urgent = _story("n"), _story("u", urgent=True)
+    normal.startable_since = NOW - timedelta(seconds=waited)
+    assert _ids(_fair([urgent, normal])) == order
+
+
+def test_aged_stories_lead_their_project_oldest_first():
+    s = [_story("u", urgent=True), _story("new"), _story("old"), _story("r1")]
+    s[1].startable_since = NOW - timedelta(seconds=SLOT_WAIT_LIMIT_S + 1)
+    s[2].startable_since = NOW - timedelta(seconds=SLOT_WAIT_LIMIT_S + 2)
+    out = epic_rank_order(_fair(s), {"new": 5, "old": 9, "r1": 1}, {"new", "old"})
+    assert _ids(out) == ["old", "new", "u", "r1"]

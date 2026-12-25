@@ -11,7 +11,10 @@ name: ci
 #       the branch -- no event needed, we tested the actual result. Merges by
 #       the actions token start no workflows, so the land job dispatches
 #       build.yaml (workflow_dispatch) itself after its own merge into main
-#       succeeds (proto/** gets no image);
+#       succeeds (proto/** gets no image); when the PR touched
+#       docker/worker.Dockerfile or docker/worker-smoke.sh it also
+#       dispatches worker-image.yaml (its push trigger never fires for
+#       a token merge);
 #       a coordinator merge of a CI PR triggers build.yaml via the normal
 #       push event. A promote PR (head proto/*, base main) is never
 #       auto-merged: it waits for the coordinator.
@@ -601,6 +604,26 @@ jobs:
                   200|204) echo "dispatched image build for main @ ${TESTED}" ;;
                   *) echo "image build dispatch failed (HTTP ${DISPATCH}):"; head -c 500 /tmp/dispatch-body; echo; exit 1 ;;
                 esac
+                # The worker image has its own push trigger, which a token
+                # merge never fires: dispatch it when the PR changed its inputs.
+                PAGE=1; WORKER_CHANGED=0
+                while :; do
+                  FILES=$(curl -sS -H "${AUTH}" "${API}/pulls/${PR}/files?limit=50&page=${PAGE}")
+                  echo "${FILES}" | grep -q '"filename"' || break
+                  if echo "${FILES}" | tr -d ' \n' | grep -Eq '"filename":"docker/(worker\.Dockerfile|worker-smoke\.sh)"'; then
+                    WORKER_CHANGED=1; break
+                  fi
+                  PAGE=$((PAGE + 1))
+                done
+                if [ "${WORKER_CHANGED}" = "1" ]; then
+                  WDISPATCH=$(curl -sS -o /tmp/wdispatch-body -w '%{http_code}' -X POST \
+                    -H "${AUTH}" -H "Content-Type: application/json" \
+                    -d '{"ref":"main"}' "${API}/actions/workflows/worker-image.yaml/dispatches")
+                  case "${WDISPATCH}" in
+                    200|204) echo "dispatched worker image build for main" ;;
+                    *) echo "worker image dispatch failed (HTTP ${WDISPATCH}):"; head -c 500 /tmp/wdispatch-body; echo; exit 1 ;;
+                  esac
+                fi
               else
                 echo "landed on ${BASE}; no image build for prototype branches"
               fi ;;

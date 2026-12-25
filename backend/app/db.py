@@ -13,6 +13,7 @@ from sqlmodel import Session, SQLModel, create_engine
 
 from . import models  # noqa: F401  (registers tables)
 from .config import Settings
+from .memory_models import memory_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -145,6 +146,8 @@ def _sqlite_pragmas(dbapi_connection, _connection_record) -> None:
 
 def init_db(engine: Engine) -> None:
     SQLModel.metadata.create_all(engine)
+    if engine.dialect.name == "postgresql":
+        memory_metadata.create_all(engine)
 
 
 @contextmanager

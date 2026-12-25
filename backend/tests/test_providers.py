@@ -257,6 +257,18 @@ def test_story_default_model_rule(client):
     assert registry.story_default_model({}) is None
 
 
+def test_fresh_claude_max_fallbacks_are_5_6(client):
+    registry = client.app.state.registry
+    client.post(
+        "/api/v1/providers/claude-max/key",
+        json={"key": "sk-ant-oat01-phase-test-token-0123456789"},
+    )
+    assert registry.default_model() == "claude-max/claude-sonnet-5-6"
+    assert registry.story_default_model({}) == "claude-max/claude-opus-5-6"
+    for model in ("claude-opus-5-5", "claude-sonnet-5-5"):
+        assert registry.resolve(f"claude-max/{model}").model_id == model
+
+
 def test_create_story_with_skill_is_rejected(client):
     res = client.post("/api/v1/stories", json={"title": "x", "skill": "low"})
     assert res.status_code == 400
@@ -752,6 +764,9 @@ def test_credit_balance_error_fails_story_as_infrastructure(client):
     from app.models import Story
     from app.providers import GatewayError
 
+    # scheduler hard-off: the live scheduler would pick up the IN_PROGRESS story and
+    # the echo runner would rewrite its model to echo/dev
+    client.portal.call(client.app.state.story_runner.stop)
     sid = client.post("/api/v1/stories", json={"title": "Credit"}).json()["id"]
     with Session(client.app.state.engine) as db:
         s = db.get(Story, sid)

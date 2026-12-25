@@ -11,6 +11,7 @@ import threading
 
 import pytest
 from conftest import MINIMAL_SPEC
+from test_claude_code import stream_of, two_part_stream
 from test_claude_code_phases import _spec_spawn, _story, _wait_spec
 from test_headless import _headless_client, _wait_for_status
 from test_pod_spec import SpecKube, no_local_cli, pod_client, pod_env  # noqa: F401
@@ -18,6 +19,7 @@ from test_pod_spec import SpecKube, no_local_cli, pod_client, pod_env  # noqa: F
 from app import headless as hx
 from app import pods
 from app.providers import claude_code as cc
+from app.providers.gateway import LiteLLMGateway
 
 CEILING = 1000
 ERROR = (
@@ -54,9 +56,6 @@ def test_tally_counts_each_message_once_and_skips_cache_read():
     tally.feed(assistant("m1", 150))  # same message again: latest usage wins
     tally.feed("not json")
     assert tally.feed(assistant("m2", 50)) == 200
-    result = json.dumps({"type": "result", "result": "x"})
-    tally.feed(result)
-    assert tally.result_line == result
 
 
 def _resolved():
@@ -69,14 +68,11 @@ def _resolved():
     )
 
 
-def test_stream_flag_only_changes_the_output_format():
+def test_sessions_always_stream():
     msgs = [{"role": "user", "content": "x"}]
-    plain, _, _ = cc.build_cli_session(_resolved(), "k", msgs, cli_tools="")
-    streamed, _, _ = cc.build_cli_session(_resolved(), "k", msgs, cli_tools="", stream=True)
-    assert plain[plain.index("--output-format") + 1] == "json"
-    assert "stream-json" not in plain and "--verbose" not in plain
-    assert streamed[streamed.index("--output-format") + 1] == "stream-json"
-    assert "--verbose" in streamed
+    argv, _, _ = cc.build_cli_session(_resolved(), "k", msgs, cli_tools="")
+    assert argv[argv.index("--output-format") + 1] == "stream-json"
+    assert "--verbose" in argv
 
 
 def test_local_path_kills_the_session_and_fails_deliberately(tmp_path, monkeypatch, gateway):
@@ -153,14 +149,75 @@ def test_ceiling_zero_changes_nothing(tmp_path, monkeypatch, gateway, no_local_c
         client.__exit__(None, None, None)
 
 
-def test_ceiling_zero_local_path_uses_spawn_and_json(tmp_path, monkeypatch, gateway):
+def test_ceiling_zero_local_path_uses_spawn(tmp_path, monkeypatch, gateway):
     calls = _spec_spawn(monkeypatch)
     client = _headless_client(tmp_path, monkeypatch, gateway, spec_token_ceiling=0)
     try:
         story, _ = _story(client, tmp_path)
         _wait_spec(client, story["id"])
         argv = calls[0]["argv"]
-        assert argv[argv.index("--output-format") + 1] == "json"
-        assert "stream-json" not in argv
+        assert argv[argv.index("--output-format") + 1] == "stream-json"
+    finally:
+        client.__exit__(None, None, None)
+
+
+SPEC_HEAD, SPEC_TAIL = MINIMAL_SPEC[:20], MINIMAL_SPEC[20:]
+
+
+def test_local_spec_over_two_messages_is_stored_whole(tmp_path, monkeypatch, gateway):
+    script = tmp_path / "fake-claude"
+    (tmp_path / "stream").write_text(two_part_stream(SPEC_HEAD, SPEC_TAIL))
+    script.write_text(f"#!/bin/sh\ncat > /dev/null\ncat {tmp_path / 'stream'}\n")
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    client = _headless_client(tmp_path, monkeypatch, gateway, spec_token_ceiling=CEILING)
+    monkeypatch.setattr(hx, "CLAUDE_BIN", str(script))
+    try:
+        story, _ = _story(client, tmp_path)
+        spec = _wait_spec(client, story["id"])["spec"]
+        assert MINIMAL_SPEC.strip() in spec
+    finally:
+        client.__exit__(None, None, None)
+
+
+def _cut(text: str) -> bytes:
+    return stream_of(result=text, stop_reason="max_tokens").encode()
+
+
+def test_an_incomplete_spec_fails_without_nudge_or_review(tmp_path, monkeypatch, gateway):
+    calls: list[object] = []
+
+    async def spawn(argv, **kw):
+        calls.append(argv)
+        return 0, _cut(MINIMAL_SPEC), b""
+
+    monkeypatch.setattr(cc, "_spawn", spawn)
+    client = _headless_client(
+        tmp_path, monkeypatch, gateway, spec_token_ceiling=0, spec_max_output_tokens=40100
+    )
+    try:
+        story, _ = _story(client, tmp_path)
+        done = _wait_for_status(client, story["id"], "failed", 60)
+        assert done["error"] == "answer over the output limit (40100, spec_max_output_tokens)"
+        assert not done["spec"] and done["spec_version"] == story["spec_version"]
+        assert len(calls) == 1
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_an_incomplete_ai_spec_review_fails_and_stores_no_review(tmp_path, monkeypatch, gateway):
+    outs = [stream_of(result=MINIMAL_SPEC).encode(), _cut("VERDICT: APPROVED")]
+
+    async def spawn(argv, **kw):
+        return 0, outs.pop(0), b""
+
+    monkeypatch.setattr(cc, "_spawn", spawn)
+    client = _headless_client(tmp_path, monkeypatch, gateway, spec_token_ceiling=0)
+    runner = client.app.state.story_runner
+    runner.gateway = LiteLLMGateway(runner.registry, max_output_tokens=1234)
+    try:
+        story, _ = _story(client, tmp_path)
+        done = _wait_for_status(client, story["id"], "failed", 60)
+        assert done["error"] == "answer over the output limit (1234, FUBALA_MAX_OUTPUT_TOKENS)"
+        assert not done["ai_review"] and not outs
     finally:
         client.__exit__(None, None, None)

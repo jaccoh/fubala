@@ -1,4 +1,5 @@
-"""CI runs on proto/** PRs; the land job lands them on their own base and never auto-lands a promote PR."""
+"""CI runs on proto/** PRs; the land job lands them on their own base and never auto-lands a
+promote PR."""
 
 from pathlib import Path
 

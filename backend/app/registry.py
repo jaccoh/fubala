@@ -243,9 +243,9 @@ class ProviderRegistry:
             )
             candidates = [m for m in candidates if m.provider_id in keyed_ids]
             if candidates:
-                def sort_key(m: ProviderModel) -> tuple[int, int, str]:
+                def sort_key(m: ProviderModel) -> tuple[int, int, int]:
                     skill_penalty = abs(_TIER_RANK.get(m.skill, 1) - 1)
-                    return (skill_penalty, _TIER_RANK.get(m.cost, 1), m.model_id)
+                    return (skill_penalty, _TIER_RANK.get(m.cost, 1), m.id)
 
                 best = sorted(candidates, key=sort_key)[0]
                 return f"{best.provider_id}/{best.model_id}"

@@ -5,7 +5,7 @@
 ARG NODE_IMAGE=node:24.24.0-bookworm-slim
 # 0.13.15 is the first uv release that lists CPython 3.15.3 ("Add CPython 3.14.11 and
 # 3.15.3"): https://github.com/astral-sh/uv/releases/tag/0.13.15
-ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.15
+ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.14.0
 
 FROM ${UV_IMAGE} AS uv
 
@@ -123,14 +123,14 @@ RUN useradd --system --uid 10003 --home-dir /data/home --no-create-home fubala
 # The prefix lives OUTSIDE /data (24 Oct): the pod mounts its volume on /data,
 # which hid the old /data/home/.npm-global install -- `claude` did not exist
 # in the running pod. The build fails here if the binary does not run.
-# PIN: @anthropic-ai/claude-code@2.1.314 — bump deliberately, never by tag;
+# PIN: @anthropic-ai/claude-code@2.1.355 — bump deliberately, never by tag;
 # DISABLE_AUTOUPDATER keeps the pin. Fubala passes `--effort` per phase
 # (app/headless.py, app/providers/claude_code.py); `--max-turns` is a hidden
 # flag in this version (accepted, absent from `claude --help`).
 RUN mkdir -p /opt/claude-code /data/home /data/cache \
  && chown -R 10003:10003 /opt/claude-code /data/home /data/cache \
  && su -s /bin/sh fubala -c \
-      'npm_config_cache=/tmp/npm-build-cache npm install -g --prefix /opt/claude-code @anthropic-ai/claude-code@2.1.314 \
+      'npm_config_cache=/tmp/npm-build-cache npm install -g --prefix /opt/claude-code @anthropic-ai/claude-code@2.1.355 \
        && rm -rf /tmp/npm-build-cache && /opt/claude-code/bin/claude --version'
 # code-review-graph (story code graph, app/code_graph.py) in its OWN env: it needs
 # mcp<2 while the backend runs mcp 2. PIN: backend/pyproject.toml [tool.fubala].

@@ -1880,6 +1880,7 @@ def test_a_project_runs_one_train_ci_at_a_time(tmp_path, monkeypatch):
         from app import train as train_module
 
         monkeypatch.setattr(train_module, "train_ci_hold", lambda db: None)
+        monkeypatch.setattr(train_module, "train_ci_pickup_hold", lambda db: None)
         t = Train(client, server, project["id"])
         _run_story(client, project["id"])
         first = _depart(t, 1, what="the first batch to open")

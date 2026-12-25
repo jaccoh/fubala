@@ -17,8 +17,9 @@ from test_stories import create_story
 
 from app import pods
 from app.main import create_app
-from app.models import StoryEvent, StoryStatus, utcnow
+from app.models import Story, StoryEvent, StoryStatus, utcnow
 from app.routers import status as status_router
+from app.runner import SLOT_WAIT_LIMIT_S, _HeadlessRequeued, _run_verify_command
 
 
 @pytest.fixture(autouse=True)
@@ -184,6 +185,13 @@ def notes(runner, story_id):
     return [n for n in out if str(n.get("kind", "")).startswith("pod_")]
 
 
+def notes_of(runner, story_id, kind):
+    with Session(runner.engine) as db:
+        rows = db.exec(select(StoryEvent).where(StoryEvent.story_id == story_id)).all()
+    out = [json.loads(r.data) for r in rows if r.kind == "note"]
+    return [n for n in out if n.get("kind") == kind]
+
+
 def wait_events(runner, story_id):
     return [(n["kind"], n["wait_kind"]) for n in notes(runner, story_id)]
 
@@ -329,6 +337,168 @@ def test_make_executor_writes_pod_events_as_notes(tmp_path, monkeypatch):
         "pod_deleted",
     ]
     assert {n["pod"] for n in got} == {kube.created[0]["metadata"]["name"]}
+
+
+# ---- pods that end during a slot wait ----------------------------------------------
+
+
+class EndingKube(FakeKube):
+    """Pods named in `ended` read as that state (None = the pod is gone)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.ended: dict[str, dict | None] = {}
+
+    def read_pod(self, name):
+        if name in self.ended:
+            return self.ended[name]
+        return super().read_pod(name)
+
+
+def pod_runner(tmp_path, fake_bundle):
+    runner = make_runner(tmp_path, SlotGateway(), test_slots=1)
+    sid = add_story(runner, "s", StoryStatus.EXECUTING)
+    kube = EndingKube()
+    events: list = []
+    executor, clock = make_executor(kube, events)
+    fake_bundle["clock"] = clock
+    executor.prepare()
+    runner._executors[sid] = executor
+    return runner, sid, kube, executor, clock, events
+
+
+async def wait_for_slot(pool, slot, sid, while_waiting):
+    """Queue `sid` behind another holder, run `while_waiting`, then grant."""
+    pool.resize(1)
+    await pool.acquire("other")
+    task = asyncio.ensure_future(slot())
+    for _ in range(1000):
+        if sid in pool.waiting():
+            break
+        await asyncio.sleep(0)
+    assert sid in pool.waiting()
+    while_waiting()
+    pool.release("other")
+    await asyncio.wait_for(task, 30)
+
+
+@pytest.mark.parametrize("state", [{"phase": "Failed", "node": "dev1"}, None])
+def test_a_pod_ended_in_the_test_slot_wait_is_replaced_before_the_verify(
+    tmp_path, fake_bundle, state
+):
+    runner, sid, kube, executor, _, events = pod_runner(tmp_path, fake_bundle)
+    first = executor.pod_name
+    results = []
+
+    async def verify():
+        async with runner._test_slot(sid):
+            results.append(
+                await asyncio.to_thread(
+                    _run_verify_command, tmp_path, "true", 600.0, None, sid, executor
+                )
+            )
+
+    asyncio.run(
+        wait_for_slot(
+            runner._test_pool, verify, sid, lambda: kube.ended.update({first: state})
+        )
+    )
+
+    assert results[0][0] == 0 and not executor.disabled
+    assert len(kube.created) == 2 and executor.pod_name != first
+    assert kube.deleted == [first]
+    assert [d["reason"] for k, d in events if k == "pod_deleted"] == ["ended_in_wait"]
+    with Session(runner.engine) as db:
+        assert db.get(Story, sid).status == StoryStatus.EXECUTING
+
+
+@pytest.mark.parametrize(
+    ("waited", "replaced"), [(SLOT_WAIT_LIMIT_S, True), (10.0, False)], ids=["long", "short"]
+)
+def test_only_a_long_wait_replaces_a_live_pod_with_too_little_time_left(
+    tmp_path, fake_bundle, waited, replaced
+):
+    runner, sid, kube, executor, clock, _ = pod_runner(tmp_path, fake_bundle)
+    pool_clock = Clock()
+    runner._test_pool.clock = pool_clock
+    first = executor.pod_name
+    clock.now = pods.pod_deadline(executor.settings) - 60.0
+
+    async def take():
+        async with runner._test_slot(sid):
+            pass
+
+    asyncio.run(
+        wait_for_slot(runner._test_pool, take, sid, lambda: pool_clock.sleep(waited))
+    )
+
+    assert kube.deleted == ([first] if replaced else [])
+    assert (executor.pod_name is None) == replaced
+
+
+@pytest.mark.parametrize("passes", [True, False], ids=["replaced", "refused"])
+def test_a_pod_ended_in_the_model_slot_wait(tmp_path, fake_bundle, monkeypatch, passes):
+    runner, sid, kube, executor, _, _ = pod_runner(tmp_path, fake_bundle)
+    first = executor.pod_name
+    if not passes:
+
+        async def refuse(story_id):
+            return False
+
+        monkeypatch.setattr(runner, "_fallback_gate", refuse)
+    entered = []
+
+    async def take():
+        async with runner._model_slot(sid):
+            entered.append(executor.pod_name)
+
+    scenario = wait_for_slot(
+        runner._model_pool, take, sid, lambda: kube.ended.update({first: None})
+    )
+    if passes:
+        asyncio.run(scenario)
+        assert len(kube.created) == 2 and entered == [executor.pod_name] != [first]
+    else:
+        with pytest.raises(_HeadlessRequeued):
+            asyncio.run(scenario)
+        assert entered == [] and len(kube.created) == 1
+    assert runner._model_pool.holders() == []
+
+
+def test_one_note_per_long_slot_wait(tmp_path):
+    runner = make_runner(tmp_path, SlotGateway(), test_slots=1)
+    long_id = add_story(runner, "long", StoryStatus.HUMAN_REVIEW)
+    short_id = add_story(runner, "short", StoryStatus.HUMAN_REVIEW)
+    clock = Clock()
+    runner._test_pool.clock = clock
+
+    async def scenario():
+        runner._test_pool.resize(1)
+        await runner._test_pool.acquire("other")
+        tasks = [asyncio.ensure_future(runner._test_pool.acquire(long_id))]
+        await asyncio.sleep(0)
+        clock.sleep(SLOT_WAIT_LIMIT_S)
+        tasks.append(asyncio.ensure_future(runner._test_pool.acquire(short_id)))
+        await asyncio.sleep(0)
+        assert runner._test_pool.waiting() == [long_id, short_id]
+        for _ in range(3):
+            await runner._tick(1)
+            clock.sleep(5.0)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+    assert notes_of(runner, long_id, "slot_wait_long") == [
+        {
+            "kind": "slot_wait_long",
+            "wait_kind": "test_slot",
+            "wait_s": SLOT_WAIT_LIMIT_S,
+            "limit_s": SLOT_WAIT_LIMIT_S,
+        }
+    ]
+    assert notes_of(runner, short_id, "slot_wait_long") == []
 
 
 # ---- the capacity summary -----------------------------------------------------------

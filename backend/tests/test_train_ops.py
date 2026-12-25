@@ -453,3 +453,102 @@ def test_force_merge_then_ff_lands_every_member(tmp_path, monkeypatch):
             ),
             what="every member done",
         )
+
+
+def _green_check(t, batch):
+    from sqlmodel import Session
+
+    from app import train
+    from app.models import Project, TrainBatch
+
+    with Session(t.client.app.state.engine) as db:
+        project = db.get(Project, t.project_id)
+        return train._ci_green(project, db.get(TrainBatch, batch["id"]))
+
+
+def test_ci_green_accepts_all_skipped_with_combined_success(tmp_path, monkeypatch):
+    with train_env(tmp_path, monkeypatch) as (t, _server, _s, batch):
+        _ci(t, batch, {"test pr / test (pull_request)": "skipped"}, "success")
+        assert "all contexts green" in _green_check(t, batch)
+
+
+def test_ci_green_refuses_failure_pending_and_no_contexts(tmp_path, monkeypatch):
+    from app.train import TrainOpError
+
+    with train_env(tmp_path, monkeypatch) as (t, _server, _s, batch):
+        _ci(t, batch, {"a": "success", "b": "failure"}, "failure")
+        with pytest.raises(TrainOpError) as e:
+            _green_check(t, batch)
+        assert e.value.status == 409 and "b (failure)" in str(e.value)
+        _ci(t, batch, {"a": "success", "b": "pending"}, "pending")
+        with pytest.raises(TrainOpError) as e:
+            _green_check(t, batch)
+        assert e.value.status == 409
+        _ci(t, batch, {}, "success")
+        with pytest.raises(TrainOpError) as e:
+            _green_check(t, batch)
+        assert e.value.status == 409
+
+
+def test_force_merge_lands_an_all_skipped_batch(tmp_path, monkeypatch):
+    with train_env(tmp_path, monkeypatch) as (t, server, _s, batch):
+        _ci(t, batch, {"test pr / test (pull_request)": "skipped"}, "success")
+        res = _post(
+            t,
+            f"batches/{batch['id']}/force-merge",
+            {"by": "ops", "reason": "skipped checks"},
+        )
+        assert res.status_code == 200, res.text
+        assert len(server.merges) == 1
+
+
+def _set_target(t, batch: dict, target: str) -> None:
+    from sqlmodel import Session
+
+    from app.models import TrainBatch
+
+    with Session(t.client.app.state.engine) as db:
+        row = db.get(TrainBatch, batch["id"])
+        row.target_branch = target
+        db.add(row)
+        db.commit()
+
+
+def test_tick_merges_a_green_all_skipped_proto_batch(tmp_path, monkeypatch):
+    from test_merge_train import _git
+
+    with train_env(tmp_path, monkeypatch) as (t, server, sids, batch):
+        _set_target(t, batch, "proto/system-one-bench")
+        _ci(t, batch, {"test pr / test (pull_request)": "skipped"}, "success")
+        wait_for(lambda: server.merges, what="the poll to merge the proto batch")
+        # the fake forge merges nothing: advance the branch as Gitea would
+        repo = t._repo
+        _git(repo, "fetch", "-q", "origin")
+        _git(repo, "merge", "--ff-only", f"origin/train/{batch['id']}")
+        _git(repo, "push", "-q", "origin", "HEAD:refs/heads/proto/system-one-bench")
+        _git(repo, "reset", "-q", "--hard", "origin/main")
+        # the next tick sees the merge and runs the member landing
+        wait_for(
+            lambda: next(b for b in t.batches() if b["id"] == batch["id"])["state"]
+            == "merged",
+            what="the batch to be marked merged",
+        )
+        wait_for(
+            lambda: all(
+                t.client.get(f"/api/v1/stories/{sid}").json()["status"] == "done"
+                for sid in sids
+            ),
+            what="every member done",
+        )
+        assert len(server.merges) == 1
+        assert server.merges[0]["head_commit_id"] == batch["head_sha"]
+
+
+def test_tick_leaves_a_green_main_batch_to_the_ci_land_job(tmp_path, monkeypatch):
+    with train_env(tmp_path, monkeypatch) as (t, server, _sids, batch):
+        ticks = _count_train_ticks(monkeypatch)
+        _ci(t, batch, {"test pr / test (pull_request)": "skipped"}, "success")
+        seen = ticks[0]
+        wait_for(lambda: ticks[0] >= seen + 4, what="ticks over the green batch")
+        assert next(b for b in t.batches() if b["id"] == batch["id"])["ci_status"] == "success"
+        assert server.merges == []

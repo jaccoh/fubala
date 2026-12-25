@@ -214,6 +214,11 @@ interface VerifyResult {
   counts?: VerifyCounts | null;
   mismatch?: string | null;
   baseline?: { main_ran: number; flag: string } | null;
+  failed_tests?: string[];
+  failed_tests_omitted?: number;
+  /** the green in-round suite of `ran_at` stood in for this verify run */
+  reused?: boolean;
+  ran_at?: string | null;
 }
 
 export interface VerifyLaneCounts {
@@ -304,6 +309,11 @@ export interface EvidenceVerify {
   counts?: VerifyCounts | null;
   mismatch?: string | null;
   baseline?: { main_ran: number; flag: string } | null;
+  failed_tests?: string[];
+  failed_tests_omitted?: number;
+  /** the green in-round suite of `ran_at` stood in for this verify run */
+  reused?: boolean;
+  ran_at?: string | null;
 }
 
 /** Outcome evidence submitted by an external executor for a story. */
@@ -653,6 +663,7 @@ export interface Epic {
   done_count: number;
   waiting_count: number;
   target_branch: string | null;
+  verify_command: string | null;
 }
 
 /** One cron match of a schedule: a filed story, a recorded skip or a failed firing. */

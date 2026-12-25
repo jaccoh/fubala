@@ -16,7 +16,7 @@ from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, SQLModel, select
 
 from app import models  # noqa: F401  (registers the tables on the metadata)
-from app.main import _migrate
+from app.main import _migrate, _rebuild_stories
 
 NOW = "2026-11-28 00:00:00"
 OLD_COLUMNS = (
@@ -240,3 +240,23 @@ def test_migrate_re_adds_every_metadata_column(tmp_path, template_db, table, col
     with Session(engine) as db:
         for mapper in SQLModel._sa_registry.mappers:
             db.exec(select(mapper.class_)).all()
+
+
+def test_migrate_adds_startable_since_and_the_rebuild_keeps_it(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'old.db'}")
+    SQLModel.metadata.create_all(engine)
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE stories DROP COLUMN startable_since"))
+
+    _migrate(engine)
+    assert "startable_since" in _columns(engine, "stories")
+
+    with Session(engine) as db:
+        db.add(models.Story(id="s1", title="t", startable_since=models.utcnow()))
+        db.commit()
+    query = text("SELECT startable_since FROM stories WHERE id='s1'")
+    with engine.connect() as conn:
+        before = conn.execute(query).scalar_one()
+    _rebuild_stories(engine)
+    with engine.connect() as conn:
+        assert before and conn.execute(query).scalar_one() == before

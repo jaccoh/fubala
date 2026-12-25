@@ -9,6 +9,8 @@ from app.models import Story, StoryStatus
 from app.verify_counts import (
     _summary_lines,
     count_mismatch,
+    failed_tests,
+    failed_tests_block,
     parse_summaries,
     trim_output,
 )
@@ -212,3 +214,29 @@ def test_red_run_block_plus_markers_over_cap():
     assert len(res) <= 1500
     for ln in failed:
         assert ln in res
+
+
+def test_failed_tests_reads_failed_and_error_ids():
+    out = (
+        "\x1b[31mFAILED\x1b[0m tests/a.py::test_one - assert 0\n"
+        "ERROR tests/a.py::test_two - fixture broke\n"
+        "ERROR tests/b.py - ImportError: nope\n"
+        "FAILED tests/a.py::test_one - assert 0\n"
+        "ERROR    root:x.py:5 captured log message\n"
+        "FAILED tests/a.py::test_p[a b]\n"
+    )
+    assert failed_tests(out) == (
+        ["tests/a.py::test_one", "tests/a.py::test_two", "tests/b.py", "tests/a.py::test_p[a b]"],
+        0,
+    )
+    assert failed_tests_block([], 0) == ""
+
+
+def test_failed_tests_caps_at_fifty():
+    out = "".join(f"FAILED t.py::test_{n}\n" for n in range(60))
+    ids, omitted = failed_tests(out)
+    assert ids == [f"t.py::test_{n}" for n in range(50)]
+    assert omitted == 10
+    block = failed_tests_block(ids, omitted)
+    assert block.startswith("## Failing tests (60)\nt.py::test_0\n")
+    assert block.endswith("\n... and 10 more")

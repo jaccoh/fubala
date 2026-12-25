@@ -55,15 +55,27 @@ def test_real_dockerfile_is_clean():
 
 
 MUTATIONS = {
-    "copy": (lambda t, p: (t.replace(" backend/.python-version", ""), p), "lacks backend/.python-version"),
+    "copy": (
+        lambda t, p: (t.replace(" backend/.python-version", ""), p),
+        "lacks backend/.python-version",
+    ),
     "pin": (lambda t, p: (t, "3.15\n"), "not 3.14"),
-    "venv-grep": (lambda t, p: (t.replace("'^Python 3\\.14\\.'", "'^Python 3'"), p), "grep missing"),
+    "venv-grep": (
+        lambda t, p: (t.replace("'^Python 3\\.14\\.'", "'^Python 3'"), p),
+        "grep missing",
+    ),
     "smoke-run": (lambda t, p: (t.replace("uvicorn_smoke.py", "other.py"), p), "uvicorn_smoke.py"),
     "no-cc-base": (lambda t, p: (t.replace(NO_CC + "\n", "", 1), p), "missing in base"),
-    "no-cc-runtime": (lambda t, p: (t[: t.rindex(NO_CC)] + t[t.rindex(NO_CC) + len(NO_CC) :], p), "missing in runtime"),
+    "no-cc-runtime": (
+        lambda t, p: (t[: t.rindex(NO_CC)] + t[t.rindex(NO_CC) + len(NO_CC) :], p),
+        "missing in runtime",
+    ),
     "install": (lambda t, p: (t.replace("3.12 3.14 3.15.3", "3.12 3.14"), p), "install missing"),
     "py315-smoke": (lambda t, p: (t.replace("Python 3\\.15\\.3$", "Python 3"), p), "smoke missing"),
-    "expect": (lambda t, p: (t.replace("FUBALA_EXPECT_PYTHON=3.15.3", "FUBALA_EXPECT_PYTHON=3.14"), p), "EXPECT"),
+    "expect": (
+        lambda t, p: (t.replace("FUBALA_EXPECT_PYTHON=3.15.3", "FUBALA_EXPECT_PYTHON=3.14"), p),
+        "EXPECT",
+    ),
 }
 
 

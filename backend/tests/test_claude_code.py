@@ -18,7 +18,13 @@ from app import headless as hx
 from app.headless import HeadlessConfig
 from app.presets import PRESETS
 from app.providers import claude_code as cc
-from app.providers.gateway import Delta, GatewayError, LiteLLMGateway, Usage
+from app.providers.gateway import (
+    Delta,
+    GatewayError,
+    LiteLLMGateway,
+    OutputLimitError,
+    Usage,
+)
 
 TOKEN = "sk-ant-oat01-test-token-do-not-leak-0123456789"
 
@@ -89,6 +95,7 @@ def test_preset_registers_the_kind_and_static_models():
     assert preset["env_key"] == "CLAUDE_CODE_OAUTH_TOKEN"
     models = {m["model_id"]: m["skill"] for m in preset["models"]}
     assert models == {
+        "claude-opus-5-6": "high", "claude-sonnet-5-6": "medium",
         "claude-opus-5-5": "high", "claude-sonnet-5-5": "medium", "claude-haiku-5-5": "low",
     }
 
@@ -168,7 +175,7 @@ def test_success_streams_text_and_usage(monkeypatch):
     assert events[1] == Usage(prompt_tokens=12, completion_tokens=3, finish_reason="stop")
     argv = seen["argv"]
     assert argv[:2] == [hx.CLAUDE_BIN, "-p"]
-    assert argv[argv.index("--output-format") + 1] == "json"
+    assert argv[argv.index("--output-format") + 1] == "stream-json"
     assert argv[argv.index("--model") + 1] == "claude-sonnet-5-5"
     assert argv[argv.index("--tools") + 1] == ""
     assert argv[argv.index("--system-prompt") + 1] == "You write specs."
@@ -213,8 +220,8 @@ def test_tools_are_not_supported_on_this_provider(monkeypatch):
 
 def test_max_tokens_stop_reason_maps_to_length(monkeypatch):
     _mock_spawn(monkeypatch, out=_ok_json(stop_reason="max_tokens"))
-    events = _run([{"role": "user", "content": "hi"}])
-    assert events[-1].finish_reason == "length"
+    with pytest.raises(OutputLimitError, match="FUBALA_MAX_OUTPUT_TOKENS"):
+        _run([{"role": "user", "content": "hi"}])
 
 
 @pytest.mark.parametrize(
@@ -418,3 +425,108 @@ def test_one_model_limit_text_is_a_rate_limit(text):
     err = cc._fail("claude-max", text, "tok", model="claude-max/claude-opus-5-5")
     assert str(err).startswith("[claude-max] rate limit: ")
     assert hx.MODEL_LIMIT_RE.search(str(err)).group(1) in ("Fable", "Opus")
+
+
+# ---- answers spread over several messages -----------------------------------
+
+
+def _msg(msg_id: str, *blocks, stop: str | None = None, parent: str | None = None) -> dict:
+    content = [{"type": "text", "text": b} if isinstance(b, str) else b for b in blocks]
+    return {
+        "type": "assistant", "parent_tool_use_id": parent,
+        "message": {"id": msg_id, "content": content, "stop_reason": stop},
+    }
+
+
+def stream_of(*events: dict, result: str, **extra) -> str:
+    """A constructed stream-json session ending in its `result` event."""
+    last = json.loads(_ok_json(result, **extra))
+    return "".join(json.dumps(e) + "\n" for e in (*events, last))
+
+
+def two_part_stream(head: str, tail: str) -> str:
+    return stream_of(_msg("m1", head), _msg("m2", tail), result=tail)
+
+
+def _text_of(out: str, **kw) -> str:
+    return cc.parse_cli_result("p", TOKEN, 0, out, "", **kw)[0]
+
+
+def test_an_answer_split_mid_word_is_joined():
+    out = two_part_stream("## Goal\nrem", "ove known_wrong from both files.\n")
+    assert _text_of(out) == "## Goal\nremove known_wrong from both files.\n"
+    array = json.dumps([json.loads(line) for line in out.splitlines()])
+    assert _text_of(array) == _text_of(out)
+
+
+def test_text_before_a_tool_call_or_result_and_subagent_text_is_left_out():
+    tool = {"type": "tool_use", "id": "t1", "name": "Read", "input": {}}
+    done = {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1"}]}}
+    resume = {"type": "user", "message": {"content": "Resume."}}
+    out = stream_of(
+        _msg("m0", "Let me look.", tool), done, _msg("m1", "first half, "), resume,
+        _msg("sub", "subagent noise", parent="t1"), _msg("m2", "second half"),
+        result="second half",
+    )
+    assert _text_of(out) == "first half, second half"
+    out = stream_of(_msg("m0", "Narration."), done, _msg("m1", "answer"), result="answer")
+    assert _text_of(out) == "answer"
+
+
+def test_repeated_events_and_blocks_of_one_message_do_not_join():
+    once = {**_msg("m1", "one "), "uuid": "u1"}
+    out = stream_of(once, once, _msg("m2", "two"), result="two")
+    assert _text_of(out) == "one two"
+    blocks = stream_of(_msg("m1", "a"), _msg("m1", "b"), result="  b\n")
+    assert _text_of(blocks) == "  b\n"
+
+
+def test_a_one_message_answer_is_the_result_verbatim():
+    assert _text_of(stream_of(_msg("m1", "text"), result="\n text \n")) == "\n text \n"
+
+
+@pytest.mark.parametrize(
+    "out",
+    [
+        stream_of(_msg("m1", "head "), _msg("m2", "tail"), result="other"),
+        two_part_stream('{"title": "a', 'b" oops\n'),
+        two_part_stream("## Goal\nThe plan is", "## Goal\nThe plan is this."),
+        two_part_stream("intro " + "0123456789" * 5, "0123456789" * 5 + " end"),
+        stream_of(_msg("m1", "half"), result="half", stop_reason="length"),
+        stream_of(_msg("m1", "half", stop="max_tokens"), result="half"),
+        stream_of(
+            result="API Error: exceeded the 32000 output token maximum", is_error=True
+        ),
+    ],
+    ids=["suffix", "json-line", "restart", "overlap", "result-stop", "message-stop", "error"],
+)
+def test_an_uncertain_or_cut_answer_is_over_the_limit(out):
+    with pytest.raises(OutputLimitError, match="answer over the output limit"):
+        _text_of(out)
+
+
+def test_the_output_limit_error_names_the_limit_and_setting():
+    error = stream_of(result="set CLAUDE_CODE_MAX_OUTPUT_TOKENS", is_error=True)
+    with pytest.raises(OutputLimitError) as e:
+        _text_of(error)
+    assert str(e.value) == (
+        "answer over the output limit (CLI default, "
+        "CLAUDE_CODE_MAX_OUTPUT_TOKENS, no Fubala setting)"
+    )
+    with pytest.raises(OutputLimitError, match=r"\(32000, CLAUDE_CODE"):
+        _text_of(stream_of(result="the 32000 output token maximum", is_error=True))
+
+
+def test_a_stream_without_a_result_never_quotes_stream_content():
+    out = json.dumps(_msg("m1", "HTTP 429 rate limit")) + "\n"
+    with pytest.raises(GatewayError) as e:
+        cc.parse_cli_result("p", TOKEN, 3, out, "")
+    assert "exit code 3" in str(e.value) and "429" not in str(e.value)
+
+
+def test_a_limit_that_looks_like_a_marker_is_still_hard():
+    from app.runner import classify_provider_error
+
+    for limit in (40100, 1302):
+        error = OutputLimitError(f"answer over the output limit ({limit}, x)")
+        assert classify_provider_error(error) == "hard"

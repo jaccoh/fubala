@@ -70,6 +70,7 @@ class EpicCreate(BaseModel):
     out_of_scope: str = Field(default="", max_length=20_000)
     done_criterion: str = Field(default="", max_length=20_000)
     target_branch: str | None = None
+    verify_command: str | None = Field(default=None, max_length=2000)
     asked_by: str | None = None
     asked_at: date | None = None
     asked_words: str | None = None
@@ -86,6 +87,7 @@ class EpicUpdate(BaseModel):
     out_of_scope: str | None = Field(default=None, max_length=20_000)
     done_criterion: str | None = Field(default=None, max_length=20_000)
     target_branch: str | None = None
+    verify_command: str | None = Field(default=None, max_length=2000)
     asked_by: str | None = None
     asked_at: date | None = None
     asked_words: str | None = None
@@ -140,6 +142,7 @@ def epic_out(db: Session, epic: Epic) -> dict:
         "out_of_scope": epic.out_of_scope,
         "done_criterion": epic.done_criterion,
         "target_branch": epic.target_branch,
+        "verify_command": epic.verify_command,
         "asked_by": epic.asked_by,
         "asked_at": epic.asked_at.isoformat() if epic.asked_at else None,
         "asked_words": epic.asked_words,
@@ -190,6 +193,8 @@ def create_epic(payload: EpicCreate, request: Request) -> dict:
                 )
             except ValueError as e:
                 raise HTTPException(status_code=422, detail=str(e)) from e
+        if payload.verify_command is not None:
+            fields["verify_command"] = payload.verify_command.strip() or None
         epic = Epic(**fields, state="planned")
         fields.update(apply_ask_fields(epic, payload))
         db.add(epic)
@@ -842,6 +847,11 @@ def update_epic(epic_id: str, payload: EpicUpdate, request: Request) -> dict:
             if value is not None:
                 setattr(epic, field, value)
                 changed[field] = value
+        if "verify_command" in payload.model_fields_set:
+            new_command = (payload.verify_command or "").strip() or None
+            if new_command != epic.verify_command:
+                epic.verify_command = new_command
+                changed["verify_command"] = new_command
         if payload.status in ("done", "archived"):
             epic.state = None
             changed["state"] = None

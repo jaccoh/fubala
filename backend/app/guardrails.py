@@ -62,6 +62,15 @@ def redact_secrets(text: str) -> str:
     return text
 
 
+def secret_pattern_name(text: str) -> str | None:
+    """The name of the first SECRET_PATTERNS entry found in `text`."""
+    for pattern, replacement in SECRET_PATTERNS:
+        if pattern.search(text):
+            label = re.match(r"\[REDACTED:([a-z0-9-]+)\]", replacement)
+            return label.group(1) if label else "credential-assignment"
+    return None
+
+
 def path_denied(rel_path: str, extra_globs: tuple[str, ...] = ()) -> bool:
     name = rel_path.rsplit("/", 1)[-1].lower()
     for pattern in (*DENIED_FILE_PATTERNS, *extra_globs):

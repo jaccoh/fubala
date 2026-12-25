@@ -70,6 +70,12 @@ class HealthOut(BaseModel):
     # first stamp. The board banner renders it as "stalled since".
     scheduler_last_tick: str | None = None
     scheduler_stalled: bool = False
+    # worker image staleness (/health only); never changes status or the code
+    worker_image: str | None = None
+    worker_image_age_days: int | None = None
+    worker_image_newest: str | None = None
+    worker_image_stale: bool = False
+    worker_image_warning: str | None = None
 
 
 class VersionOut(BaseModel):
@@ -628,6 +634,8 @@ class StoryCompactVerify(BaseModel):
     skipped_count: int | None = None
     exit_code: int | None = None
     output_tail: str = Field(default="", description="Last 30 lines of the output")
+    reused: bool = False
+    ran_at: str | None = None
 
 
 class StoryCompactDiffstat(BaseModel):

@@ -41,6 +41,20 @@ older than the round timeout.
   `Dockerfile`; `backend/tests/test_worker_image_parity.py` fails when they drift.
 - User `fubala` is 10003:10003. `/opt/uv-python`, `/opt/claude-code` and `/home/fubala` are owned by
   10003, so a read-only root filesystem with those paths as volumes, or a writable layer, both work.
+- **Moving `worker_image`.** After a green `worker-image.yaml` run the coordinator sets `worker_image`
+  to the new `YYYYMMDD-<run_id>` tag through the settings API. The backend never follows `latest`.
+  Land-job merges (token merges start no workflows) now dispatch `worker-image.yaml` when the PR
+  changed `docker/worker.Dockerfile` or `docker/worker-smoke.sh`. `/health` carries `worker_image`,
+  `worker_image_age_days`, `worker_image_newest`, `worker_image_stale` and `worker_image_warning`
+  (newest tag from the registry `tags/list`, cached 10 min, never blocks; unknown when the registry is
+  unreachable), and a verify pod that starts on an older tag adds a `worker_image_stale` story note.
+- **Chromium.** The image installs `chromium` plus `fonts-dejavu-core` and `fonts-liberation` (one
+  layer, `--no-install-recommends`) so project browser tests run in verify instead of skipping. A
+  project's tests need `--headless`, `--no-sandbox` (non-root uid, no user namespaces),
+  `--disable-dev-shm-usage` (the pod has 64 MB `/dev/shm`), `--disable-gpu` and a writable
+  `--user-data-dir` under `$TMPDIR`. The smoke dumps the DOM of a `data:` page and greps a computed
+  marker. Added size: measured by the coordinator with `docker/registry-layer-delta.sh` after the
+  first build with this layer.
 - The last `RUN` of the Dockerfile runs `docker/worker-smoke.sh`: a red smoke means no image. The same
   script runs again in the restricted pod of the workflow.
 - `.gitea/workflows/worker-image.yaml` builds `linux/amd64` and `linux/arm64` in two kaniko pods in

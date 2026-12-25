@@ -56,11 +56,14 @@ wrapper (never an ambient env var, so parallel tests cannot cross-talk):
   phases      the spec / review / code phases of one story. Every call appends
               one JSON line to $FAKE_CLAUDE_CAPTURE: `request` (spec,
               ai_review, code_review, code), `base_url`, `auth_token_set`,
-              `oauth_set`. With `--output-format json` the prompt is read from
+              `oauth_set`. With `--no-session-persistence` the prompt is read from
               stdin and ONE result object is printed: a review ending in
               `VERDICT: APPROVED` for an AI / CODE REVIEW REQUEST, else a spec
-              with every required section heading for a SPEC REQUEST. With
-              stream-json stdin is left alone and the call behaves like ok.
+              with every required section heading for a SPEC REQUEST. Without
+              that flag stdin is left alone and the call behaves like ok.
+  shell       the first call runs $FAKE_CLAUDE_SHELL in cwd and emits an Edit
+              tool_use for $FAKE_CLAUDE_EDIT (unset: none); with
+              $FAKE_CLAUDE_RUN_TESTS it asks for the suite. --resume finishes.
   script      scripted rounds, driven by baked env. The call kind is taken from
               the first argv element starting with a round marker: code
               (CODE REQUEST), fix (FIX REQUEST), conflict (MERGE CONFLICT
@@ -168,7 +171,7 @@ def result_event(**extra) -> dict:
 
 if MODE == "phases":
     kind = "code"
-    if argv[argv.index("--output-format") + 1 : argv.index("--output-format") + 2] == ["json"]:
+    if "--no-session-persistence" in argv:
         prompt = sys.stdin.read()
         if "=== AI REVIEW REQUEST ===" in prompt:
             kind, text = "ai_review", "Looks sound.\n\nVERDICT: APPROVED"
@@ -398,6 +401,25 @@ if MODE == "turns_edit":
 
 if MODE == "turns":
     emit(result_event(result="stopped early", num_turns=max_turns))
+    sys.exit(0)
+
+if MODE == "shell":
+    # the first call runs FAKE_CLAUDE_SHELL in cwd and reports an Edit of
+    # FAKE_CLAUDE_EDIT; with FAKE_CLAUDE_RUN_TESTS it then asks for the suite.
+    # A resumed call just finishes.
+    emit({"type": "system", "subtype": "init", "session_id": "sess-shell-1"})
+    text = "done"
+    if "--resume" not in argv:
+        if os.system("{ " + os.environ.get("FAKE_CLAUDE_SHELL", ":") + "; } >&2"):
+            sys.exit(3)
+        edit = os.environ.get("FAKE_CLAUDE_EDIT", "")
+        if edit:
+            emit({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "name": "Edit", "input": {"file_path": edit}}]}})
+        if os.environ.get("FAKE_CLAUDE_RUN_TESTS"):
+            text = "Edited.\n\nFUBALA_RUN_TESTS"
+    write_transcript()
+    emit(result_event(result=text))
     sys.exit(0)
 
 if MODE == "script":

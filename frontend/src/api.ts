@@ -77,6 +77,14 @@ export interface HumanTokenIssued {
   token: string;
 }
 
+/** 401 check that survives a duplicated api module (no `instanceof` alone). */
+export function isUnauthorized(e: unknown): boolean {
+  return (
+    e instanceof UnauthorizedError ||
+    (e instanceof Error && e.name === "UnauthorizedError")
+  );
+}
+
 /** POST the API token once to mint the `fubala_session` cookie.
  * Resolves on 200; throws UnauthorizedError on 401 (wrong/missing token).
  * The token never leaves this call: no web storage, no React state beyond
@@ -459,7 +467,13 @@ export const api = {
     }),
   patchEpic: (
     id: string,
-    body: { title?: string; description?: string; status?: string; target_branch?: string },
+    body: {
+      title?: string;
+      description?: string;
+      status?: string;
+      target_branch?: string;
+      verify_command?: string;
+    },
   ) =>
     req<Epic>(`/epics/${id}`, {
       method: "PATCH",

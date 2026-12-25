@@ -9,6 +9,7 @@ import type {
 } from "@/types";
 import { verdictBadge } from "@/components/boardColumns";
 import { Markdown } from "@/components/MessageItem";
+import { FailedTests } from "@/components/TrainPanel";
 import { BADGE, badgeTone, PANEL } from "@/components/ui";
 
 /** Statuses where the story is finished enough to lead with the outcome. */
@@ -121,6 +122,11 @@ export function OutcomeSection({
             {passed ? "✓ verify passed" : "✗ verify failed"}
           </span>
         ))}
+        {verify?.reused && !notApplicable && (
+          <span className={`${BADGE} border-zinc-700/70 bg-zinc-800/40 text-zinc-400`}>
+            reused{verify.ran_at && ` · ${new Date(verify.ran_at).toLocaleString()}`}
+          </span>
+        )}
         {verify?.counts && !notApplicable && (
           <span className="font-mono text-[11px] text-zinc-400">
             {countsLine(verify.counts.totals)}
@@ -190,6 +196,12 @@ export function OutcomeSection({
               {outputOpen ? "▾ hide output" : "▸ show output"}
             </button>
           </div>
+          <FailedTests ids={verify.failed_tests ?? []} />
+          {!!verify.failed_tests_omitted && (
+            <p className="mb-1.5 font-mono text-[10px] text-rose-300">
+              and {verify.failed_tests_omitted} more
+            </p>
+          )}
           {outputOpen && (
             <pre
               className={`max-h-48 overflow-auto rounded-xl border p-3 font-mono text-[11px] leading-relaxed whitespace-pre ${

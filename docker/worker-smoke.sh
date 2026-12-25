@@ -19,6 +19,12 @@ echo "postgres bindir: $pgdir"
 python3 -c "import ctypes; ctypes.CDLL('libpq.so.5')"
 test -w "$UV_PYTHON_INSTALL_DIR"
 code-review-graph --version
+command -v chromium
+chromium --version
+dom="$(timeout 120 chromium --headless --no-sandbox --disable-dev-shm-usage --disable-gpu \
+    --user-data-dir="$(mktemp -d)" --dump-dom \
+    'data:text/html,<body><script>document.body.textContent="fubala-"+(40+2)</script></body>')"
+echo "$dom" | grep -q fubala-42
 for compiler in cc gcc c++; do
     if command -v "$compiler" >/dev/null 2>&1; then
         echo "worker image must not contain a C compiler, found: $compiler" >&2

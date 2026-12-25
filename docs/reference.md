@@ -20,7 +20,7 @@ UI — is a client of the same HTTP API. Every model call runs through the Claud
 Code CLI in headless mode.
 
 **Canonical model ids** are `provider/model` (split on the *first* slash), for
-example `zai-plan/glm-4.7` or `claude-max/claude-sonnet-5-5`.
+example `zai-plan/glm-4.7` or `claude-max/claude-sonnet-5-6`.
 
 ## API
 
@@ -52,6 +52,43 @@ Interactive docs: http://localhost:8000/docs
 | DELETE | `/providers/{id}` | delete provider (protected ones 409) |
 | POST | `/providers/{id}/key` | store/clear the API key locally |
 | POST/PATCH/DELETE | `/providers/{id}/models[/{row}]` | manage models + cost tiers |
+| POST | `/memory/facts` | record a fact (MCP `remember_fact`): `by`, `kind`, `scope`, `text`, `source.type`; 201 created, 200 renewed, 409 similar facts |
+| GET | `/memory/facts/{id}` | the fact plus its history, oldest first (MCP `get_fact`) |
+| POST | `/memory/facts/{id}/state` | `action`, `by`, `reason`; `quote` and `date` for an owner_rule (MCP `set_fact_state`) |
+| POST | `/memory/search` | 1 to 6 phrasings plus filters (MCP `search_memory`) |
+
+### Memory
+
+Facts that any session can record and find. It needs Postgres: on SQLite every
+memory route answers 501 `Memory needs Postgres; this Fubala runs on SQLite.`
+
+- **Fields.** `kind`: owner_rule, decision, fact, lesson, open_point. `scope`:
+  general, project (`project`) or epic (`epic`). `text` (English, at most 400
+  characters), `words` (Dutch and English search words), `why`, `source`
+  (`type`, `id`, `quote`, `date`), `trust` (owner, coordinator, pipeline,
+  outside), `valid_from`, `carried_by`, `tags`. A secret-shaped value in any
+  field is refused with 422 naming the pattern only.
+- **Who may write.** A *privileged* writer is a human token, or a `by` naming
+  a coordinator: of the project, of any project linked to the epic, or (general
+  scope) of any enabled project. Their facts are `current`; everyone else's are
+  `candidate`, with trust `pipeline` or `outside`. An `owner_rule` needs a
+  privileged writer, the owner's quote and date, and never trust `outside`.
+- **States.** `accept`: candidate to current. `confirm`: current or doubtful to
+  current, renews `confirmed_at`. `doubt`: current to doubtful. `retire`:
+  candidate, current or doubtful to retired. `restore`: back to the state before
+  retirement. Other transitions are 409. All need a privileged writer, except
+  that any agent may retire a candidate. Retiring or restoring an owner_rule
+  also needs `quote` and `date`. Every write is logged; the log is append-only.
+- **Relations.** Text with the same words as a live fact of the same kind in
+  the scope renews it. Similar text (word overlap of 0.5 or more) or equal text
+  of another kind answers 409; repeat with `relation` `same` (renew the most
+  similar), `addition` (store a new fact) or `replaces:<id>` (the old fact
+  becomes `replaced by <new id>`). Agents may replace only candidates; an
+  owner_rule is replaced only by an owner_rule.
+- **Search.** Pass Dutch and English phrasings. Hits are ordered current,
+  doubtful, candidate, then replaced or retired; `since` filters on the last
+  update; `limit` defaults to 20 (at most 50). No hits answers `not known`. A
+  query over 2 s answers 503.
 
 ### Story lifecycle & guardrails
 
@@ -189,6 +226,20 @@ Stories can be grouped into **epics** and can **depend on each other**:
   - **`require_epic`** — ignored (since #470); setting it on `POST /projects`
     or `PATCH /projects/{id}` has no effect and the response carries a
     `deprecations` entry ("require_epic is ignored: every story gets an epic").
+- **Epic `verify_command`** — an optional shell command (max 2000 characters)
+  that replaces the verify command for the stories of a prototype epic:
+  - **Set** — `POST /api/v1/epics`, `PATCH /api/v1/epics/{id}`, MCP
+    `create_epic` and `update_epic`.
+  - **Used by** — the verify stage, conflict rounds and `run_verify`.
+  - **Prototype only** — it applies only when the epic has a `target_branch`.
+    Without one the value is stored but has no effect. Promote stories and
+    stories targeting main keep the project command.
+  - **Precedence** — epic, then project, then the app setting
+    `verify_command`. Only the command changes; the timeout stays
+    `verify_timeout`.
+  - **Clearing** — a blank value is stored as null. On PATCH, `""` or null
+    clears it and an omitted field leaves it unchanged. With MCP
+    `update_epic`, pass `""`.
 - `depends_on: [story ids]` — validated at set time (unknown ids, self-deps
   and cycles are rejected). The **scheduler will not start a story** until
   every dependency is `done`; blocked cards show what they wait on.
@@ -414,6 +465,25 @@ The project setting `forge` (through `PATCH /api/v1/projects/{id}` or MCP
   non-empty, no whitespace.
 - `azure_devops` and `bitbucket`: merge-train is refused.
 
+### Merge train batches
+
+A train batch has a nullable `error` field that says why it went red without a
+pull request.
+
+- **Where it shows** — `GET /api/v1/projects/{id}/train`. MCP
+  `get_project_train` prints it when set, shortened to 300 characters (`raw`
+  gives the full value).
+- **Causes:**
+  - the batch had no members at flush
+  - no member merged (conflict round or bounce)
+  - the batch could not be built
+  - the PR create failed, or an existing batch PR was not adoptable
+  - all members left landing before departure
+  - fallback: a story still pointed at a red batch that did not hold it. This
+    one can also be set on a batch that had a PR.
+- **Not a general red reason** — a batch that goes red on CI normally has
+  `error` null. Its details are in `failed_tests` and `ci_status`.
+
 ### Post-merge check
 
 A project that lands per PR without CI can end up with two PRs that are each green but red together on the default branch. The post-merge check runs one command on the default-branch head after stories land.
@@ -464,6 +534,21 @@ effective live — no restart):
 - **Default model** — pin one explicitly, or leave on Auto (the project
   default model)
 - **Pipeline tuning** — parallel stories (1–16) and queue poll interval
+- **Timeouts** — `verify_timeout` accepts 10–7200 s and
+  `tools_timeout_seconds` 5–7200 s. Both default to 600 s.
+- **Conflict-round verify** — `verify_result.scope` says what a conflict round
+  ran:
+  - **`touched`** — runs the project `test_command` on the selected tests only,
+    listed in `verify_result.tests`. It needs all of:
+    - a real merge conflict
+    - only test files among the conflicted paths
+    - a project `test_command`
+    - a prior green verify that was not itself a `touched` run
+    - at least one selectable test
+  - **`full`** — everything else, including a clean merge. It runs the resolved
+    verify command.
+  - **Timeout retry** — either scope is retried once per round, only on a
+    timeout (exit 124). `verify_result.attempts` holds the count.
 - **Auto-approve after AI review** — *deprecated: prefer per-story gates
   (`gate_spec`/`gate_code` below)* — stories with an explicit
   `VERDICT: APPROVED` skip the human gate (stamped `auto (ai-approved)`);

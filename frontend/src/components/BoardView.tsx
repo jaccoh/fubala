@@ -374,7 +374,9 @@ function EpicTargetActions({ epic }: { epic: Epic }) {
   const promoteEpic = useStore((s) => s.promoteEpic);
   const abandonEpic = useStore((s) => s.abandonEpic);
   const patchEpicTargetBranch = useStore((s) => s.patchEpicTargetBranch);
+  const patchEpicVerifyCommand = useStore((s) => s.patchEpicVerifyCommand);
   const openStory = useStore((s) => s.openStory);
+  const [verifyCommand, setVerifyCommand] = useState(epic.verify_command ?? "");
   const [branch, setBranch] = useState(epic.target_branch ?? "");
   const [refused, setRefused] = useState(false);
   const epicStories = stories.filter((s) => s.epic_id === epic.id);
@@ -426,6 +428,23 @@ function EpicTargetActions({ epic }: { epic: Epic }) {
           onClick={async () => {
             if ((await patchEpicTargetBranch(epic.id, branch)) === "locked") setRefused(true);
           }}
+        >
+          Save
+        </button>
+      </div>
+      <div className="flex items-center gap-2">
+        <span className="text-zinc-500">verify command</span>
+        <input
+          value={verifyCommand}
+          onChange={(e) => setVerifyCommand(e.target.value)}
+          placeholder="project default"
+          title="replaces the project verify command for stories of this epic (not promote)"
+          className="w-96 rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 font-mono text-[11px] text-zinc-200"
+        />
+        <button
+          className={btn}
+          disabled={verifyCommand.trim() === (epic.verify_command ?? "")}
+          onClick={() => void patchEpicVerifyCommand(epic.id, verifyCommand)}
         >
           Save
         </button>

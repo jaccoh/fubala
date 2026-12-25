@@ -431,6 +431,20 @@ def test_pending_pod_is_deleted_at_120s_and_verify_runs_in_process(tmp_path):
     assert rc == 0 and len(kube.created) == created
 
 
+def test_a_failing_read_keeps_the_pod_and_the_executor_enabled():
+    kube = FakeKube()
+    ex = executor(kube)
+    ex.prepare()
+    name = ex.pod_name
+
+    def broken(pod):
+        raise RuntimeError("api down")
+
+    kube.read_pod = broken
+    assert ex.drop_if_ended(1e9) is False
+    assert ex.pod_name == name and not ex.disabled and kube.deleted == []
+
+
 def test_create_403_falls_back_with_one_warning_per_process(tmp_path, caplog):
     repo = make_repo(tmp_path)
     caplog.set_level(logging.WARNING, logger="app.pods")

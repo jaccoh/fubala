@@ -63,10 +63,11 @@ class _Gw(TakeInGW):
             yield e
 
 
-def _run(tmp_path, monkeypatch, label, scope):
+def _run(tmp_path, monkeypatch, label, scope, fresh_pg_schema):
     """Run one story to its code round; returns (spec system prompt, CODE REQUEST)."""
     sub = tmp_path / label
     sub.mkdir()
+    fresh_pg_schema()
     gw = _Gw()
     log = sub / "cli.jsonl"
     client = _headless_client(
@@ -109,15 +110,19 @@ def _run(tmp_path, monkeypatch, label, scope):
         client.__exit__(None, None, None)
 
 
-def test_prompts_unchanged_without_scope_and_carry_it_with(tmp_path, monkeypatch):
-    base_sys, base_code = _run(tmp_path, monkeypatch, "none", None)
-    blank_sys, blank_code = _run(tmp_path, monkeypatch, "blank", {"in_scope": " "})
+def test_prompts_unchanged_without_scope_and_carry_it_with(
+    tmp_path, monkeypatch, fresh_pg_schema
+):
+    base_sys, base_code = _run(tmp_path, monkeypatch, "none", None, fresh_pg_schema)
+    blank_sys, blank_code = _run(
+        tmp_path, monkeypatch, "blank", {"in_scope": " "}, fresh_pg_schema
+    )
     assert "Project scope" not in base_sys and "Project scope" not in base_code
     assert blank_sys == base_sys
     assert blank_code == base_code
 
     scope = {"in_scope": "ALPHA", "out_of_scope": "BETA", "boundaries": "GAMMA"}
-    sys_p, code_p = _run(tmp_path, monkeypatch, "full", scope)
+    sys_p, code_p = _run(tmp_path, monkeypatch, "full", scope, fresh_pg_schema)
     for prompt in (sys_p, code_p):
         assert "## Project scope v1 (boundary: the work must stay within this)" in prompt
         for word in ("ALPHA", "BETA", "GAMMA"):

@@ -1468,6 +1468,32 @@ def conflict_start_head(wt: Path, story_id: str, pushed_sha: str | None) -> str:
     raise _first_parent_guard_error(head, expected)
 
 
+def conflict_review_delta(
+    project_root: str, story_id: str, start: str, files: list[str]
+) -> tuple[str, str]:
+    """(delta, story_diff) of a committed conflict round that began at `start`:
+    what HEAD changes against the automatic merge of `start` and the target
+    commit it took in (all paths), and the story's own diff of `files` (of
+    every path without any)."""
+    wt = restore_worktree(project_root, story_id)
+    taken = _git(wt, "merge-base", target_head(project_root, story_id), "HEAD").strip()
+    # exit 1: conflicts; the tree then holds the markers
+    tree = _git(
+        wt,
+        "merge-tree",
+        "--write-tree",
+        "--no-messages",
+        "--name-only",
+        start,
+        taken,
+        ok_codes=(1,),
+    ).split("\n", 1)[0]
+    delta = _git(wt, "diff", tree, "HEAD")
+    base = _git(wt, "merge-base", taken, start).strip()
+    story_diff = _git(wt, "--literal-pathspecs", "diff", base, start, "--", *files)
+    return delta, story_diff
+
+
 def changed_files(root: Path | str, a: str, b: str) -> str:
     return _git(Path(root), "diff", "--name-only", a, b)
 
@@ -2723,6 +2749,17 @@ def worktree_head(worktree: Path | str) -> str:
 
 def worktree_tree(worktree: Path | str) -> str:
     return _git(Path(worktree), "rev-parse", "HEAD^{tree}").strip()
+
+
+def working_tree_hash(worktree: Path | str) -> str:
+    """Tree id of the files as they are now, uncommitted and untracked
+    included; HEAD, the real index and the files stay untouched."""
+    wt = Path(worktree)
+    scratch = _stage_scratch_index(wt)
+    try:
+        return _git(wt, "write-tree", env={"GIT_INDEX_FILE": str(scratch)}).strip()
+    finally:
+        _unlink_quietly(scratch)
 
 
 def merge_in_progress(worktree: Path | str) -> bool:

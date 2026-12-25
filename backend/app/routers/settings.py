@@ -136,7 +136,7 @@ class AppSettingsUpdate(BaseModel):
     chat_tools_enabled: bool | None = None
     spec_tools_enabled: bool | None = None
     tools_max_calls: int | None = Field(default=None, ge=1, le=160)
-    tools_timeout_seconds: float | None = Field(default=None, ge=5, le=3600)
+    tools_timeout_seconds: float | None = Field(default=None, ge=5, le=7200)
     tools_deny_globs: str | None = None
     write_tools_enabled: bool | None = None
     permission_mode: str | None = Field(
@@ -148,7 +148,7 @@ class AppSettingsUpdate(BaseModel):
         default=None, description="run in the worktree after the coder; empty = skip"
     )
     verify_fix_rounds: int | None = Field(default=None, ge=0, le=5)
-    verify_timeout: float | None = Field(default=None, ge=10, le=3600)
+    verify_timeout: float | None = Field(default=None, ge=10, le=7200)
     verify_drop_threshold_pct: float | None = Field(default=None, ge=0, le=100)
     spec_token_ceiling: int | None = Field(
         default=None,

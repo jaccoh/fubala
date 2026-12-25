@@ -833,3 +833,23 @@ def test_any_recorded_red_verify_blocks_the_merge_without_an_app_command(client,
     res = client.post(url, json={"by": "t", "override_verify": True, "justification": "ok"})
     # the gate is passed: a later failure (no git repo here) is not the verify gate
     assert "verification failed" not in res.text and res.status_code != 422
+
+
+def test_verify_block_lists_failed_tests():
+    from app.mcp_tools import _verify_block
+
+    verify = {"passed": False, "command": "pytest", "output": "tail"}
+    assert "failed tests" not in _verify_block(verify)
+    block = _verify_block(
+        {**verify, "failed_tests": ["a.py::t"], "failed_tests_omitted": 3}
+    )
+    assert "- failed tests:\n  - a.py::t\n  - ... and 3 more\n- output" in block
+
+
+def test_verify_block_names_a_reused_run():
+    from app.mcp_tools import _verify_block
+
+    verify = {"passed": True, "command": "pytest", "output": "tail"}
+    assert "reused" not in _verify_block(verify)
+    block = _verify_block({**verify, "reused": True, "ran_at": "2026-12-22T14:45:00Z"})
+    assert "- reused: in-round suite of 2026-12-22T14:45:00Z" in block

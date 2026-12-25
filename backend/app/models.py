@@ -202,6 +202,11 @@ class Story(SQLModel, table=True):
         default=None,
         description="When the story last entered queued; fairness clock for the scheduler",
     )
+    startable_since: datetime | None = Field(
+        default=None,
+        description="Since when the story could be picked up without having started; "
+        "the start wait limit counts from here",
+    )
     priority: str = Field(
         default=StoryPriority.NORMAL,
         sa_column_kwargs={"server_default": StoryPriority.NORMAL},
@@ -545,6 +550,10 @@ class TrainBatch(SQLModel, table=True):
         default=0,
         description="CI pod timeouts this batch lineage was retried after",
     )
+    error: str | None = Field(
+        default=None,
+        description="Why the batch went red without a PR",
+    )
     failed_tests: str | None = Field(
         default=None,
         description="JSON list of failing pytest test ids from the CI log",
@@ -623,6 +632,8 @@ class Epic(SQLModel, table=True):
     is_maintenance: bool = Field(default=False)
     # prototype branch ("proto/..."); NULL = the epic lands on the default branch
     target_branch: str | None = Field(default=None)
+    # scoped verify command for stories in a prototype epic (target_branch set)
+    verify_command: str | None = Field(default=None)
     asked_by: str | None = Field(default=None, max_length=100)
     asked_at: date | None = Field(default=None)
     asked_words: str | None = Field(default=None, max_length=500)
@@ -1108,6 +1119,23 @@ def _clear_fail_kind(mapper, connection, story: Story) -> None:
     that moves it elsewhere (retry, requeue, _finish) drops it. The count stays."""
     if story.status != "failed" and story.fail_kind is not None:
         story.fail_kind = None
+
+
+@event.listens_for(Story, "before_update")
+def _clear_startable_since(mapper, connection, story: Story) -> None:
+    """The start clock survives only the statuses of a pickup: park, unqueue,
+    fail and the human gates drop it."""
+    if (
+        story.status
+        not in (
+            StoryStatus.QUEUED,
+            StoryStatus.IN_PROGRESS,
+            StoryStatus.EXECUTING,
+            StoryStatus.AI_REVIEW,
+        )
+        and sa_inspect(story).attrs.status.history.has_changes()
+    ):
+        story.startable_since = None
 
 
 @event.listens_for(Story, "before_update")

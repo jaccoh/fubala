@@ -40,7 +40,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
 
-from . import code_graph, headless, procs, refs, workspaces
+from . import code_graph, headless, procs, refs, worker_tags, workspaces
 from .settings_store import DEFAULTS
 
 log = logging.getLogger(__name__)
@@ -246,6 +246,25 @@ class PodRunLost(Exception):
     """A headless run was lost after its exec started (transport, commit or
     pull-back failure). The local worktree is untouched; the runner fails the
     story as infrastructure and never reruns the round locally."""
+
+
+class PodWorkLost(Exception):
+    """The pod's main tree did not reach the story branch, also after a second
+    copy. Deliberately not a PodRunLost: that would requeue the story."""
+
+    def __init__(self, paths: list[str], patch: str) -> None:
+        super().__init__("coder work did not reach the story branch: " + ", ".join(paths))
+        self.paths = paths
+        self.patch = patch
+
+
+@dataclasses.dataclass
+class SideWork:
+    """Changes in a stash entry or a second worktree of the pod."""
+
+    source: str
+    paths: list[str]
+    patch: str
 
 
 class KubeApi(Protocol):
@@ -791,6 +810,30 @@ PULL_SCRIPT = (
     "echo " + BUNDLE_END + "; rc=$?; rm -f /work/.pull.bundle /work/.pull.b64; exit $rc"
 )
 
+# $1 = the round's start sha. stdout: "len <N>\n" + N chars of base64 (the
+# `diff-index --raw -z` of the main tree's files against start) + BUNDLE_END.
+# A scratch index, so neither `git status` nor the real index is trusted.
+MANIFEST_SCRIPT = (
+    "cd " + REPO_DIR + " || exit 125; touch " + HEARTBEAT + "; "
+    "mkdir -p /work/.exec || exit 125; x=/work/.exec/manifest.index; "
+    "o=/work/.exec/manifest.out; rm -f $x; export GIT_INDEX_FILE=$x; "
+    "git read-tree HEAD && git add -A >&2 && "
+    'git diff-index --cached --raw --no-abbrev --no-renames -z "$1" > $o && '
+    "base64 $o > $o.b64 && "
+    'echo "len $(wc -c < $o.b64)" && cat $o.b64 && echo ' + BUNDLE_END + "; "
+    "rc=$?; rm -f $x $o $o.b64; exit $rc"
+)
+
+# $1 = a worktree. stdout: the tree id of its files as they are now
+# (untracked, non-ignored ones included), through a scratch index.
+TREE_SCRIPT = (
+    'cd "$1" || exit 125; touch ' + HEARTBEAT + "; "
+    "mkdir -p /work/.exec || exit 125; x=/work/.exec/scan.index; rm -f $x; "
+    "export GIT_INDEX_FILE=$x; "
+    "git read-tree HEAD && git add -A >&2 && git write-tree; "
+    "rc=$?; rm -f $x; exit $rc"
+)
+
 # $1 = a round's CLAUDE_CONFIG_DIR, $2 = byte cap: the newest session JSONL
 # (exit 3 when the CLI wrote none)
 TRANSCRIPT_SCRIPT = (
@@ -886,6 +929,50 @@ def parse_pull_output(out: str) -> tuple[str, str | None]:
     if len(data) != n or tail.strip() != BUNDLE_END:
         raise ValueError("truncated bundle frame")
     return pod_head, data
+
+
+def parse_manifest_output(out: str) -> str:
+    """MANIFEST_SCRIPT stdout -> the raw diff text. Raises ValueError on a
+    missing or cut frame."""
+    len_line, _, rest = out.partition("\n")
+    if not len_line.startswith("len "):
+        raise ValueError("no length line")
+    n = int(len_line[4:].strip())
+    data, tail = rest[:n], rest[n:]
+    if len(data) != n or tail.strip() != BUNDLE_END:
+        raise ValueError("truncated manifest frame")
+    return base64.b64decode(data).decode("utf-8", "surrogateescape")
+
+
+Version = tuple[str, str] | None  # (mode, blob id); None = deleted
+
+
+def parse_raw_diff(text: str) -> list[tuple[str, Version]]:
+    """`--raw -z --no-renames` output -> (path, new version) entries."""
+    entries: list[tuple[str, Version]] = []
+    tokens = iter(text.split("\0"))
+    for token in tokens:
+        meta = token.lstrip("\n")
+        if not meta.startswith(":"):
+            continue
+        _old_mode, mode, _old_sha, sha, status = meta[1:].split()
+        entries.append((next(tokens), None if status == "D" else (mode, sha)))
+    return entries
+
+
+def parse_ls_tree(text: str) -> dict[str, Version]:
+    """`ls-tree -r -z` output -> path -> version."""
+    out: dict[str, Version] = {}
+    for token in text.split("\0"):
+        meta, tab, path = token.partition("\t")
+        if tab:
+            mode, _type, sha = meta.split()
+            out[path] = (mode, sha)
+    return out
+
+
+def _ignored_artefacts(paths: list[str], protected: set[str]) -> set[str]:
+    return set(workspaces.artefact_matches(paths)) - protected
 
 
 class _LineBuffer:
@@ -1055,6 +1142,8 @@ class PodExecutor:
         # the in-flight headless run (config dir, literals, config), for the
         # transcript copy on cancel/kill
         self._headless: tuple[str, tuple[str, ...], headless.HeadlessConfig] | None = None
+        # pod name -> the side work its last scan found (the runner drains it)
+        self.side_work: dict[str, list[SideWork]] = {}
 
     # -- fallback plumbing
 
@@ -1111,6 +1200,29 @@ class PodExecutor:
                 self._create(kube)
             self._wait_running(kube)
 
+    def drop_if_ended(self, needed_s: float | None = None) -> bool:
+        """Delete the pod when it is gone or has ended, or (with `needed_s`)
+        when less than that is left before its deadline; the next `prepare()`
+        creates a new one. True = dropped. A failing read keeps the pod."""
+        with self._lock:
+            name, kube = self.pod_name, self._kube
+            if self._closed or self.disabled or name is None or kube is None:
+                return False
+            try:
+                state = kube.read_pod(name)
+            except Exception as e:  # noqa: BLE001 - the next exec decides
+                log.warning("reading worker pod %s failed: %s", name, _kube_error(e))
+                return False
+            ended = state is None or state.get("phase") in ("Failed", "Succeeded")
+            if not ended:
+                if needed_s is None or self._created_at is None:
+                    return False
+                age = self._clock() - self._created_at
+                if pod_deadline(self.settings, self.mode) - age >= needed_s:
+                    return False
+            self._delete_pod(reason="ended_in_wait")
+            return True
+
     def _setting(self, key: str) -> str:
         return self.settings.get(key) or DEFAULTS[key]
 
@@ -1164,6 +1276,12 @@ class PodExecutor:
         with _LIVE_LOCK:
             _LIVE[self.story_id] = self
         self._pod_event("pod_created", {"pod": name})
+        newest, stale = worker_tags.staleness(image_tag)
+        if stale:
+            self._pod_event(
+                "worker_image_stale",
+                {"pod": name, "current": image_tag, "newest": newest},
+            )
 
     def _end_pending_wait(self) -> None:
         wait, self._pending_wait = self._pending_wait, None
@@ -1520,45 +1638,233 @@ class PodExecutor:
         *,
         base_ref: str | None = None,
         abort_local_merge: bool = False,
+        protected: set[str],
     ) -> None:
         """Commit the round in the pod (shared artefact guard), then
-        fast-forward the local worktree from a bundle of start..HEAD."""
+        fast-forward the local worktree from a bundle of start..HEAD. The
+        pod's main tree is then compared with start..HEAD: on a difference
+        commit and pull run once more, after that PodWorkLost."""
+        noted = False
+
+        def note_once(paths: list[str]) -> None:
+            nonlocal noted
+            if not noted and on_artefacts is not None:
+                noted = True
+                on_artefacts(paths)
+
         try:
             self._check_target_base(base_ref)
-            workspaces.commit(
-                project_root,
-                self.story_id,
-                commit_message,
-                on_artefacts,
-                git=self.git,
-                base_ref=base_ref,
-            )
-            try:
-                rc, out, err = self._exec_started(
-                    ["sh", "-c", PULL_SCRIPT, "_", start], None, 300.0, literals
+            manifest: dict[str, Version] | None = None
+            head = start
+            for _attempt in range(2):
+                workspaces.commit(
+                    project_root,
+                    self.story_id,
+                    commit_message,
+                    note_once,
+                    git=self.git,
+                    base_ref=base_ref,
                 )
-            except ExecTimeout as e:
-                raise PodRunLost(f"pull-back timed out: {e}") from None
-            if rc != 0:
-                raise PodRunLost(
-                    f"pull-back failed (rc {rc}): {headless._redact(err, literals)[-300:]}"
+                if manifest is None:
+                    manifest = self._manifest(start, literals)
+                self._pull(workspace, head, literals, abort_local_merge)
+                local = dict(
+                    parse_raw_diff(
+                        workspaces._local_git(workspace)(
+                            "diff", "--raw", "--no-abbrev", "--no-renames", "-z", start, "HEAD"
+                        )
+                    )
                 )
-            try:
-                new, data = parse_pull_output(out)
-            except ValueError as e:
-                raise PodRunLost(f"pull-back output malformed: {e}") from None
-            if data is None:
-                return  # HEAD did not move: nothing to pull
-            bundle = base64.b64decode(data)
-            if abort_local_merge:
-                # the pod concluded the merge; the fast-forward lands on a
-                # worktree without MERGE_HEAD
-                workspaces.abort_merge(workspace)
-            workspaces.pull_bundle(workspace, self.story_id, bundle, start, new)
+                paths = sorted(manifest.keys() | local.keys())
+                skip = _ignored_artefacts(paths, protected)
+                missing = [
+                    p
+                    for p in paths
+                    if p not in skip
+                    and (p not in manifest or p not in local or manifest[p] != local[p])
+                ]
+                if not missing:
+                    return
+                head = workspaces.worktree_head(workspace)
+            raise PodWorkLost(missing, self._main_patch(start, manifest, protected))
         except workspaces.ArtefactDeletionRefused:
             raise  # a requeue would only repeat the same failure
         except workspaces.WorkspaceError as e:
             raise PodRunLost(headless._redact(f"commit/pull-back: {e}", literals)) from None
+
+    def _manifest(self, start: str, literals: tuple[str, ...]) -> dict[str, Version]:
+        """Every main tree path that differs from `start`; one retry on a
+        missing or cut frame, then PodRunLost."""
+        problem = ""
+        for _attempt in range(2):
+            try:
+                rc, out, err = self._exec_started(
+                    ["sh", "-c", MANIFEST_SCRIPT, "_", start], None, 300.0, literals
+                )
+                if rc == 0:
+                    return dict(parse_raw_diff(parse_manifest_output(out)))
+                problem = f"rc {rc}: {headless._redact(err, literals)[-300:]}"
+            except (ExecTimeout, ValueError) as e:
+                problem = str(e)
+        raise PodRunLost(f"listing the pod's changes failed ({problem})")
+
+    def _pull(
+        self,
+        workspace: Path,
+        start: str,
+        literals: tuple[str, ...],
+        abort_local_merge: bool,
+    ) -> None:
+        try:
+            rc, out, err = self._exec_started(
+                ["sh", "-c", PULL_SCRIPT, "_", start], None, 300.0, literals
+            )
+        except ExecTimeout as e:
+            raise PodRunLost(f"pull-back timed out: {e}") from None
+        if rc != 0:
+            raise PodRunLost(
+                f"pull-back failed (rc {rc}): {headless._redact(err, literals)[-300:]}"
+            )
+        try:
+            new, data = parse_pull_output(out)
+        except ValueError as e:
+            raise PodRunLost(f"pull-back output malformed: {e}") from None
+        if data is None:
+            return  # HEAD did not move: nothing to pull
+        bundle = base64.b64decode(data)
+        if abort_local_merge:
+            # the pod concluded the merge; the fast-forward lands on a
+            # worktree without MERGE_HEAD
+            workspaces.abort_merge(workspace)
+        workspaces.pull_bundle(workspace, self.story_id, bundle, start, new)
+
+    def _tree_of(self, directory: str) -> str:
+        literals = self._headless[1] if self._headless else ()
+        rc, out, err = self._exec_started(
+            ["sh", "-c", TREE_SCRIPT, "_", directory], None, 300.0, literals
+        )
+        if rc != 0:
+            raise workspaces.WorkspaceError(f"snapshot of {directory} failed: {err[-300:]}")
+        return out.strip()
+
+    def _diff_patch(self, base: str, side: str, paths: list[str]) -> str:
+        return self.git(
+            "--literal-pathspecs", "diff", "--binary", "--no-renames", base, side, "--", *paths
+        )
+
+    def _main_patch(
+        self, start: str, manifest: dict[str, Version], protected: set[str]
+    ) -> str:
+        skip = _ignored_artefacts(list(manifest), protected)
+        try:
+            return self._diff_patch(
+                start, self._tree_of(REPO_DIR), [p for p in manifest if p not in skip]
+            )
+        except Exception as e:  # noqa: BLE001 - the lost work is reported regardless
+            log.warning("saving the lost work of %s failed", self.story_id, exc_info=True)
+            return f"(patch unavailable: {e})\n"
+
+    # -- side work (read only)
+
+    def _scan_side_work(self, start: str, protected: set[str]) -> None:
+        """Remember what stash entries and other worktrees hold. Best effort:
+        a scan error is logged and never fails the round."""
+        pod = self.pod_name
+        if pod is None:
+            return
+        try:
+            self.side_work[pod] = self._find_side_work(start, protected)
+        except Exception:  # noqa: BLE001
+            log.warning("side-work scan of %s failed", pod, exc_info=True)
+
+    def _find_side_work(self, start: str, protected: set[str]) -> list[SideWork]:
+        stashes = self.git("stash", "list", "--format=%H").split()
+        listing = self.git("worktree", "list", "--porcelain").splitlines()
+        # the first entry is the main tree
+        others = [x.removeprefix("worktree ") for x in listing if x.startswith("worktree ")][1:]
+        if not stashes and not others:
+            return []
+        head = self.git("rev-parse", "HEAD").strip()
+        main = self._tree_of(REPO_DIR)
+        found: list[SideWork] = []
+        sources = [(f"stash {s[:12]}", self._stash_parts, s) for s in stashes]
+        sources += [(f"worktree {w}", self._worktree_parts, w) for w in others]
+        for label, parts_of, ref in sources:
+            try:
+                paths: list[str] = []
+                patch = ""
+                for base, side, changes in parts_of(ref, start, head):
+                    kept = self._not_in_main(changes, main, head, protected)
+                    if kept:
+                        paths += kept
+                        patch += self._diff_patch(base, side, kept)
+                if paths:
+                    found.append(SideWork(label, sorted(paths), patch))
+            except Exception:  # noqa: BLE001 - one broken source hides no other
+                log.warning("side-work scan of %s failed", label, exc_info=True)
+        return found
+
+    def _raw_changes(self, base: str, side: str) -> list[tuple[str, Version]]:
+        return parse_raw_diff(
+            self.git("diff-tree", "-r", "--raw", "--no-abbrev", "--no-renames", "-z", base, side)
+        )
+
+    def _stash_parts(
+        self, sha: str, start: str, head: str
+    ) -> list[tuple[str, str, list[tuple[str, Version]]]]:
+        """(base, side, changes): the stash against its own stash^1, plus its
+        untracked files (stash^3)."""
+        base = f"{sha}^1"
+        parts = [(base, sha, self._raw_changes(base, sha))]
+        untracked = self.git("rev-parse", "-q", "--verify", f"{sha}^3", ok_codes=(1,)).strip()
+        if untracked:
+            files = parse_ls_tree(self.git("ls-tree", "-r", "-z", untracked))
+            parts.append((base, untracked, list(files.items())))
+        return parts
+
+    def _worktree_parts(
+        self, path: str, start: str, head: str
+    ) -> list[tuple[str, str, list[tuple[str, Version]]]]:
+        """The worktree's files against its newest first-parent ancestor that
+        start, the main HEAD or a remote ref already has."""
+        wt_head = self.git("-C", path, "rev-parse", "HEAD").strip()
+        own = self.git(
+            "rev-list", "--first-parent", wt_head, "--not", start, head, "--remotes"
+        ).split()
+        base = wt_head
+        if own:
+            base = self.git("rev-parse", "-q", "--verify", f"{own[-1]}^1", ok_codes=(1,)).strip()
+            base = base or self.git("hash-object", "-t", "tree", "/dev/null").strip()
+        side = self._tree_of(path)
+        return [(base, side, self._raw_changes(base, side))]
+
+    def _not_in_main(
+        self,
+        changes: list[tuple[str, Version]],
+        main: str,
+        head: str,
+        protected: set[str],
+    ) -> list[str]:
+        """Paths whose side version is neither the main tree's nor one of any
+        commit reachable from the main HEAD."""
+        if not changes:
+            return []
+        names = [p for p, _v in changes]
+        skip = _ignored_artefacts(names, protected)
+        current = parse_ls_tree(
+            self.git("--literal-pathspecs", "ls-tree", "-r", "-z", main, "--", *names)
+        )
+        kept: list[str] = []
+        for path, version in changes:
+            if path in skip or current.get(path) == version:
+                continue
+            history = self.git(
+                "--literal-pathspecs", "log", "-m", "--full-history", "--raw",
+                "--no-abbrev", "--no-renames", "-z", "--format=", head, "--", path,
+            )  # fmt: skip
+            if all(old != version for _p, old in parse_raw_diff(history)):
+                kept.append(path)
+        return kept
 
     def run_headless(
         self,
@@ -1661,16 +1967,29 @@ class PodExecutor:
                     duration_ms=duration_ms,
                     transcript_path=transcript,
                 )
-            self._commit_and_pull(
-                project_root,
-                workspace,
-                start,
-                commit_message,
-                on_artefacts,
-                literals,
-                base_ref=base_ref,
-                abort_local_merge=bool(merge_head),
+            outcome.edited_files = list(stream.edited_files)
+            # read before the pull, while a pending merge still has MERGE_HEAD
+            protected = workspaces._base_tracked(
+                project_root, self.story_id, base_ref, Path(workspace)
             )
+            try:
+                self._commit_and_pull(
+                    project_root,
+                    workspace,
+                    start,
+                    commit_message,
+                    on_artefacts,
+                    literals,
+                    base_ref=base_ref,
+                    abort_local_merge=bool(merge_head),
+                    protected=protected,
+                )
+            except PodWorkLost:
+                self._scan_side_work(start, protected)
+                if timed_out:
+                    self._delete_pod()
+                raise
+            self._scan_side_work(start, protected)
             if timed_out:
                 self._delete_pod()  # a later round gets a fresh pod
             if outcome.outcome == "run_tests":
@@ -1764,9 +2083,8 @@ class PodExecutor:
         Returns (rc, stdout, stderr) redacted of the token; rc 124 when the
         outer bound expired. PodUnavailable before the exec starts (the caller
         runs the session locally); PodRunLost after it started. With a
-        `token_ceiling` the argv streams (stream-json): the session is killed
-        in the pod once its usage passes it and TokenCeilingHit is raised; a
-        normal finish returns the `result` line as stdout."""
+        `token_ceiling` the session is killed in the pod once the usage in its
+        stream passes it and TokenCeilingHit is raised."""
         secret_keys = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN")
         literals = tuple(v for k, v in env.items() if v and k in secret_keys)
         with self._lock:
@@ -1815,8 +2133,6 @@ class PodExecutor:
                 raise headless.TokenCeilingHit(tally.tokens)
             if rc == 124:
                 self._delete_pod()  # a later session gets a fresh pod
-        if token_ceiling > 0 and tally.result_line is not None:
-            out = tally.result_line
         return rc, headless._redact(out, literals), headless._redact(err, literals)
 
     def run_mutation(

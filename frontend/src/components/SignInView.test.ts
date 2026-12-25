@@ -102,7 +102,7 @@ describe("store: 401 during init → sign-in gate", () => {
 
   it("does not flag authRequired for a non-401 init failure", async () => {
     setTestFetch(async () => fetchResponse(500));
-    await useStore.getState().init().catch((e: unknown) => e);
+    await useStore.getState().init();
     expect(useStore.getState().authRequired).toBe(false);
   });
 });

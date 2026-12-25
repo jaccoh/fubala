@@ -4,15 +4,26 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import timedelta
 
 import pytest
 from sqlmodel import select
 from test_pod_executor import FakeKube
 from test_proc_groups import _make_runner
 
-from app import pods, settings_store
+from app import pods, review_freeze, settings_store
 from app.db import session_scope
-from app.models import Story, StoryEvent, StoryNote, StoryStatus
+from app.models import (
+    Project,
+    ProviderModel,
+    Story,
+    StoryEvent,
+    StoryNote,
+    StoryPriority,
+    StoryStatus,
+    utcnow,
+)
+from app.runner import SLOT_WAIT_LIMIT_S, StoryRunner, queued_pickup_order
 
 
 @pytest.fixture(autouse=True)
@@ -582,6 +593,7 @@ def test_cap0_normal_story_yields_to_an_urgent_waiter(tmp_path, monkeypatch):
     kube = FakeKube(node="dev1")
     r = _setup(tmp_path, monkeypatch, kube)
     _cap0(r)
+    r.registry.seed_if_empty()
     _add_story(r, "u1", StoryPriority.URGENT)
     r._devnode_wait_since["u1"] = utcnow()
     assert _gate(r) is False
@@ -594,13 +606,14 @@ def test_earlier_urgent_waiter_wins_between_two(tmp_path, monkeypatch):
     from app.models import StoryPriority, utcnow
 
     r = _setup(tmp_path, monkeypatch, FakeKube(node="dev1"))
+    r.registry.seed_if_empty()
     _add_story(r, "u1", StoryPriority.URGENT)
     _add_story(r, "u2", StoryPriority.URGENT)
     now = utcnow()
     r._devnode_wait_since["u1"] = now
     r._devnode_wait_since["u2"] = now + timedelta(seconds=30)
-    assert r._urgent_fallback_waiter_ahead("u2") is True
-    assert r._urgent_fallback_waiter_ahead("u1") is False
+    assert r._urgent_fallback_waiter_ahead("u2") == "u1"
+    assert r._urgent_fallback_waiter_ahead("u1") is None
 
 
 def test_stale_urgent_entry_does_not_block(tmp_path, monkeypatch):
@@ -609,7 +622,150 @@ def test_stale_urgent_entry_does_not_block(tmp_path, monkeypatch):
     r = _setup(tmp_path, monkeypatch, FakeKube(node="dev1"))
     _add_story(r, "u1", StoryPriority.URGENT, status=StoryStatus.FAILED)
     r._devnode_wait_since["u1"] = utcnow()
-    assert r._urgent_fallback_waiter_ahead("s3") is False
+    assert r._urgent_fallback_waiter_ahead("s3") is None
+
+
+def _waiter_setup(tmp_path, monkeypatch):
+    """An urgent queued story u1 with a wait entry, on a registry with echo."""
+    from app.models import StoryPriority, utcnow
+
+    r = _setup(tmp_path, monkeypatch, FakeKube(node="dev1"))
+    r.registry.seed_if_empty()
+    _add_story(r, "u1", StoryPriority.URGENT)
+    r._devnode_wait_since["u1"] = utcnow()
+    return r
+
+
+def _block(r, monkeypatch, how):
+    from datetime import timedelta
+
+    from app import review_freeze
+    from app.models import Project, utcnow
+
+    later = utcnow() + timedelta(hours=1)
+    with session_scope(r.engine) as db:
+        story = db.get(Story, "u1")
+        if how == "dependency":
+            story.depends_on = json.dumps(["s3"])
+        elif how == "disabled project":
+            db.add(Project(id="p1", name="p", root="/tmp", enabled=False))
+            story.project_id = "p1"
+        db.add(story)
+    if how == "provider hold":
+        # headless: the hold gates its spec stage too
+        with session_scope(r.engine) as db:
+            db.get(Story, "u1").execution = "headless"
+        r._provider_holds["echo"] = (later, "limit")
+    elif how == "model hold":
+        r._provider_holds["echo/dev"] = (later, "limit")
+    elif how == "freeze":
+        monkeypatch.setattr(
+            review_freeze, "is_frozen", lambda db, s, cycles=None: s.id == "u1"
+        )
+
+
+@pytest.mark.parametrize(
+    "how", ["dependency", "provider hold", "model hold", "disabled project", "freeze"]
+)
+def test_blocked_urgent_waiter_holds_nobody(tmp_path, monkeypatch, how):
+    from datetime import timedelta
+
+    from app.models import StoryPriority
+
+    r = _waiter_setup(tmp_path, monkeypatch)
+    _add_story(r, "u2", StoryPriority.URGENT)
+    r._devnode_wait_since["u2"] = r._devnode_wait_since["u1"] + timedelta(seconds=30)
+    # u2 on its own model, so a hold on echo/dev leaves it runnable
+    with session_scope(r.engine) as db:
+        db.add(ProviderModel(provider_id="echo", model_id="other"))
+        db.get(Story, "u2").model = "echo/other"
+    assert r._urgent_fallback_waiter_ahead("s3") == "u1"
+    assert r._urgent_fallback_waiter_ahead("u2") == "u1"
+    _block(r, monkeypatch, how)
+
+    def snapshot():
+        with session_scope(r.engine) as db:
+            s = db.get(Story, "u1")
+            events = db.exec(select(StoryEvent).where(StoryEvent.story_id == "u1")).all()
+            return s.status, s.model, len(events)
+
+    before = snapshot()
+    assert r._urgent_fallback_waiter_ahead("u2") is None
+    assert r._urgent_fallback_waiter_ahead("s3") == "u2"  # u1 skipped
+    r._devnode_wait_since.pop("u2")
+    assert r._urgent_fallback_waiter_ahead("s3") is None
+    assert snapshot() == before
+
+
+def test_runnable_urgent_waiter_in_backoff_still_goes_first(tmp_path, monkeypatch):
+    r = _waiter_setup(tmp_path, monkeypatch)
+    r._backoff["u1"] = (float("inf"), 0)
+    assert r._urgent_fallback_waiter_ahead("s3") == "u1"
+    assert _gate(r) is False
+    _, notes, events = _state(r)
+    assert notes == ["waiting behind urgent story u1"]
+    assert events[-1]["note"] == "waiting behind urgent story u1"
+    assert events[-1]["fallback_cap_wait"] is True
+
+
+def test_tick_prunes_entries_of_stories_that_left_the_wait(tmp_path, monkeypatch):
+    from datetime import timedelta
+
+    from app.models import StoryPriority, utcnow
+
+    r = _waiter_setup(tmp_path, monkeypatch)
+    for story_id, status in [
+        ("unqueued", StoryStatus.BACKLOG),
+        ("cancelled", StoryStatus.FAILED),
+        ("blocked", StoryStatus.QUEUED),
+        ("running", StoryStatus.IN_PROGRESS),
+    ]:
+        _add_story(r, story_id, StoryPriority.NORMAL, status=status)
+        r._devnode_wait_since[story_id] = utcnow()
+        r._devnode_wait_reason[story_id] = "cap"
+    with session_scope(r.engine) as db:
+        db.get(Story, "blocked").depends_on = json.dumps(["s3"])
+    r._running.update({"running", "s3"})
+    r._provider_holds["echo"] = (utcnow() + timedelta(hours=1), "limit")
+    r._provider_holds["echo/dev"] = r._provider_holds["echo"]
+    asyncio.run(r._tick(1))
+    assert set(r._devnode_wait_since) == {"u1", "running"}
+    assert set(r._devnode_wait_reason) == {"running"}
+
+
+def test_silent_put_back_notes_a_changed_reason_once(tmp_path, monkeypatch):
+    from app.models import StoryPriority
+
+    r = _waiter_setup(tmp_path, monkeypatch)
+    _add_story(r, "n1", StoryPriority.NORMAL)
+
+    def put_back(**kwargs):
+        r._silent_pickup.add("n1")
+        r._requeue_fallback_wait("n1", 0, **kwargs)
+
+    def trace():
+        with session_scope(r.engine) as db:
+            s = db.get(Story, "n1")
+            notes = db.exec(select(StoryNote).where(StoryNote.story_id == "n1")).all()
+            events = db.exec(select(StoryEvent).where(StoryEvent.story_id == "n1")).all()
+            return (
+                (s.status, s.queued_at, s.updated_at),
+                [n.body for n in notes],
+                [(e.kind, json.loads(e.data)) for e in events],
+            )
+
+    put_back()
+    story, notes, events = trace()
+    for _ in range(2):
+        put_back(waiting_for="u1")
+    changed = trace()
+    assert changed[0] == story
+    text = "waiting behind urgent story u1"
+    assert changed[1] == [*notes, text]
+    assert changed[2] == [*events, ("note", {"note": text, "feedback": False})]
+    for _ in range(10):
+        put_back(waiting_for="u1")
+    assert trace() == changed
 
 
 def test_execute_story_writes_the_worktree_note_on_change_only(tmp_path, monkeypatch):
@@ -685,3 +841,156 @@ def test_execute_story_writes_the_worktree_note_on_change_only(tmp_path, monkeyp
 
         notes = asyncio.run(scenario())
         assert [n["base"] for n in notes] == ["base1", "base2"]
+
+
+# ---- the start wait limit ----------------------------------------------------
+
+
+def _clock(r, story_id, ago_s):
+    """Set the start clock `ago_s` seconds back and return it as stored."""
+    with session_scope(r.engine) as db:
+        db.get(Story, story_id).startable_since = utcnow() - timedelta(seconds=ago_s)
+    return _since(r, story_id)
+
+
+def _since(r, story_id):
+    with session_scope(r.engine) as db:
+        return db.get(Story, story_id).startable_since
+
+
+@pytest.mark.parametrize("past", [True, False], ids=["past-the-limit", "below-the-limit"])
+def test_pod_gate_normal_and_urgent_around_the_limit(tmp_path, monkeypatch, past):
+    r = _waiter_setup(tmp_path, monkeypatch)  # u1: urgent, waiting for a slot
+    ago = SLOT_WAIT_LIMIT_S + (1 if past else -60)
+    _clock(r, "s3", ago)
+    assert _gate(r) is past  # the normal caller
+    assert (_since(r, "s3") is None) is past  # a passed gate clears the clock
+
+
+@pytest.mark.parametrize("past", [True, False], ids=["past-the-limit", "below-the-limit"])
+def test_pod_gate_urgent_caller_yields_only_to_an_aged_story(tmp_path, monkeypatch, past):
+    r = _setup(tmp_path, monkeypatch, FakeKube(node="dev1"))
+    r.registry.seed_if_empty()
+    with session_scope(r.engine) as db:
+        db.get(Story, "s3").priority = StoryPriority.URGENT
+    _add_story(r, "n1", StoryPriority.NORMAL)
+    since = _clock(r, "n1", SLOT_WAIT_LIMIT_S + (1 if past else -60))
+    assert _gate(r) is not past
+    if past:
+        note = "waiting behind story n1, past the start wait limit"
+        assert _state(r)[1] == [note]
+        assert _state(r)[2][-1]["note"] == note
+    assert _since(r, "n1") == since
+
+
+def test_older_of_two_aged_stories_goes_first(tmp_path, monkeypatch):
+    r = _setup(tmp_path, monkeypatch, FakeKube(node="dev1"))
+    r.registry.seed_if_empty()
+    _add_story(r, "old", StoryPriority.NORMAL)
+    _add_story(r, "new", StoryPriority.NORMAL)
+    _clock(r, "old", SLOT_WAIT_LIMIT_S + 100)
+    _clock(r, "new", SLOT_WAIT_LIMIT_S + 10)
+    assert r._aged_waiter_ahead("new") == ("old", True)
+    assert r._aged_waiter_ahead("old") == (None, True)
+    assert r._aged_waiter_ahead("s3") == ("old", False)
+
+
+@pytest.mark.parametrize("how", ["dependency", "disabled project", "freeze", "project cap"])
+def test_blocked_or_capped_aged_story_holds_nobody(tmp_path, monkeypatch, how):
+    r = _setup(tmp_path, monkeypatch, FakeKube(node="dev1"))
+    r.registry.seed_if_empty()
+    _add_story(r, "u1", StoryPriority.NORMAL)
+    _clock(r, "u1", SLOT_WAIT_LIMIT_S + 1)
+    if how == "project cap":
+        with session_scope(r.engine) as db:
+            db.add(Project(id="p1", name="p", root="/tmp", max_slots=1))
+            db.get(Story, "u1").project_id = "p1"
+        # the waiter's own slot does not count against its cap
+        r._model_pool._holders.append(("u1", "p1"))
+        assert r._aged_waiter_ahead("s3") == ("u1", False)
+        r._model_pool._holders.append(("other", "p1"))
+    else:
+        assert r._aged_waiter_ahead("s3") == ("u1", False)
+        _block(r, monkeypatch, how)
+    assert r._aged_waiter_ahead("s3") == (None, False)
+    assert _gate(r) is True
+
+
+def test_put_backs_and_a_restart_keep_the_start_clock(tmp_path, monkeypatch):
+    r, _kube, _ = _tick_setup(tmp_path, monkeypatch)
+    since = _clock(r, "s3", SLOT_WAIT_LIMIT_S + 100)
+
+    async def scenario():
+        for _ in range(3):
+            await _tick_once(r)
+        assert _state(r)[0] == StoryStatus.QUEUED
+        assert _since(r, "s3") == since
+        assert _status_events(r) == []  # picked up silently
+
+        restarted = StoryRunner(r.engine, r.gateway, registry=r.registry)
+        monkeypatch.setattr(restarted, "_run_story", r._run_story)
+        _add_story(restarted, "u1", StoryPriority.URGENT)
+        with session_scope(r.engine) as db:
+            assert [s.id for s in queued_pickup_order(db)] == ["s3", "u1"]
+        assert restarted._aged_waiter_ahead("u1") == ("s3", False)
+        await restarted._tick(1)
+        await asyncio.gather(*restarted._tasks.values(), return_exceptions=True)
+        assert _since(restarted, "s3") == since
+
+    asyncio.run(scenario())
+    notes = [e for e in _state(r)[2] if e.get("kind") == "start_wait_long"]
+    assert len(notes) == 1  # across the retries and the restart
+    assert notes[0]["limit_s"] == SLOT_WAIT_LIMIT_S
+    assert notes[0]["wait_s"] >= SLOT_WAIT_LIMIT_S
+    assert notes[0]["since"].startswith(since.isoformat()[:19])
+
+
+def test_aged_silent_run_that_ends_before_the_gate_is_recorded_next(tmp_path, monkeypatch):
+    r, _kube, _ = _tick_setup(tmp_path, monkeypatch)
+    _clock(r, "s3", SLOT_WAIT_LIMIT_S + 1)
+
+    async def no_gate(story_id):
+        r._discard_run(story_id)
+
+    monkeypatch.setattr(r, "_run_story", no_gate)
+
+    async def scenario():
+        await _tick_once(r)
+        assert _status_events(r) == []
+        await _tick_once(r)
+        assert [(e["from"], e["to"]) for e in _status_events(r)] == [("queued", "in_progress")]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "how", ["dependency", "disabled project", "freeze", "provider hold", "no model"]
+)
+def test_tick_resets_the_start_clock_of_a_blocked_story(tmp_path, monkeypatch, how):
+    r, _kube, _ = _tick_setup(tmp_path, monkeypatch)
+    old = _clock(r, "s3", SLOT_WAIT_LIMIT_S + 1)
+    with session_scope(r.engine) as db:
+        db.add(Story(id="dep", title="d", status=StoryStatus.BACKLOG))
+        db.add(Project(id="p1", name="p", root="/tmp", enabled=how != "disabled project"))
+        story = db.get(Story, "s3")
+        story.project_id = "p1"
+        if how == "dependency":
+            story.depends_on = json.dumps(["dep"])
+        if how == "provider hold":
+            story.execution = "headless"
+    with monkeypatch.context() as m:
+        if how == "freeze":
+            m.setattr(review_freeze, "is_frozen", lambda db, s, cycles=None: s.id == "s3")
+        if how == "provider hold":
+            r._provider_holds["echo"] = (utcnow() + timedelta(hours=1), "limit")
+        if how == "no model":
+            m.setattr(r, "_resolve_pickup_model", lambda story: (None, None, "none"))
+        asyncio.run(_tick_once(r))
+    assert _since(r, "s3") is None
+
+    r._provider_holds.clear()
+    with session_scope(r.engine) as db:
+        db.get(Story, "s3").depends_on = "[]"
+        db.get(Project, "p1").enabled = True
+    asyncio.run(_tick_once(r))
+    assert _since(r, "s3") > old + timedelta(seconds=SLOT_WAIT_LIMIT_S)  # from zero

@@ -23,6 +23,7 @@ import pytest
 from db_rows import write_sql
 from test_headless import (
     SECRET_KEY,
+    PromptRecordingGateway,
     _events,
     _headless_client,
     _headless_conflict_story,
@@ -58,6 +59,8 @@ def kind_of(argv: list[str]) -> str:
             pods.HEADLESS_SCRIPT: "headless",
             pods.SYNC_SCRIPT: "sync",
             pods.PULL_SCRIPT: "pull",
+            pods.MANIFEST_SCRIPT: "manifest",
+            pods.TREE_SCRIPT: "tree",
             pods.TRANSCRIPT_SCRIPT: "transcript",
             pods.KILL_SCRIPT: "kill",
             pods.REAP_SCRIPT: "reap",
@@ -79,6 +82,7 @@ class LocalPodKube(FakeKube):
         }
         self.chunk = chunk
         self.order: list[str] = []
+        self.run_codes: list[int] = []  # exit codes of the verify execs
         self.hooks: dict[str, object] = {}
 
     def delete_pod(self, name):
@@ -102,6 +106,8 @@ class LocalPodKube(FakeKube):
             )  # fmt: skip
         except subprocess.TimeoutExpired as e:
             raise TimeoutError(f"exec exceeded {timeout}") from e
+        if kind == "run":
+            self.run_codes.append(res.returncode)
         out = res.stdout.decode("utf-8", "replace")
         if on_output is not None:
             for i in range(0, len(out), self.chunk):
@@ -981,5 +987,312 @@ def test_requeue_with_a_pending_merge_aborts_it_and_redoes_the_take_in(
         assert workspaces.merge_head_sha(wt) is None
         # no commit with markers: the half merge was never committed as is
         assert "<<<<<<<" not in git(wt, "log", "-p", f"{head.strip()}..HEAD")
+    finally:
+        client.__exit__(None, None, None)
+
+
+# ---- the pod's work reaches the story branch ----------------------------------------
+
+
+def _fail_status(kube, *, always: bool = False) -> None:
+    """`git status --porcelain` in the pod answers rc 0 and nothing: once (the
+    first one after the CLI exec), or every time."""
+    real, left = kube.exec, [1]
+
+    def exec_(name, argv, stdin, on_output, timeout):
+        if (
+            argv[0] == "git"
+            and argv[-2:] == ["status", "--porcelain"]
+            and "headless" in kube.order
+            and (always or left[0])
+        ):
+            left[0] = 0
+            return 0, "", ""
+        return real(name, argv, stdin, on_output, timeout)
+
+    kube.exec = exec_
+
+
+def _shell_env(shell: str, *, edit: str = "", run_tests: bool = False) -> dict[str, str]:
+    env = {"FAKE_CLAUDE_SHELL": shell, "FAKE_CLAUDE_EDIT": edit}
+    if run_tests:
+        env["FAKE_CLAUDE_RUN_TESTS"] = "1"
+    return env
+
+
+def _shell_story(
+    tmp_path,
+    monkeypatch,
+    gateway,
+    shell: str,
+    *,
+    edit: str = "",
+    verify: str = "",
+    fault: str = "",
+    hooks: dict | None = None,
+):
+    """Run one pod story whose coder runs `shell`; `{repo}` in `verify` is the
+    project root. Returns (client, kube, sid, final story, review gateway)."""
+    bindir = install_fake_claude(
+        tmp_path, "shell", env=_shell_env(shell, edit=edit, run_tests=bool(verify))
+    )
+    kube = LocalPodKube(tmp_path / "pod", bindir)
+    kube.hooks.update(hooks or {})
+    if fault:
+        _fail_status(kube, always=fault == "always")
+    pods.set_kube_factory(lambda: kube)
+    review = PromptRecordingGateway()
+    client = _headless_client(
+        tmp_path, monkeypatch, gateway, "shell", app_gateway=review,
+        run_executor="pod", worker_image="20261103-1",
+    )  # fmt: skip
+    if verify:
+        repo = str(tmp_path / "repo-dir" / "repo")
+        client.patch("/api/v1/settings", json={"verify_command": verify.replace("{repo}", repo)})
+    sid = _run_headless_story(client, tmp_path, _seed_provider(client), "Work")
+    final = _wait_for_status(client, sid, ("human_review", "failed"), 120)
+    return client, kube, sid, final, review
+
+
+def _story_wt(client, sid) -> Path:
+    event = next(e for e in _events(client, sid, "note") if e["data"].get("worktree"))
+    return Path(event["data"]["worktree"])
+
+
+def _note_bodies(client, sid, prefix: str) -> list[str]:
+    notes = client.get(f"/api/v1/stories/{sid}").json()["notes"]
+    return [n["body"] for n in notes if n["body"].startswith(prefix)]
+
+
+def _data_events(client, sid, key: str) -> list[dict]:
+    return [e["data"] for e in _events(client, sid, "note") if e["data"].get(key)]
+
+
+SIDE_NOTE = "Input for the reviewer: side work, not on the branch"
+TWO_FILES = "echo 'V = 1' > feature.py && echo 'T = 1' > test_feature.py"
+# the target branch moves while the in-round suite runs; the suite then checks
+# that it sees both files
+MOVE_TARGET = (
+    "[ -f {repo}/moved.txt ] || { echo m > {repo}/moved.txt && git -C {repo} add moved.txt "
+    "&& git -C {repo} -c user.name=t -c user.email=t@t commit -qm moved; }; "
+    "test -f feature.py && test -f test_feature.py"
+)
+
+
+@needs_setsid
+@pytest.mark.parametrize("fault", ["", "once"])
+def test_replay_round_with_verify_request_and_moved_target(
+    tmp_path, monkeypatch, gateway, fault
+):
+    client, kube, sid, final, _review = _shell_story(
+        tmp_path, monkeypatch, gateway, TWO_FILES, verify=MOVE_TARGET, fault=fault
+    )
+    try:
+        assert final["status"] == "human_review", final.get("error")
+        assert not final.get("error"), final
+        # the in-round verify saw both files
+        assert kube.run_codes[0] == 0, kube.run_codes
+        wt = _story_wt(client, sid)
+        files = git(wt, "ls-files").split()
+        assert {"feature.py", "test_feature.py", "moved.txt"} <= set(files), files
+        in_round = next(i for i, k in enumerate(kube.order) if k == "run")
+        assert in_round < len(kube.order) - 1 - kube.order[::-1].index("headless")
+        assert kube.order.count("headless") == 2
+        assert kube.order.count("pull") == (3 if fault else 2)
+        assert not _note_bodies(client, sid, SIDE_NOTE)
+    finally:
+        client.__exit__(None, None, None)
+
+
+@needs_setsid
+def test_persistent_mismatch_fails_infrastructure_with_the_diff(
+    tmp_path, monkeypatch, gateway
+):
+    client, kube, sid, final, review = _shell_story(
+        tmp_path, monkeypatch, gateway, TWO_FILES, verify="true", fault="always"
+    )
+    try:
+        assert final["status"] == "failed"
+        assert final["error"].startswith("infrastructure: coder work did not reach")
+        assert not _requeue_events(client, sid)
+        assert "run" not in kube.order[kube.order.index("headless") :]
+        assert not [p for p in review.prompts if "CODE REVIEW REQUEST" in p]
+        (lost,) = [
+            e for e in _data_events(client, sid, "kind") if e["kind"] == "coder_work_lost"
+        ]
+        assert lost["files"] == ["feature.py", "test_feature.py"]
+        patch = Path(lost["patch_path"]).read_text()
+        assert "+V = 1" in patch and "+T = 1" in patch
+        (body,) = _note_bodies(client, sid, "Coder work did not reach")
+        assert lost["patch_path"] in body and "+V = 1" in body
+        assert len(body.encode()) <= 8192
+    finally:
+        client.__exit__(None, None, None)
+
+
+GIT_ID = "git -c user.name=t -c user.email=t@t"
+
+
+@needs_setsid
+@pytest.mark.parametrize(
+    "side",
+    [
+        # forgotten stash, with an untracked file
+        f"echo 'S = 1' >> README.md && echo u > side.txt && {GIT_ID} stash -qu",
+        "git worktree add -q ../base HEAD && echo 'S = 1' >> ../base/README.md "
+        "&& echo u > ../base/side.txt",
+        "git worktree add -q ../base HEAD && echo 'S = 1' >> ../base/README.md "
+        f"&& echo u > ../base/side.txt && git -C ../base add -A && {GIT_ID} -C ../base "
+        "commit -qm side",
+    ],
+    ids=["stash", "worktree-uncommitted", "worktree-committed"],
+)
+def test_side_work_is_reported_and_never_landed(tmp_path, monkeypatch, gateway, side):
+    client, _kube, sid, final, review = _shell_story(
+        tmp_path, monkeypatch, gateway, f"{side} && echo 'V = 1' > feature.py", verify="true"
+    )
+    try:
+        assert final["status"] == "human_review", final.get("error")
+        (body,) = _note_bodies(client, sid, SIDE_NOTE)
+        assert "- README.md" in body and "- side.txt" in body
+        (event,) = _data_events(client, sid, "coder_side_work")
+        patch = Path(event["patch_path"]).read_text()
+        assert "+S = 1" in patch and "+u" in patch
+        wt = _story_wt(client, sid)
+        assert not (wt / "side.txt").exists()
+        assert "S = 1" not in (wt / "README.md").read_text()
+        prompts = [p for p in review.prompts if "CODE REVIEW REQUEST" in p]
+        assert prompts and all(body in p for p in prompts)
+    finally:
+        client.__exit__(None, None, None)
+
+
+@needs_setsid
+@pytest.mark.parametrize(
+    "shell",
+    [
+        f"echo 'V = 1' > feature.py && {GIT_ID} stash -qu && git stash pop -q",
+        # a clean worktree on an older commit, holding copies of the new tests
+        "git worktree add -q ../base HEAD && echo 'T = 1' > test_feature.py "
+        f"&& git add -A && {GIT_ID} commit -qm t && cp test_feature.py ../base/",
+    ],
+    ids=["stash-pop", "old-worktree"],
+)
+def test_no_side_note_without_side_work(tmp_path, shell):
+    root, wt = story_worktree(tmp_path)
+    bindir = install_fake_claude(tmp_path, "shell", env=_shell_env(shell))
+    ex = make_executor(LocalPodKube(tmp_path / "pod", bindir))
+    outcome = run(ex, root, wt, make_config())
+    assert outcome.outcome == "ok", outcome.reason
+    assert list(ex.side_work.values()) == [[]]
+
+
+@needs_setsid
+def test_failing_side_scan_does_not_change_the_round(tmp_path):
+    root, wt = story_worktree(tmp_path)
+    bindir = install_fake_claude(tmp_path, "shell", env=_shell_env("echo 'V = 1' > feature.py"))
+    kube = LocalPodKube(tmp_path / "pod", bindir)
+    real = kube.exec
+
+    def exec_(name, argv, stdin, on_output, timeout):
+        if argv[0] == "git" and "stash" in argv:
+            raise RuntimeError("stream reset")
+        return real(name, argv, stdin, on_output, timeout)
+
+    kube.exec = exec_
+    ex = make_executor(kube)
+    outcome = run(ex, root, wt, make_config())
+    assert outcome.outcome == "ok", outcome.reason
+    assert ex.side_work == {} and (wt / "feature.py").exists()
+
+
+@needs_setsid
+@pytest.mark.parametrize("cut", [False, True], ids=["whole", "cut-once"])
+def test_manifest_frame_is_retried_once_and_a_normal_round_pulls_once(tmp_path, cut):
+    root, wt = story_worktree(tmp_path)
+    bindir = install_fake_claude(tmp_path, "shell", env=_shell_env("echo 'V = 1' > feature.py"))
+    kube = LocalPodKube(tmp_path / "pod", bindir)
+    if cut:
+        def once(argv, stdin, on_output):
+            del kube.hooks["manifest"]
+            return 0, "len 99\nabc", ""
+
+        kube.hooks["manifest"] = once
+    outcome = run(make_executor(kube), root, wt, make_config())
+    assert outcome.outcome == "ok", outcome.reason
+    assert kube.order.count("manifest") == (2 if cut else 1)
+    assert kube.order.count("headless") == 1 and kube.order.count("pull") == 1
+
+
+@needs_setsid
+def test_manifest_cut_twice_is_a_lost_run(tmp_path):
+    root, wt = story_worktree(tmp_path)
+    kube = LocalPodKube(tmp_path / "pod", install_fake_claude(tmp_path, "ok"))
+    kube.hooks["manifest"] = lambda argv, stdin, on_output: (0, "", "")
+    with pytest.raises(pods.PodRunLost, match="listing"):
+        run(make_executor(kube), root, wt, make_config())
+
+
+@needs_setsid
+@pytest.mark.parametrize(
+    ("shell", "edit", "reported"),
+    [
+        (":", "/work/repo/feature.py", True),
+        (":", "", False),
+        ("echo 'V = 1' > feature.py", "/work/repo/feature.py", False),
+    ],
+    ids=["edit-lost", "no-edit", "edit-landed"],
+)
+def test_round_without_a_change_is_reported(
+    tmp_path, monkeypatch, gateway, shell, edit, reported
+):
+    client, _kube, sid, _final, _review = _shell_story(
+        tmp_path, monkeypatch, gateway, shell, edit=edit
+    )
+    try:
+        found = _data_events(client, sid, "coder_round_no_change")
+        assert bool(found) is reported, found
+        # one per empty round (the runner retries an empty one)
+        assert all(f["files"] == [edit] for f in found)
+        assert bool(_note_bodies(client, sid, "The coder edited files")) is reported
+    finally:
+        client.__exit__(None, None, None)
+
+
+@needs_setsid
+def test_round_without_a_change_is_reported_when_the_target_moved(
+    tmp_path, monkeypatch, gateway
+):
+    """The first round lands; the retry round changes nothing while the target
+    moves, so its coder_round_done head is the take-in's merge commit."""
+    repo = str(tmp_path / "repo-dir" / "repo")
+    move = (
+        f"echo m > {repo}/moved.txt && git -C {repo} add moved.txt "
+        f"&& {GIT_ID} -C {repo} commit -qm moved"
+    )
+    shell = f"if [ -f feature.py ]; then {move}; else echo 'V = 1' > feature.py; fi"
+    client, _kube, sid, final, _review = _shell_story(
+        tmp_path, monkeypatch, gateway, shell, edit="/work/repo/feature.py"
+    )
+    try:
+        assert final["status"] == "human_review", final.get("error")
+        assert not _data_events(client, sid, "coder_round_no_change")
+        client.post(f"/api/v1/stories/{sid}/reject", json={"reason": "rerun"})
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline and not _data_events(
+            client, sid, "coder_round_no_change"
+        ):
+            time.sleep(0.1)
+        _wait_for_status(client, sid, ("human_review", "failed"), 90)
+        assert _data_events(client, sid, "coder_round_no_change")
+        wt = _story_wt(client, sid)
+        heads = [
+            e["head"]
+            for e in _data_events(client, sid, "kind")
+            if e["kind"] == "coder_round_done"
+        ]
+        assert any(
+            len(git(wt, "rev-list", "--parents", "-n1", h).split()) == 3 for h in heads
+        ), heads
     finally:
         client.__exit__(None, None, None)

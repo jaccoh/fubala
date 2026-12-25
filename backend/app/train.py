@@ -63,6 +63,7 @@ log = logging.getLogger(__name__)
 # is flushing or judging the same batch. Re-entrant: operators call helpers
 # that are also used by the tick.
 _TRAIN_LOCK = threading.RLock()
+_MERGE_FAIL_LOGGED: set[tuple[str, str]] = set()
 
 # The batch branch namespace. Never collides with fubala/<story> because the
 # batch id is a hex uuid and story ids are hex uuids too — the prefix is the
@@ -127,13 +128,25 @@ def train_now() -> datetime:
     return utcnow()
 
 
-# While a batch's CI runs on the shared node, the scheduler starts no story and
-# pipeline verifies wait. A CI that never reports lifts the hold after the cap.
+# While a batch's CI runs on the shared node, two bounds apply to a pending CI:
+# pipeline verifies wait up to TRAIN_CI_HOLD_CAP_S, story pickups only up to the
+# shorter TRAIN_CI_PICKUP_HOLD_S. A CI that never reports lifts each hold after
+# its bound.
 TRAIN_CI_HOLD_CAP_S = 1800
+TRAIN_CI_PICKUP_HOLD_S = 300
 
 
-def _pending_ci_batches(db: Session) -> list[tuple[TrainBatch, float]]:
-    """OPEN, pending-CI batches of train-ready projects with their age in s."""
+def _lane(project: Project, batch: TrainBatch) -> str:
+    """The branch a batch targets: at most one batch per lane is OPEN."""
+    return batch.target_branch or project.pr_base_branch or "main"
+
+
+def _pending_ci_batches(
+    db: Session, *, base_only: bool = False
+) -> list[tuple[TrainBatch, float]]:
+    """OPEN, pending-CI batches of train-ready projects with their age in s.
+
+    `base_only` keeps just the batches for the project's base branch."""
     out: list[tuple[TrainBatch, float]] = []
     rows = db.exec(
         select(TrainBatch)
@@ -146,6 +159,8 @@ def _pending_ci_batches(db: Session) -> list[tuple[TrainBatch, float]]:
     for batch in rows:
         project = db.get(Project, batch.project_id)
         if project is None or not project.merge_train or not train_ready(project):
+            continue
+        if base_only and _lane(project, batch) != (project.pr_base_branch or "main"):
             continue
         created = _as_utc(batch.created_at)
         age = (train_now() - created).total_seconds() if created else 0.0
@@ -161,9 +176,21 @@ def train_ci_hold(db: Session) -> TrainBatch | None:
     return None
 
 
-def train_ci_hold_expired(db: Session) -> list[TrainBatch]:
-    """Pending batches past the cap (the hold no longer covers them)."""
-    return [b for b, age in _pending_ci_batches(db) if age >= TRAIN_CI_HOLD_CAP_S]
+def train_ci_pickup_hold(db: Session) -> TrainBatch | None:
+    """The oldest base-branch batch whose CI is pending inside the short
+    pickup bound."""
+    for batch, age in _pending_ci_batches(db, base_only=True):
+        if age < TRAIN_CI_PICKUP_HOLD_S:
+            return batch
+    return None
+
+
+def train_ci_hold_expired(
+    db: Session, cap_s: float = TRAIN_CI_HOLD_CAP_S
+) -> list[TrainBatch]:
+    """Pending base-branch batches past the cap (the pickup hold no longer
+    covers them)."""
+    return [b for b, age in _pending_ci_batches(db, base_only=True) if age >= cap_s]
 
 
 # A CI pod that never came up is infrastructure, not a verdict on the code:
@@ -599,6 +626,74 @@ def _bounce(
     _publish_story(db, story)
 
 
+def _fail_batch(
+    db: Session, project: Project, batch: TrainBatch, reason: str, red_runs: int = 0
+) -> None:
+    """A batch that fails before it has a PR: record why, bounce its members."""
+    batch.state = TrainBatchState.RED
+    batch.error = reason
+    batch.red_runs = red_runs
+    for sid in json.loads(batch.story_ids or "[]"):
+        story = db.get(Story, sid)
+        if (
+            story is None
+            or story.status != StoryStatus.LANDING
+            or story.train_batch_id != batch.id
+        ):
+            continue
+        _bounce(
+            db,
+            story,
+            f"land failed: {reason}",
+            {
+                "delivery": "push",
+                "merge_train": True,
+                "train_batch_id": batch.id,
+                "reason": reason,
+            },
+        )
+    batch.story_ids = "[]"
+    db.add(batch)
+    log.warning("train batch %s failed before a PR: %s", batch.id, reason)
+    db.commit()
+
+
+def _heal_orphans(db: Session, project: Project) -> None:
+    """Bounce landing stories that point at a red batch which does not list them."""
+    stories = db.exec(
+        select(Story).where(
+            Story.project_id == project.id,
+            Story.status == StoryStatus.LANDING,
+            Story.train_batch_id.is_not(None),  # type: ignore[union-attr]
+        )
+    ).all()
+    for story in stories:
+        batch = db.get(TrainBatch, story.train_batch_id)
+        if (
+            batch is None
+            or batch.state != TrainBatchState.RED
+            or story.id in json.loads(batch.story_ids or "[]")
+        ):
+            continue
+        reason = f"batch {batch.id} went red without holding this story"
+        if not batch.error:
+            batch.error = reason
+            db.add(batch)
+        _bounce(
+            db,
+            story,
+            f"land failed: {reason}",
+            {
+                "delivery": "push",
+                "merge_train": True,
+                "train_batch_id": batch.id,
+                "reason": reason,
+            },
+        )
+        log.warning("train batch %s: %s", batch.id, reason)
+    db.commit()
+
+
 # ---- flush -----------------------------------------------------------------
 
 
@@ -611,6 +706,7 @@ def _flush(db: Session, project: Project, batch: TrainBatch, red_runs: int = 0) 
     members = json.loads(batch.story_ids or "[]")
     if not members:
         batch.state = TrainBatchState.RED
+        batch.error = "batch had no members at flush"
         batch.red_runs = red_runs
         db.add(batch)
         db.commit()
@@ -686,6 +782,7 @@ def _flush(db: Session, project: Project, batch: TrainBatch, red_runs: int = 0) 
         if not landed:
             # every member conflicted: nothing to ship, no PR to open
             batch.state = TrainBatchState.RED
+            batch.error = "no member merged (conflict round or bounce)"
             batch.red_runs = red_runs
             batch.story_ids = json.dumps(landed)
             db.add(batch)
@@ -697,8 +794,8 @@ def _flush(db: Session, project: Project, batch: TrainBatch, red_runs: int = 0) 
         # rewrites the batch branch and must overwrite its own earlier push.
         _git(wt, "push", "--force", "origin", f"HEAD:refs/heads/{branch}")
     except workspaces.WorkspaceError as e:
-        log.warning("train batch %s could not be built: %s", batch.id, e)
         _remove_worktree(project_root, wt)
+        _fail_batch(db, project, batch, f"batch could not be built: {e}", red_runs)
         return
 
     token = forge_errors.read_token(project.pr_token_file or "")
@@ -733,8 +830,10 @@ def _flush(db: Session, project: Project, batch: TrainBatch, red_runs: int = 0) 
         except forge_errors.PullRequestError:
             found = None
         if found is None:
-            log.warning("train batch %s: existing PR not adoptable", batch.id)
             _remove_worktree(project_root, wt)
+            _fail_batch(
+                db, project, batch, "existing batch PR not adoptable", red_runs
+            )
             return
         found_url, pr_index = found
         pr_url = forge_for(project).public_pr_url(
@@ -745,8 +844,8 @@ def _flush(db: Session, project: Project, batch: TrainBatch, red_runs: int = 0) 
             index=pr_index,
         )
     except forge_errors.PullRequestError as e:
-        log.warning("train batch %s PR create failed: %s", batch.id, e)
         _remove_worktree(project_root, wt)
+        _fail_batch(db, project, batch, f"PR create failed: {e}", red_runs)
         return
     finally:
         try:
@@ -1049,7 +1148,7 @@ def _split(
     logs: str | None = None,
 ) -> None:
     """Red (twice, or tests failed in CI): bisect the members into two child batches (flushed by the
-    tick, one at a time: a project runs a single train CI).
+    tick, one at a time: each target branch runs a single train CI).
 
     Every split strictly halves, so the recursion terminates at a 1-member
     batch — which bounces its story to the coder instead of splitting."""
@@ -1386,6 +1485,17 @@ def _judge(db: Session, project: Project, batch: TrainBatch) -> None:
         # pending / success / unknown: nothing confirmed, nothing to do
         db.add(batch)
         db.commit()
+        if status == "success" and batch.target_branch and (
+            batch.target_branch != (project.pr_base_branch or "main")
+        ):
+            # no CI land job exists for a proto target: merge the green PR here
+            try:
+                _merge_batch(db, project, batch.id, "merge-train", force_reason=None)
+            except TrainOpError as e:
+                key = (batch.id, str(head))
+                if key not in _MERGE_FAIL_LOGGED:
+                    _MERGE_FAIL_LOGGED.add(key)
+                    log.warning("batch %s green merge failed: %s", batch.id, e)
         return
     try:
         failure = forge_for(project).status_description(
@@ -1567,6 +1677,7 @@ def _last_activity(db: Session, project: Project, batch: TrainBatch) -> datetime
 
 def _tick_project(db: Session, project: Project) -> None:
     db.refresh(project)  # an operator pause/resume may have committed since
+    _heal_orphans(db, project)
 
     def _batches(project_id: str = project.id) -> list[TrainBatch]:
         return list(
@@ -1577,8 +1688,8 @@ def _tick_project(db: Session, project: Project) -> None:
             ).all()
         )
 
-    # judge first: an OPEN batch that went red or merged frees the
-    # project's single CI slot for the forming batches below
+    # judge first: an OPEN batch that went red or merged frees its
+    # lane's CI slot for the forming batches below
     for batch in _batches():
         if batch.state in (TrainBatchState.OPEN, TrainBatchState.MERGED):
             # OPEN: judge the batch PR. MERGED: a crash between the
@@ -1589,8 +1700,8 @@ def _tick_project(db: Session, project: Project) -> None:
             # run it again until the last member is settled.
             _judge(db, project, batch)
     batches = _batches()
-    # one train CI per project at a time, tracked locally in the tick
-    slot_busy = any(b.state == TrainBatchState.OPEN for b in batches)
+    # one train CI per target branch at a time, tracked locally in the tick
+    busy = {_lane(project, b) for b in batches if b.state == TrainBatchState.OPEN}
     for batch in batches:
         if batch.state != TrainBatchState.FORMING:
             continue
@@ -1598,10 +1709,11 @@ def _tick_project(db: Session, project: Project) -> None:
         members = json.loads(batch.story_ids or "[]")
         if not members:
             batch.state = TrainBatchState.RED
+            batch.error = "all members left landing before departure"
             db.add(batch)
             db.commit()
             continue
-        if slot_busy:
+        if _lane(project, batch) in busy:
             continue
         if project.train_paused:
             # operator pause: joining and judging go on (a PR merged by hand
@@ -1613,7 +1725,8 @@ def _tick_project(db: Session, project: Project) -> None:
             if train_now() < _as_utc(batch.not_before):
                 continue
             _flush(db, project, batch, red_runs=batch.red_runs)
-            slot_busy = batch.state == TrainBatchState.OPEN
+            if batch.state == TrainBatchState.OPEN:
+                busy.add(_lane(project, batch))
             continue
         started = _as_utc(batch.created_at)
         last = _last_activity(db, project, batch)
@@ -1646,7 +1759,8 @@ def _tick_project(db: Session, project: Project) -> None:
             )
         ):
             _flush(db, project, batch)
-            slot_busy = batch.state == TrainBatchState.OPEN
+            if batch.state == TrainBatchState.OPEN:
+                busy.add(_lane(project, batch))
 
 
 def train_tick(db: Session) -> None:
@@ -1759,6 +1873,7 @@ def _batch_dict(
         "red_runs": batch.red_runs,
         "infra_retries": batch.infra_retries,
         "failed_tests": json.loads(batch.failed_tests or "[]"),
+        "error": batch.error,
         "ci_status": batch.ci_status,
         "not_before": as_utc_iso(batch.not_before) if batch.not_before else None,
         "next_attempt_at": (
@@ -2030,8 +2145,9 @@ def _ci_green(project: Project, batch: TrainBatch) -> str:
     """Raise 409 unless the batch head is green; return the rule applied.
 
     Required checks (branch protection) when readable: each must be present
-    and success. Otherwise EVERY context must be success and at least one
-    must exist: the fallback is never weaker than the protection rule."""
+    and success. Otherwise EVERY context must be success or skipped and at
+    least one must exist; skipped contexts also need a combined status of
+    success (a missing read is never green)."""
     base, repo = _wired(project)
     try:
         token = forge_errors.read_token(project.pr_token_file or "")
@@ -2044,6 +2160,11 @@ def _ci_green(project: Project, batch: TrainBatch) -> str:
         required = forge_for(project).required_contexts(
             base, repo, token, batch.target_branch or project.pr_base_branch or "main"
         )
+        combined = (
+            forge_for(project).combined_status(base, repo, token, str(head))
+            if not required and "skipped" in states.values()
+            else None
+        )
     except forge_errors.PullRequestError as e:
         raise TrainOpError(502, f"cannot read CI status: {e}") from e
     if required:
@@ -2055,8 +2176,17 @@ def _ci_green(project: Project, batch: TrainBatch) -> str:
                 bad.append(f"{pattern} (missing)")
             bad.extend(f"{c} ({states[c]})" for c in matched if states[c] != "success")
     else:
-        rule = "all contexts green (no readable required checks)"
-        bad = [f"{c} ({state})" for c, state in states.items() if state != "success"]
+        rule = (
+            "all contexts green (no readable required checks; "
+            "skipped needs combined success)"
+        )
+        bad = [
+            f"{c} ({state})"
+            for c, state in states.items()
+            if state not in ("success", "skipped")
+        ]
+        if "skipped" in states.values() and combined != "success":
+            bad.append(f"combined status {combined}")
         if not states:
             bad = ["no CI contexts reported"]
     if bad:

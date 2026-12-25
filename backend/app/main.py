@@ -32,6 +32,7 @@ from .routers import auth as auth_router
 from .routers import builds as builds_router
 from .routers import epics as epics_router
 from .routers import health, models, ping, providers, repos, stories
+from .routers import memory as memory_router
 from .routers import my_work as my_work_router
 from .routers import projects as projects_router
 from .routers import schedules as schedules_router
@@ -311,6 +312,7 @@ def create_app(
         stories.router,
         my_work_router.router,
         status_router.router,
+        memory_router.router,
     ):
         app.include_router(r, prefix="/api/v1")
 
@@ -434,6 +436,8 @@ def _migrate(engine) -> None:
         # legacy rows — the comparator falls back to updated_at)
         if "queued_at" not in story_cols:
             conn.execute(text(f"ALTER TABLE stories ADD COLUMN queued_at {dt}"))
+        if "startable_since" not in story_cols:
+            conn.execute(text(f"ALTER TABLE stories ADD COLUMN startable_since {dt}"))
         # queue priority (normal|urgent); legacy rows read the default
         if "priority" not in story_cols:
             conn.execute(
@@ -594,6 +598,8 @@ def _migrate(engine) -> None:
         for target_table in ("epics", "train_batches"):
             if "target_branch" not in columns(target_table):
                 conn.execute(text(f"ALTER TABLE {target_table} ADD COLUMN target_branch TEXT"))
+        if "verify_command" not in columns("epics"):
+            conn.execute(text("ALTER TABLE epics ADD COLUMN verify_command TEXT"))
         if "pr_token_file" not in project_cols:
             conn.execute(text("ALTER TABLE projects ADD COLUMN pr_token_file TEXT"))
         conn.execute(text("UPDATE projects SET delivery='merge' WHERE delivery IS NULL"))
@@ -871,6 +877,8 @@ def _migrate(engine) -> None:
             conn.execute(
                 text("ALTER TABLE train_batches ADD COLUMN failed_tests TEXT")
             )
+        if "error" not in columns("train_batches"):
+            conn.execute(text("ALTER TABLE train_batches ADD COLUMN error TEXT"))
         # per-schedule gates: legacy schedules file human-gated stories
         schedule_cols = columns("schedules")
         for gate in ("gate_spec", "gate_code"):
@@ -1336,7 +1344,8 @@ def _rebuild_stories(engine) -> None:
     # have just received it via ALTER above, so it is always present here
     wanted = [
         "id", "title", "description", "acceptance", "status", "model", "skill",
-        "queued_at", "priority", "change_type", "created_by", "filed_by", "schedule_id", "tier",
+        "queued_at", "startable_since", "priority", "change_type", "created_by", "filed_by",
+        "schedule_id", "tier",
         "tier_reason",
         "tier_decided_by", "proposal_grows", "proposal_why", "proposal_unlocks",
         "execution", "gate_spec", "gate_code",
@@ -1370,6 +1379,7 @@ def _rebuild_stories(engine) -> None:
             model VARCHAR,
             skill VARCHAR,
             queued_at DATETIME,
+            startable_since DATETIME,
             priority VARCHAR NOT NULL DEFAULT 'normal',
             change_type VARCHAR NOT NULL DEFAULT 'normal',
             created_by VARCHAR NOT NULL,

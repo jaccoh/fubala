@@ -21,7 +21,7 @@ FIELDS = {
 }
 VERIFY_FIELDS = {
     "passed", "applicable", "passed_count", "failed_count", "skipped_count",
-    "exit_code", "output_tail",
+    "exit_code", "output_tail", "reused", "ran_at",
 }
 
 
@@ -132,6 +132,25 @@ def test_compact_view_is_small_and_complete(client, monkeypatch):
     for marker in ("## Verify", "## Review", "## Diffstat", "## Events", "pkg/mod_0.py"):
         assert marker in text
     assert "PATCHLINE" not in text
+
+
+def test_compact_view_and_mcp_show_a_reused_verify(client, monkeypatch):
+    sid, _ = _fixture_story(client)
+    _mcp_via(client, monkeypatch)
+    body = client.get(f"/api/v1/stories/{sid}?view=compact").json()
+    assert body["verify"]["reused"] is False and body["verify"]["ran_at"] is None
+    assert "reused:" not in asyncio.run(mcp.get_story(sid))
+
+    ran_at = "2026-12-22T14:45:00Z"
+    with Session(client.app.state.engine) as db:
+        row = db.get(Story, sid)
+        stored = json.loads(row.verify_result)
+        row.verify_result = json.dumps({**stored, "reused": True, "ran_at": ran_at})
+        db.add(row)
+        db.commit()
+    body = client.get(f"/api/v1/stories/{sid}?view=compact").json()
+    assert body["verify"]["reused"] is True and body["verify"]["ran_at"] == ran_at
+    assert f"reused: in-round suite of {ran_at}" in asyncio.run(mcp.get_story(sid))
 
 
 def test_full_view_is_unchanged(client, monkeypatch):

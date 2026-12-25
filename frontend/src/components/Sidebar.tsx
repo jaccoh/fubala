@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 
-import { api } from "@/api";
+import { api, isUnauthorized } from "@/api";
 import logo from "@/assets/fubala-logo-dark.svg";
 import { NewProjectModal } from "@/components/ProjectPicker";
 import { useStore } from "@/store";
@@ -14,7 +14,13 @@ export function Sidebar({ onSignIn }: { onSignIn: () => void }) {
 
   const [role, setRole] = useState<string | null>(null);
   useEffect(() => {
-    api.whoami().then((w) => setRole(w.role), () => setRole(null));
+    api.whoami().then(
+      (w) => setRole(w.role),
+      (e) => {
+        if (isUnauthorized(e)) useStore.setState({ authRequired: true });
+        setRole(null);
+      },
+    );
   }, []);
 
   const keyed = models?.providers.filter((p) => p.configured).length ?? 0;

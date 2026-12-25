@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import subprocess
+from datetime import timedelta
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 from headless_helpers import use_script_fake
 from sqlmodel import Session, SQLModel, create_engine, select
@@ -18,16 +20,27 @@ from test_delivery_push import (
 )
 from test_merge_train import (
     Train,
+    _close_clients,
     _depart,
     _fake_train_gitea,
     _make_train,
+    _run_story,
     _stop_server,
     wait_for,
 )
+from test_train_ops import _ci
 
 from app import train as train_module
 from app.main import create_app
-from app.models import Epic, Project, Story, StoryStatus, TrainBatch, TrainBatchState
+from app.models import (
+    Epic,
+    Project,
+    Story,
+    StoryStatus,
+    TrainBatch,
+    TrainBatchState,
+    utcnow,
+)
 
 TARGET = "proto/x"
 
@@ -198,3 +211,139 @@ def test_target_batch_flushes_from_and_lands_on_the_target(tmp_path, monkeypatch
         if client:
             client.__exit__(None, None, None)
         _stop_server(server)
+
+
+def test_target_story_lands_while_the_main_batch_ci_is_pending(tmp_path, monkeypatch):
+    server = _fake_train_gitea()
+    client = None
+    try:
+        client, project, repo, _bare = _make_train(tmp_path, monkeypatch, server, window=1)
+        # about the train lanes, not the scheduler hold: the second story must
+        # run while the main batch's CI is pending
+        monkeypatch.setattr(train_module, "train_ci_hold", lambda db: None)
+        monkeypatch.setattr(train_module, "train_ci_pickup_hold", lambda db: None)
+        t = Train(client, server, project["id"])
+        _run_story(client, project["id"])
+        main = _depart(t, 1, what="the main batch to open")
+        t.seed_batch_pr("pending")
+
+        sid = _target_story(client, project["id"])
+        client.post(f"/api/v1/stories/{sid}/queue")
+        approved: dict = {}
+        for _ in range(4):
+            wait_for(
+                lambda: client.get(f"/api/v1/stories/{sid}").json()["status"]
+                in ("human_review", "failed"),
+                what="a gate",
+            )
+            approved = client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"}).json()
+            if approved["status"] == "landing":
+                break
+        assert approved["status"] == "landing", approved
+
+        def target_batch() -> dict | None:
+            return next(
+                (b for b in t.open_batches() if [m["id"] for m in b["members"]] == [sid]),
+                None,
+            )
+
+        wait_for(target_batch, what="the target batch to open")
+        batch = target_batch()
+        posts = [
+            r
+            for r in server.requests
+            if r["method"] == "POST" and r["path"].endswith("/pulls")
+        ]
+        assert [p["body"]["base"] for p in posts] == ["main", TARGET]
+
+        server.branches[f"train/{batch['id']}"] = batch["head_sha"]
+        server.pull_heads[batch["pr_index"]] = batch["head_sha"]
+        server.pulls[batch["pr_index"]] = {"merged": False, "mergeable": True, "state": "open"}
+        _ci(t, batch, {"test pr / test (pull_request)": "skipped"}, "success")
+        wait_for(lambda: server.merges, what="the poll to merge the target batch")
+        # the fake forge merges nothing: advance the target as Gitea would
+        _git(repo, "fetch", "-q", "origin")
+        _git(repo, "push", "-q", "origin", f"origin/train/{batch['id']}:refs/heads/{TARGET}")
+        wait_for(
+            lambda: client.get(f"/api/v1/stories/{sid}").json()["status"] == "done",
+            what="the target story to land",
+        )
+        still = next(b for b in t.batches() if b["id"] == main["id"])
+        assert (still["state"], still["ci_status"]) == ("open", "pending")
+    finally:
+        if client:
+            _close_clients(client)
+        _stop_server(server)
+
+
+def _lane_session(monkeypatch, *batches):
+    """Seeded batches (target, state), one LANDING member each, all due; the
+    judge does nothing and a flush only opens the batch."""
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    db = Session(engine)
+    db.add(Project(id="p1", name="p", root="/nonexistent", pr_base_branch="main"))
+    past = utcnow() - timedelta(minutes=1)
+    for i, (target, state) in enumerate(batches):
+        db.add(
+            Story(
+                id=f"s{i}",
+                title="s",
+                project_id="p1",
+                status=StoryStatus.LANDING,
+                train_batch_id=f"b{i}",
+            )
+        )
+        db.add(
+            TrainBatch(
+                id=f"b{i}",
+                project_id="p1",
+                target_branch=target,
+                state=state,
+                story_ids=json.dumps([f"s{i}"]),
+                not_before=past,
+                created_at=past + timedelta(seconds=i),
+            )
+        )
+    db.commit()
+
+    def flush(db, project, batch, red_runs=0):
+        batch.state = TrainBatchState.OPEN
+        db.add(batch)
+        db.commit()
+
+    monkeypatch.setattr(train_module, "_judge", lambda db, project, batch: None)
+    monkeypatch.setattr(train_module, "_flush", flush)
+    return db
+
+
+def _tick_states(db) -> list[str]:
+    train_module._tick_project(db, db.get(Project, "p1"))
+    return [b.state for b in db.exec(select(TrainBatch).order_by(TrainBatch.created_at))]
+
+
+@pytest.mark.parametrize("targets", [(TARGET, TARGET), (None, "main")])
+def test_two_batches_for_the_same_target_stay_serial(monkeypatch, targets):
+    forming, opened = TrainBatchState.FORMING, TrainBatchState.OPEN
+    db = _lane_session(monkeypatch, *((target, forming) for target in targets))
+    assert _tick_states(db) == [opened, forming]
+    assert _tick_states(db) == [opened, forming]
+    first = db.get(TrainBatch, "b0")
+    first.state = TrainBatchState.MERGED
+    db.add(first)
+    db.commit()
+    assert _tick_states(db) == [TrainBatchState.MERGED, opened]
+
+
+def test_an_open_target_batch_does_not_block_main(monkeypatch):
+    db = _lane_session(
+        monkeypatch, (TARGET, TrainBatchState.OPEN), (None, TrainBatchState.FORMING)
+    )
+    assert _tick_states(db) == [TrainBatchState.OPEN, TrainBatchState.OPEN]
+
+
+def test_two_target_branches_flush_in_one_tick(monkeypatch):
+    db = _lane_session(
+        monkeypatch, (TARGET, TrainBatchState.FORMING), ("proto/y", TrainBatchState.FORMING)
+    )
+    assert _tick_states(db) == [TrainBatchState.OPEN, TrainBatchState.OPEN]

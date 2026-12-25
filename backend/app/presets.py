@@ -27,6 +27,8 @@ PRESETS: dict[str, dict] = {
         "env_key": "CLAUDE_CODE_OAUTH_TOKEN",
         "base_url": None,
         "models": [
+            {"model_id": "claude-opus-5-6", "skill": "high", "cost": "high"},
+            {"model_id": "claude-sonnet-5-6", "skill": "medium", "cost": "medium"},
             {"model_id": "claude-opus-5-5", "skill": "high", "cost": "high"},
             {"model_id": "claude-sonnet-5-5", "skill": "medium", "cost": "medium"},
             {"model_id": "claude-haiku-5-5", "skill": "low", "cost": "low"},

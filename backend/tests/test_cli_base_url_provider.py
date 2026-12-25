@@ -103,7 +103,7 @@ def test_claude_max_session_is_unchanged(registry):
     assert "ANTHROPIC_BASE_URL" not in env and "ANTHROPIC_AUTH_TOKEN" not in env
     assert env["ANTHROPIC_MODEL"] == "claude-sonnet-5-5"
     assert argv[1:] == [
-        "-p", "--output-format", "json", "--model", "claude-sonnet-5-5",
+        "-p", "--output-format", "stream-json", "--verbose", "--model", "claude-sonnet-5-5",
         "--tools", "Read", "--no-session-persistence",
         "--disallowedTools", *cc.DISALLOWED_TOOLS,
     ]
