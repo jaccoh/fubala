@@ -193,6 +193,17 @@ def _scope_verdict_text(story: dict) -> str:
     )
 
 
+def _merged_lines(story: dict) -> list[str]:
+    """The merge facts of a code story; nothing for info, prep and task."""
+    if not story.get("merged_state"):
+        return []
+    lines = [f"merged: {story['merged_state']}"]
+    for key in ("merged_sha", "merged_branch", "approved_sha", "no_code_reason"):
+        if story.get(key):
+            lines.append(f"{key}: {story[key]}")
+    return lines
+
+
 def _story_summary(story: dict) -> str:
     deps = story.get("depends_on") or []
     lines = [
@@ -227,6 +238,7 @@ def _story_summary(story: dict) -> str:
         f", code={story.get('gate_code') or 'human'}"
         + (" — human-rejected (auto gates permanently off)" if story.get("human_rejected") else ""),
     ]
+    lines += [f"- {line}" for line in _merged_lines(story)]
     if story.get("scope_verdict"):
         lines.append(f"- {_scope_verdict_text(story)}")
     if story.get("error"):
@@ -834,6 +846,7 @@ def _compact_text(story: dict) -> str:
     ]
     if story.get("depends_on"):
         parts.append("depends on: " + ", ".join(story["depends_on"]))
+    parts += _merged_lines(story)
     for key in ("error", "fail_kind", "freeze_reason", "pr_url"):
         if story.get(key):
             parts.append(f"{key}: {story[key]}")
@@ -1270,6 +1283,22 @@ async def confirm_landed(
         {"merge_sha": merge_sha, "by": by, "note": note or None},
         raw,
         failed="confirm_landed failed",
+    )
+
+
+@_tool
+async def close_no_code(story_id: str, reason: str, by: str, raw: bool = False) -> str:
+    """Close a code story in human_review as "no code": done with merged=false
+    and the reason. Humans and the project's coordinator only. Refused (409)
+    while the story has work that is not on the target branch."""
+    if refused := _by_refused("close_no_code", by, story_id):
+        return refused
+    return await _story_post(
+        story_id,
+        "close-no-code",
+        {"by": by, "reason": reason},
+        raw,
+        failed="close_no_code failed",
     )
 
 
@@ -3261,6 +3290,7 @@ ROUTE_TOOLS: dict[str, str] = {
     "POST /api/v1/stories/{story_id}/accept": "accept_story",
     "POST /api/v1/stories/{story_id}/decline": "decline_story",
     "POST /api/v1/stories/{story_id}/confirm-landed": "confirm_landed",
+    "POST /api/v1/stories/{story_id}/close-no-code": "close_no_code",
     "POST /api/v1/stories/{story_id}/merge_into": "merge_into",
     "POST /api/v1/stories/{story_id}/proposal/release": "release_proposal",
     "POST /api/v1/stories/{story_id}/proposal/decline": "decline_proposal",

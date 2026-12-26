@@ -638,3 +638,28 @@ def legacy_review(monkeypatch):
 
     monkeypatch.setattr(StoryRunner, "__init__", init)
     monkeypatch.setattr(StoryRunner, "_review_evidence", evidence)
+
+
+@pytest.fixture
+def stub_proof(monkeypatch):
+    """Opt-in, for tests that fake a merge and whose subject is not landing:
+    every approval check passes and every proof is True (never autouse)."""
+    from app import finish, workspaces
+
+    def proven(db, story, *args):
+        sha = story.approved_sha or story.pushed_sha or "stub"
+        return finish.Proof(True, sha=sha, branch="main")
+
+    for name in ("prove_sha", "prove_pr", "prove_member"):
+        monkeypatch.setattr(finish, name, proven)
+    monkeypatch.setattr(
+        finish,
+        "prove_confirm",
+        lambda db, story, sha: finish.Proof(True, sha=sha, branch="main"),
+    )
+    monkeypatch.setattr(finish, "check_approval", lambda *args: None)
+    monkeypatch.setattr(finish, "check_commits", lambda *args: (True, []))
+    monkeypatch.setattr(
+        finish, "fetched_head", lambda db, story: story.pushed_sha or "stub"
+    )
+    monkeypatch.setattr(workspaces, "merge_blocker", lambda root, story_id: None)

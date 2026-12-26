@@ -264,6 +264,7 @@ def rounds(world, tmp_path, monkeypatch):
                 Story(
                     id=sid, title="s", model="fake-model", status=StoryStatus.LANDING,
                     project_id=project.id, base_ref=base, pushed_sha=head,
+                    approved_sha=head,
                     land_state="conflict_round:1",
                 )
             )
@@ -408,7 +409,7 @@ def test_merged_pr_without_the_approved_files_parks(world, site, monkeypatch):
     assert any(n.get("landed_diff_mismatch") for n in _all_notes(db, story))
 
 
-def test_merged_pr_with_the_approved_files_is_done(world, site, monkeypatch):
+def test_merged_pr_with_the_approved_files_is_done(world, site, monkeypatch, stub_proof):
     db, story = site
     sha = _merged_main_commit(world)
     _approved(db, story, ["story.txt", "x.txt"])
@@ -417,7 +418,9 @@ def test_merged_pr_with_the_approved_files_is_done(world, site, monkeypatch):
     assert story.landed_sha == sha
 
 
-def test_merged_pr_without_an_approved_files_note_is_done_unchecked(world, site, monkeypatch):
+def test_merged_pr_without_an_approved_files_note_is_done_unchecked(
+    world, site, monkeypatch, stub_proof
+):
     db, story = site
     sha = _merged_main_commit(world)
     _poll(db, story, _MergedForge(sha), monkeypatch, 1)
@@ -448,7 +451,9 @@ def _two_merges(world):
     return first, second
 
 
-def test_earlier_merge_of_the_branch_carries_the_approved_file(world, site, monkeypatch):
+def test_earlier_merge_of_the_branch_carries_the_approved_file(
+    world, site, monkeypatch, stub_proof
+):
     db, story = site
     first, second = _two_merges(world)
     _approved(db, story, ["story.txt"])
@@ -497,7 +502,7 @@ def _parked(db, story, monkeypatch, sha):
 
 
 def test_confirm_landed_closes_with_a_dependant_and_refuses_bad_input(
-    world, site, monkeypatch
+    world, site, monkeypatch, stub_proof
 ):
     db, story = site
     first = _merge_branch_into_main(world)
@@ -535,7 +540,7 @@ def test_confirm_landed_closes_with_a_dependant_and_refuses_bad_input(
     assert e.value.status_code == 409
 
 
-def test_confirm_landed_falls_back_to_pr_base_branch(world, site):
+def test_confirm_landed_falls_back_to_pr_base_branch(world, site, stub_proof):
     db, story = site
     project = db.get(Project, story.project_id)
     project.pr_base_branch = "release"

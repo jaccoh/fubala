@@ -212,6 +212,7 @@ def test_live_grace_default_and_api_round_trip(tmp_path, monkeypatch):
         assert res.json()["live_grace_h"] == 6
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_forge_merged_path_stores_merge_commit_sha(world, tmp_path, monkeypatch):
     from app import forge, runner
 

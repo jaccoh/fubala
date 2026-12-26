@@ -131,6 +131,7 @@ def _pause(runner, pid):
     )
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_paused_push_story_is_held_and_merged_after_green(tmp_path, monkeypatch):
     server = _order_fake()
     try:
@@ -177,6 +178,7 @@ def test_paused_push_story_is_held_and_merged_after_green(tmp_path, monkeypatch)
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_paused_externally_merged_pr_is_done(tmp_path, monkeypatch):
     server = _order_fake()
     try:

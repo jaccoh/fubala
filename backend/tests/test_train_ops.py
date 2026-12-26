@@ -514,6 +514,7 @@ def _set_target(t, batch: dict, target: str) -> None:
         db.commit()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_tick_merges_a_green_all_skipped_proto_batch(tmp_path, monkeypatch):
     from test_merge_train import _git
 

@@ -10,6 +10,7 @@ import contextlib
 import json
 from datetime import UTC, datetime
 
+import pytest
 from fastapi.testclient import TestClient
 from headless_helpers import use_script_fake
 from sqlmodel import Session
@@ -156,6 +157,7 @@ def _assert_all_landed_untouched(client, server, sids):
     assert [_updates(server, index) for index in PRS] == [0, 1, 1], server.requests
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_three_green_stories_land_one_at_a_time_oldest_first(tmp_path, monkeypatch):
     """(a) The younger PR is never updated while the older one is between
     its update and its merge; both land with no API action."""
@@ -198,6 +200,7 @@ def test_three_green_stories_land_one_at_a_time_oldest_first(tmp_path, monkeypat
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_restart_in_the_middle_of_an_ordered_landing_resumes_it(tmp_path, monkeypatch):
     """(b) The lock is row state: after a restart the holder is still the
     holder, the younger story still waits, and both land."""
@@ -233,6 +236,7 @@ def test_restart_in_the_middle_of_an_ordered_landing_resumes_it(tmp_path, monkey
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_behind_base_merge_refusal_after_an_update_stays_landing_and_re_lands(
     tmp_path, monkeypatch
 ):
@@ -289,6 +293,7 @@ def test_behind_base_merge_refusal_after_an_update_stays_landing_and_re_lands(
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_moved_base_spends_no_attempt_and_exhaustion_counts_other_merges(
     tmp_path, monkeypatch
 ):
@@ -356,6 +361,7 @@ def test_moved_base_spends_no_attempt_and_exhaustion_counts_other_merges(
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_behind_base_merge_refusal_on_an_up_to_date_head_updates_once_more(
     tmp_path, monkeypatch
 ):
@@ -394,6 +400,7 @@ def test_behind_base_merge_refusal_on_an_up_to_date_head_updates_once_more(
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_waiting_story_makes_no_merge_post_until_it_holds_the_turn(
     tmp_path, monkeypatch
 ):
@@ -457,6 +464,7 @@ def _behind_race_fake():
     )
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_null_other_merges_count_reads_as_zero_at_exhaustion(tmp_path, monkeypatch):
     """A story that was mid-landing when the count column arrived has NULL:
     the exhaustion error and event say 0, not None."""
@@ -490,6 +498,7 @@ def test_null_other_merges_count_reads_as_zero_at_exhaustion(tmp_path, monkeypat
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_retry_land_starts_the_budget_evidence_from_zero(tmp_path, monkeypatch):
     """A fresh landing drops the previous landing's base head and count at
     its first green-unmerged poll."""
@@ -532,6 +541,7 @@ def test_retry_land_starts_the_budget_evidence_from_zero(tmp_path, monkeypatch):
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_race_path_looks_up_behind_once_per_poll(tmp_path, monkeypatch):
     server = _behind_race_fake()
     try:

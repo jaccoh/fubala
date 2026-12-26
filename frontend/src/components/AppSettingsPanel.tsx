@@ -632,10 +632,10 @@ export function AppSettingsPanel() {
           <span className="text-xs leading-relaxed text-zinc-300">
             <span className="font-medium">Auto-approve after AI review.</span>{" "}
             <span className="text-amber-400/90">Deprecated — prefer per-story gates.</span>{" "}
-            Stories with an
-            explicit AI-approved verdict skip the human gate and go straight to done (stamped{" "}
-            <span className="font-mono text-[11px]">auto (ai-approved)</span>). Unparsable
-            verdicts still wait for you. Per-story{" "}
+            Info and prep
+            stories with an explicit AI-approved verdict skip the human gate and go straight to
+            done (stamped <span className="font-mono text-[11px]">auto (ai-approved)</span>).
+            Code stories park at the spec gate. Unparsable verdicts still wait for you. Per-story{" "}
             <span className="font-mono text-[11px]">gate_spec</span>/
             <span className="font-mono text-[11px]">gate_code</span> (set at create, in the
             story panel while editable, or per project in Projects) machine-check the story

@@ -95,12 +95,14 @@ def test_unland_open_pr_keeps_pr(tmp_path, monkeypatch, forge_name):
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["status"] == "human_review"
+    assert body["merged"] is False
     assert body["pr_index"] == 7 and body["pr_url"] == "http://x/7"
     assert not body.get("error")
     assert "close_pull" not in fake.calls
 
 
 @pytest.mark.parametrize("forge_name", ["gitea", "azure_devops"])
+@pytest.mark.usefixtures("stub_proof")
 def test_unland_merged_pr_409_and_done(tmp_path, monkeypatch, forge_name):
     fake = FakeForge({"merged": True, "state": "closed"})
     client, sid = _setup(tmp_path, monkeypatch, forge_name, fake, stop_runner=True)
@@ -167,6 +169,7 @@ def test_unland_without_pr_keeps_branch_and_approval(tmp_path, monkeypatch):
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["status"] == "human_review"
+    assert body["merged"] is False
     assert body["approved_by"] == "human"
     assert fake.calls == before
     _assert_unland_note(db_path, sid)

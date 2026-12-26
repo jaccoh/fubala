@@ -92,6 +92,7 @@ def _conflict():
     return err
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_none_mergeable_conflict_starts_conflict_round(landing, monkeypatch):
     db, story = landing
     rounds = []
@@ -104,6 +105,7 @@ def test_none_mergeable_conflict_starts_conflict_round(landing, monkeypatch):
     assert story.status == StoryStatus.LANDING
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_none_mergeable_conflict_without_round_is_human_review(landing, monkeypatch):
     db, story = landing
     monkeypatch.setattr(runner, "start_conflict_round", lambda *a, **k: False)
@@ -112,6 +114,7 @@ def test_none_mergeable_conflict_without_round_is_human_review(landing, monkeypa
     assert story.error == "land failed: merge conflict"
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_none_mergeable_successful_merge_is_done(landing, monkeypatch):
     db, story = landing
     _poll(db, story, _Forge(None), monkeypatch)

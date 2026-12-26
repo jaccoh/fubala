@@ -221,6 +221,7 @@ def _notes(db, story):
     return [json.loads(r.data) for r in rows if r.kind == "note"]
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_runner_completed_pr_is_done(landing, monkeypatch):
     db, story = landing
     _fake(monkeypatch, _pull("completed"))
@@ -236,6 +237,7 @@ def test_runner_red_checks_go_to_human_review(landing, monkeypatch):
     assert story.error.startswith("land failed:")
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_runner_superseded_pending_reaches_merge_after_dwell(landing, monkeypatch):
     db, story = landing
     calls = []

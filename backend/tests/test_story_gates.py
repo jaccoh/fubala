@@ -462,6 +462,7 @@ def test_auto_spec_gate_blocked_by_prior_human_rejection(tmp_path, monkeypatch):
 # ---- code gate auto: all green -------------------------------------------
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_auto_code_gate_merge_reaches_done(tmp_path, monkeypatch, legacy_review):
     with gate_client(tmp_path, monkeypatch, "code-auto.db") as (client, repo):
         project = make_project(

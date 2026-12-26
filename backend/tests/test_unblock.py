@@ -10,6 +10,7 @@ from headless_helpers import use_script_fake
 from sqlmodel import Session, select
 from test_delivery_push import ScriptedGW
 from test_failed_lane import (
+    _as_legacy_failed,
     _fail_landing,
     _fake_gitea,
     _force_story_row,
@@ -166,6 +167,7 @@ def test_boot_sweep_resumes_once_and_is_idempotent(client):
     assert _state(engine, sid) == (status, error, events, notes)
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_reconcile_site_runner_reconcile_one_failed_resumes_dependents(tmp_path, monkeypatch):
     """runner.py:_reconcile_one_failed: FAILED to DONE restores a queued and a
     backlog dependent."""
@@ -194,7 +196,7 @@ def test_reconcile_site_runner_reconcile_one_failed_resumes_dependents(tmp_path,
             )
             pid = _push_project(client, repo, server, token_file)
             sid = _fail_landing(client, pid)
-            failed = wait_status(client, sid, ("failed",))
+            failed = _as_legacy_failed(client, sid)
             engine = client.app.state.engine
             title = failed["title"]
             queued = _add(engine, "q", StoryStatus.QUEUED, [sid])

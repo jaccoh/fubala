@@ -7,6 +7,7 @@ die on "branch does not exist" and surface a 409 — leaving the operator no way
 to re-arm the watch. Kept here, in its own file, so the behaviour stays pinned.
 """
 
+import pytest
 from fastapi.testclient import TestClient
 from headless_helpers import use_script_fake
 
@@ -22,6 +23,7 @@ from tests.test_delivery_push import (
 from tests.test_failed_lane import _force_story_row
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_approve_at_gate_with_open_pr_relands_without_pushing(tmp_path, monkeypatch):
     """A gate story whose PR is already open re-enters landing on approve —
     no second push, no second pull request."""
@@ -116,6 +118,7 @@ def test_approve_at_gate_with_open_pr_relands_without_pushing(tmp_path, monkeypa
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_retry_stage_landing_resumes_a_failed_story_with_a_pr(tmp_path, monkeypatch):
     """POST /retry {"stage": "landing"} on a failed push+PR story re-arms the
     landing watch directly; without a pull request the same call is a 409."""
@@ -165,6 +168,7 @@ def test_retry_stage_landing_resumes_a_failed_story_with_a_pr(tmp_path, monkeypa
                 error="land failed: merge conflict",
                 pr_index=7,
                 pr_url="http://gitea.local/acme/app/pulls/7",
+                approved_sha="a" * 40,
             )
 
             # without a pull request the same call must refuse first
@@ -230,6 +234,7 @@ def test_retry_stage_landing_resumes_a_failed_story_with_a_pr(tmp_path, monkeypa
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_approve_of_a_main_moved_gate_story_updates_the_branch_and_lands(
     tmp_path, monkeypatch
 ):

@@ -16,9 +16,9 @@ import pytest
 from sqlalchemy import create_engine
 from sqlmodel import Session, select
 
+from app import finish, train, workspaces
 from app import runner as runner_module
-from app import train, workspaces
-from app.db import init_db
+from app.db import init_db, session_scope
 from app.models import Project, Story, StoryEvent, StoryStatus
 from app.providers import Delta
 from app.registry import UnknownModelError
@@ -84,6 +84,7 @@ class Env:
         self.wt = wt
         (wt / "a.txt").write_text("ONE\ntwo\nthree\n")
         workspaces.commit(str(self.repo), self.sid, f"story {self.sid}: coder output")
+        head = git(wt, "rev-parse", "HEAD").strip()
         with Session(self.engine) as db:
             project = Project(
                 name="p", root=str(self.repo), verify_command="true", **project_fields
@@ -98,6 +99,7 @@ class Env:
                     status=StoryStatus.LANDING,
                     project_id=project.id,
                     base_ref=self.base,
+                    approved_sha=head,
                     train_batch_id="batch1",
                 )
             )
@@ -195,6 +197,50 @@ def test_text_conflict_one_coder_round_with_both_sides_relands(
     assert LANDED in note["landed_ids"]
     assert env.sid not in note["landed_ids"]
     assert (env.wt / "a.txt").read_text() == "ONE and uno\ntwo\nthree\n"
+
+
+@pytest.mark.parametrize("when", ["before", "during"])
+def test_round_without_an_approval_parks_and_lands_nothing(
+    tmp_path, monkeypatch, land_calls, when
+):
+    env = Env(tmp_path)
+    env.main_commit("a.txt", "uno\ntwo\nthree\n")
+    prompts: list[str] = []
+    stub_coder(monkeypatch, env, {"a.txt": "ONE and uno\ntwo\nthree\n"}, prompts)
+    assert env.conflict(["a.txt"])
+
+    def withdraw() -> None:
+        with session_scope(env.engine) as db:
+            db.get(Story, env.sid).approved_sha = None
+
+    if when == "before":
+        withdraw()
+    else:
+        coder = StoryRunner._conflict_coder_round
+
+        async def withdrawing(self, *args):
+            await coder(self, *args)
+            withdraw()
+
+        monkeypatch.setattr(StoryRunner, "_conflict_coder_round", withdrawing)
+
+    env.run()
+
+    assert len(prompts) == (0 if when == "before" else 1)
+    assert land_calls == []
+    story = env.story()
+    assert (story.status, story.approved_sha) == (StoryStatus.HUMAN_REVIEW, None)
+    assert story.error == finish.UNAPPROVED
+
+
+def test_a_conflict_round_never_writes_an_approval(tmp_path):
+    env = Env(tmp_path)
+    with Session(env.engine) as db:
+        story = db.get(Story, env.sid)
+        story.approved_sha = None
+        finish.record_approval(db, story, "a" * 40, "auto", conflict_round=True)
+        assert story.approved_sha is None
+    assert [n for n in env.notes() if n.get("approval")] == []
 
 
 def test_coder_edit_outside_the_conflict_set_parks(tmp_path, monkeypatch, land_calls):
@@ -380,11 +426,12 @@ def test_per_pr_poller_branch_starts_a_round(tmp_path, monkeypatch):
         project.pr_token_file = str(tmp_path / "tok")
         db.add_all([story, project])
         db.commit()
+        approved = story.approved_sha
     (tmp_path / "tok").write_text("t\n")
 
     class Forge:
         def get_pull(self, *a, **k):
-            return {"merged": False, "state": "open", "mergeable": False, "head_sha": "h"}
+            return {"merged": False, "state": "open", "mergeable": False, "head_sha": approved}
 
         def combined_status(self, *a, **k):
             return "pending"
@@ -404,6 +451,7 @@ def test_per_pr_poller_branch_starts_a_round(tmp_path, monkeypatch):
     assert story.pr_index is None
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_train_flush_conflict_starts_a_round_instead_of_parking(tmp_path):
     """The `_flush` hook: a member that conflicts with the batch base stays
     in LANDING (conflict_round:1, out of the batch) instead of bouncing to

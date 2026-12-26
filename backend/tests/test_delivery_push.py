@@ -340,6 +340,7 @@ def test_migration_backfills_delivery_for_legacy_rows(tmp_path, monkeypatch):
 # ---- approve: push mode ----------------------------------------------------
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_approve_in_push_mode_pushes_instead_of_merging(tmp_path, monkeypatch):
     repo = init_repo(tmp_path)
     bare = init_remote(tmp_path, repo)
@@ -409,6 +410,7 @@ def _push_only_project(client, repo: str) -> dict:
     ).json()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_approve_lands_the_off_branch_coder_commit(tmp_path, monkeypatch):
     """The incident: the coder committed on ext/... — the push must carry the
     worktree HEAD (the reviewed work), never the stale fubala/<id> tip that
@@ -518,11 +520,11 @@ def test_approve_refuses_an_empty_push(tmp_path, monkeypatch):
 
         res = client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
         assert res.status_code == 409
-        assert "push refused" in res.json()["detail"]
+        assert "no changes" in res.json()["detail"]
         story = client.get(f"/api/v1/stories/{sid}").json()
-        assert story["status"] == "failed"
-        assert "push refused" in story["error"]
-        assert "no story work to land" in story["error"]
+        assert story["status"] == "human_review"
+        assert story["error"] == "land failed: the story branch has no changes"
+        assert story["approved_sha"] is None
         # nothing reached the remote, nothing landed, the worktree is kept
         probe = subprocess.run(
             ["git", "-C", bare, "rev-parse", "--verify", f"refs/heads/fubala/{sid}"],
@@ -1046,7 +1048,7 @@ def test_approve_in_push_mode_opens_pr_and_never_leaks_the_token(
         server.server_close()
 
 
-def test_approve_in_push_mode_missing_token_file_fails_the_story(tmp_path, monkeypatch):
+def test_approve_in_push_mode_missing_token_file_parks_the_story(tmp_path, monkeypatch):
     repo = init_repo(tmp_path)
     init_remote(tmp_path, repo)
     missing = tmp_path / "nope" / "token.txt"
@@ -1094,7 +1096,7 @@ def test_approve_in_push_mode_missing_token_file_fails_the_story(tmp_path, monke
         assert str(missing) in detail
 
         after = client.get(f"/api/v1/stories/{sid}").json()
-        assert after["status"] == "failed"
+        assert after["status"] == "human_review"
         assert str(missing) in (after["error"] or "")
         # the worktree survives: it is the only copy of the work
         assert (Path(repo) / ".fubala-worktrees" / sid).exists()
@@ -1104,7 +1106,7 @@ def test_approve_in_push_mode_missing_token_file_fails_the_story(tmp_path, monke
         assert not notes[-1].get("pushed_sha")
 
 
-def test_approve_in_push_mode_broken_remote_fails_the_story(tmp_path, monkeypatch):
+def test_approve_in_push_mode_broken_remote_parks_the_story(tmp_path, monkeypatch):
     repo = init_repo(tmp_path)
     # remote points nowhere: the push itself fails
     subprocess.run(
@@ -1142,7 +1144,7 @@ def test_approve_in_push_mode_broken_remote_fails_the_story(tmp_path, monkeypatc
         assert res.status_code == 409
         assert "push failed:" in res.json()["detail"]
         after = client.get(f"/api/v1/stories/{sid}").json()
-        assert after["status"] == "failed"
+        assert after["status"] == "human_review"
         assert after["error"]
         assert (Path(repo) / ".fubala-worktrees" / sid).exists()
 
@@ -1174,6 +1176,7 @@ def _fast_land_poll(monkeypatch):
     monkeypatch.setattr(runner_module, "LAND_POLL_MIN_INTERVAL", 0.0)
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_landed_pr_reaches_done_via_the_poller(tmp_path, monkeypatch):
     """Approve in push+PR mode => landing; merged => done (error cleared)."""
     repo = init_repo(tmp_path)
@@ -1218,6 +1221,7 @@ def test_landed_pr_reaches_done_via_the_poller(tmp_path, monkeypatch):
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_reapprove_after_land_failure_and_rerun_reuses_the_open_pr(
     tmp_path, monkeypatch
 ):
@@ -1348,6 +1352,7 @@ def _is_ancestor(repo, old: str, new: str) -> bool:
 
 
 @pytest.mark.parametrize("how", ["reject", "retry"])
+@pytest.mark.usefixtures("stub_proof")
 def test_rework_after_land_failure_resumes_on_pushed_branch(tmp_path, monkeypatch, how):
     """Land failed (the push discarded the worktree), then a code-gate reject
     or a retry to executing: the coder starts on the pushed story branch with
@@ -1807,6 +1812,7 @@ def test_code_reject_rechecks_the_status_after_the_git_reads(tmp_path, monkeypat
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_create_pull_409_adopts_the_existing_open_pr(tmp_path, monkeypatch):
     """Second shape of the incident: the recorded PR (7) was closed by a
     human, so the re-approval falls through to create_pull — which 409s
@@ -1953,6 +1959,7 @@ def test_failed_ci_status_returns_the_story_to_the_gate(tmp_path, monkeypatch):
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_failure_on_old_head_sha_after_branch_update_keeps_the_story_landing(
     tmp_path, monkeypatch
 ):
@@ -2028,6 +2035,7 @@ def test_failure_on_old_head_sha_after_branch_update_keeps_the_story_landing(
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_poller_closes_gate_story_whose_pr_merged(tmp_path, monkeypatch):
     """Incident 6a438b3d: a story parked at the human gate with a
     `land failed:` error closes as done once its PR merges anyway. A
@@ -2140,6 +2148,7 @@ def test_merge_conflict_needs_two_consecutive_false_polls(tmp_path, monkeypatch)
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_retry_land_posts_the_update_endpoint_and_relands(tmp_path, monkeypatch):
     repo = init_repo(tmp_path)
     init_remote(tmp_path, repo)
@@ -2201,6 +2210,7 @@ def test_retry_land_posts_the_update_endpoint_and_relands(tmp_path, monkeypatch)
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_retry_land_on_merged_pr_returns_done_not_409(tmp_path, monkeypatch):
     """Incident 6a438b3d, endpoint side: retry-land against a PR that merged
     meanwhile must close the story done with a 200 — Gitea's 422 "already
@@ -2275,6 +2285,7 @@ def test_retry_land_on_merged_pr_returns_done_not_409(tmp_path, monkeypatch):
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_retry_land_on_up_to_date_500_reruns_ci_and_lands(tmp_path, monkeypatch):
     """Incident: the branch is ALREADY up to date — Gitea answers the update
     POST with a misused 500 "HeadBranch of PR 7 is up to date". The retry-land
@@ -2378,6 +2389,7 @@ def test_retry_land_on_up_to_date_500_reruns_ci_and_lands(tmp_path, monkeypatch)
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_retry_land_other_500_on_update_still_transient_fails(tmp_path, monkeypatch):
     """A plain 500 on the update POST (overload noise, not the up-to-date
     text) must keep today's shape: three attempts, then `land failed:
@@ -2451,6 +2463,7 @@ def test_retry_land_other_500_on_update_still_transient_fails(tmp_path, monkeypa
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_landing_story_survives_its_project_losing_pr_config(tmp_path, monkeypatch):
     """Regression: a story mid-landing whose project drops its pr_* config
     must be parked at the human gate with the reason — not spin in landing
@@ -2555,6 +2568,7 @@ def test_pr_error_messages_are_body_truncated_and_token_free():
 # ---- approve: merge mode must be unchanged ---------------------------------
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_approve_in_merge_mode_for_a_project_story_still_merges(tmp_path, monkeypatch):
     """Regression (AC: merge behavior byte-for-byte unchanged): a story bound
     to a project that stays on the default 'merge' delivery keeps the original
@@ -2706,6 +2720,7 @@ def _start_race_story(tmp_path, monkeypatch, server, db_name):
     return _ctx()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_land_race_updates_the_branch_and_lands_by_itself(tmp_path, monkeypatch):
     """Race + behind: exactly one POST …/update?style=merge, the note says
     another merge caused it (no attempt spent: 0/3), the story stays landing,
@@ -2870,6 +2885,7 @@ def test_land_race_not_behind_bounces_to_the_gate(tmp_path, monkeypatch):
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_land_race_gives_up_after_three_updates(tmp_path, monkeypatch):
     """The first re-land is free (the base head is new to the story), then
     three budgeted races against the same base: exactly 4 update calls,
@@ -2930,6 +2946,7 @@ def test_land_race_gives_up_after_three_updates(tmp_path, monkeypatch):
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_land_race_update_refused_on_a_merged_pr_closes_done(
     tmp_path, monkeypatch
 ):
@@ -2961,6 +2978,7 @@ def test_land_race_update_refused_on_a_merged_pr_closes_done(
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_land_race_update_refused_with_a_real_conflict_parks_at_the_gate(
     tmp_path, monkeypatch
 ):
@@ -2990,6 +3008,7 @@ def test_land_race_update_refused_with_a_real_conflict_parks_at_the_gate(
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_land_race_proven_by_pr_payload_merge_base_without_compare(
     tmp_path, monkeypatch
 ):
@@ -3030,6 +3049,7 @@ def test_land_race_proven_by_pr_payload_merge_base_without_compare(
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_land_race_stale_head_is_not_a_verdict_until_the_dwell_runs_out(
     tmp_path, monkeypatch
 ):
@@ -3133,6 +3153,7 @@ def _green_notes(detail: dict) -> list[dict]:
     ]
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_land_green_unmerged_re_lands_after_the_dwell(tmp_path, monkeypatch):
     """Green suite, open PR, dwell elapsed: exactly one POST
     …/update?style=merge, the note says attempt 1/3, the story stays
@@ -3212,6 +3233,7 @@ def _green_unmerged_case(tmp_path, monkeypatch, name, **fake):
     return server
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_land_green_up_to_date_500_merges_the_pr_itself(tmp_path, monkeypatch):
     """Gitea's 'HeadBranch of PR 7 is up to date' 500 on update: one update
     POST, one merge POST pinned to the head, story done."""
@@ -3236,6 +3258,7 @@ def test_land_green_up_to_date_500_merges_the_pr_itself(tmp_path, monkeypatch):
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_land_green_other_500_parks_without_merging(tmp_path, monkeypatch):
     """A 500 that is not the up-to-date answer never triggers a merge."""
     server = _green_unmerged_case(
@@ -3257,6 +3280,7 @@ def test_land_green_other_500_parks_without_merging(tmp_path, monkeypatch):
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_land_green_up_to_date_refused_merge_parks(tmp_path, monkeypatch):
     server = _green_unmerged_case(
         tmp_path, monkeypatch, "refused.db", update_up_to_date=1, merge_refusals=1
@@ -3319,6 +3343,7 @@ def _run_update_then_green_case(
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_land_green_after_own_update_merges_without_re_land(tmp_path, monkeypatch):
     def check(server, client, sid):
         merges = _merge_calls(server)
@@ -3335,6 +3360,7 @@ def test_land_green_after_own_update_merges_without_re_land(tmp_path, monkeypatc
     _run_update_then_green_case(tmp_path, monkeypatch, "after-update.db", check)
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_land_green_after_own_update_refused_merge_records_status_and_body(
     tmp_path, monkeypatch
 ):
@@ -3354,6 +3380,7 @@ def test_land_green_after_own_update_refused_merge_records_status_and_body(
     )
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_land_green_after_own_update_never_merges_a_gitea_pr(tmp_path, monkeypatch):
     def check(server, client, sid):
         assert _merge_calls(server) == [], server.requests
@@ -3375,6 +3402,7 @@ def test_land_green_after_own_update_never_merges_a_gitea_pr(tmp_path, monkeypat
     )
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_land_green_merged_pr_closes_done_with_zero_updates(tmp_path, monkeypatch):
     """A merged PR outranks the green-unmerged signal (the merged check runs
     first): done, and no branch update was ever attempted."""
@@ -3400,6 +3428,7 @@ def test_land_green_merged_pr_closes_done_with_zero_updates(tmp_path, monkeypatc
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_land_green_in_progress_merge_inside_the_dwell_never_updates(
     tmp_path, monkeypatch
 ):
@@ -3477,6 +3506,7 @@ def test_land_green_pending_status_never_triggers_a_re_land(tmp_path, monkeypatc
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_land_green_ci_pr_waits_for_the_coordinator(tmp_path, monkeypatch):
     """A CI PR (files under .gitea/) is green-and-unmerged on purpose: zero
     update calls, exactly ONE explanatory note, the story stays landing."""
@@ -3784,6 +3814,7 @@ def _assert_closed_without_push(client, sid, server, bare):
     assert any(d.get("merged") and d.get("to") == "done" for d in statuses), statuses
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_approve_on_externally_merged_pr_goes_done_without_push(tmp_path, monkeypatch):
     with _merged_gate(tmp_path, monkeypatch) as (client, sid, server, bare):
         res = client.post(
@@ -3795,6 +3826,7 @@ def test_approve_on_externally_merged_pr_goes_done_without_push(tmp_path, monkey
         _assert_closed_without_push(client, sid, server, bare)
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_conflict_round_land_on_externally_merged_pr_goes_done(tmp_path, monkeypatch):
     from fastapi import BackgroundTasks
     from sqlmodel import Session
@@ -3820,6 +3852,7 @@ def test_conflict_round_land_on_externally_merged_pr_goes_done(tmp_path, monkeyp
         _assert_closed_without_push(client, sid, server, bare)
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_resume_sweep_on_externally_merged_pr_goes_done(tmp_path, monkeypatch):
     from datetime import timedelta
 

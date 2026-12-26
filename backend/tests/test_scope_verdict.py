@@ -190,6 +190,7 @@ def _human(c) -> dict:
 
 
 @pytest.mark.parametrize("verdict", ["out_of_scope", "scope_growth"])
+@pytest.mark.usefixtures("stub_proof")
 def test_code_gate_approve_is_human_only_for_a_flagged_verdict(tmp_path, monkeypatch, verdict):
     reply = f"SCOPE_VERDICT: {verdict} - 'this repo only'\nVERDICT: APPROVED"
     r = _scoped(tmp_path, monkeypatch, reply)
@@ -208,6 +209,7 @@ def test_code_gate_approve_is_human_only_for_a_flagged_verdict(tmp_path, monkeyp
         assert ok.json()["status"] == "done"
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_code_gate_approve_by_an_agent_is_unaffected_when_in_scope(tmp_path, monkeypatch):
     reply = "SCOPE_VERDICT: in_scope - 'the calculator'\nVERDICT: APPROVED"
     r = _scoped(tmp_path, monkeypatch, reply)

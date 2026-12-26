@@ -39,10 +39,11 @@ Interactive docs: http://localhost:8000/docs
 | DELETE | `/stories/{id}` | delete story |
 | POST | `/stories/{id}/queue` | backlog/failed → queued (scheduler picks it up) |
 | POST | `/stories/{id}/unqueue` | queued → backlog; a spec-gate story (human_review, no `base_ref`) → backlog too, but `reason` is required (400 without one) and is stored as a note; a code-gate story (human_review with `base_ref`) and every other status → 409. Afterwards `queue` writes a new spec, `retry stage=human_review` restores the gate |
-| POST | `/stories/{id}/approve` | **human gate**: human_review → done |
+| POST | `/stories/{id}/approve` | **human gate**: human_review → done. A code story is done only with a proven merge, see [When a code story is done](#when-a-code-story-is-done) |
 | POST | `/stories/{id}/reject` | human_review → queued, reason fed into next spec run |
 | POST | `/stories/{id}/supersede` | operator close of a **failed or human_review** story as `superseded` (work made irrelevant); gate stories get worktree/branch torn down and an open PR commented + closed best-effort; running stories (in_progress, ai_review, executing, landing) are refused with 409 — cancel first |
-| POST | `/stories/{id}/confirm-landed` | close a **land-failed** story whose work is on the target branch. Body: `merge_sha`, `by`, `note`. 409 unless the story is `human_review` with an error starting `land failed:`; 403 when the project has a coordinator and `by` is not that coordinator (case-insensitive; a project without a coordinator accepts any `by`); 409 when the project has no root or the story has no approved-files note; 409 when `merge_sha` is not an ancestor of `origin/<target>` or its diff shares no file with the approved files. On success the story goes to `done`, `error` and `land_state` are cleared and a `confirm_landed` note is recorded |
+| POST | `/stories/{id}/confirm-landed` | close a **land-failed** story whose work is on the target branch. Body: `merge_sha`, `by`, `note`. 409 unless the story is `human_review` with an error starting `land failed:`; 403 when the project has a coordinator and `by` is not that coordinator (case-insensitive; a project without a coordinator accepts any `by`); 409 when the project has no root or the story has no approved-files note; 409 when `merge_sha` is not an ancestor of `origin/<target>` or its diff shares no file with the approved files; 409 naming both shas when the approved commit (`approved_sha`) is not on the target and `merge_sha` is not a squash of it. On success the story goes to `done`, `error` and `land_state` are cleared and a `confirm_landed` note is recorded |
+| POST | `/stories/{id}/close-no-code` | close a code story in `human_review` as "no code" (MCP `close_no_code`). Body: `by`, `reason`. Humans and the project's coordinator only. 422 on an empty reason. 409 when the worktree has uncommitted changes, a lost-work patch exists, the remote cannot be read, `base_ref` is set but the branch is missing, or merging the branch into `origin/<target>` would change its tree. Result: `done`, `merged=false`, the reason stored |
 | GET | `/stories/events` | SSE: live `story`, `story_log` and `story_progress` events for the board |
 | GET | `/status/capacity` | always 200. `quota`: `name` plus `used`/`hard` for `limits.memory`, `requests.memory` and `pods`; `pods_by_status`: live worker pods per story status (`unknown` when the story is not found). A failed kube read shows as the string `"unreadable: <status>"`. `idle_waits` (p50/p95 per wait kind plus `idle_pod_hours`, and a nested `cold_start`) comes from the notes of the last 7 days and is left out when there are no measurements |
 | GET | `/providers` | provider rows with models, cost tiers, key status |
@@ -89,6 +90,31 @@ memory route answers 501 `Memory needs Postgres; this Fubala runs on SQLite.`
   doubtful, candidate, then replaced or retired; `since` filters on the last
   update; `limit` defaults to 20 (at most 50). No hits answers `not known`. A
   query over 2 s answers 503.
+
+### When a code story is done
+
+A code story reaches `done` in two ways only: git proves that its approved,
+non-empty work is on the target branch of the remote (`origin`), or a person or
+the coordinator closes it as "no code". One function (`app/finish.py`) sets
+every final status. The story fields `merged`, `merged_sha`, `merged_branch`,
+`approved_sha`, `no_code_reason` and `merged_state` (`yes`, `no`, `no_code`,
+`not_checked`; null for info, prep and task) are read-only.
+
+- **Approve** first checks that the branch holds work of its own, then stores
+  `approved_sha`. An empty branch, or one with only a merge of the target, stays
+  at `human_review` with `land failed: the story branch has no changes`.
+- **Commits after the approval** send the story back to the gate. Clean merges
+  of the target and a conflict round's merge commit are allowed.
+- **Merge delivery** merges locally and never pushes the target. The story parks
+  until you push `<target>` and approve again. A project without an `origin`
+  can finish code stories only as no code.
+- **Push without PR settings** parks until the pushed branch is merged into the
+  target; approve again then finishes it.
+- **Unreachable remote or forge** never fails the story: it stays at
+  `human_review` with `land failed: push failed: ...` (approve again retries),
+  and a poller tries again on the next poll.
+- **`auto_approve_after_ai_review`** does not finish code stories: they park at
+  the spec gate.
 
 ### Story lifecycle & guardrails
 
@@ -290,9 +316,9 @@ watch it:
 
 Both are driven by the board's SSE `story` events; they fire only on the
 board page. To disable the sound there is no app-level toggle — mute the
-tab (or the site) via the browser's tab context menu. Stories that skip
-human review entirely ("Auto-approve after AI review") never notify, since
-they never reach `human_review`.
+tab (or the site) via the browser's tab context menu. Info and prep stories
+that skip human review entirely ("Auto-approve after AI review") never
+notify, since they never reach `human_review`; code stories always do.
 
 
 ## Scheduled stories
@@ -550,10 +576,10 @@ effective live — no restart):
   - **Timeout retry** — either scope is retried once per round, only on a
     timeout (exit 124). `verify_result.attempts` holds the count.
 - **Auto-approve after AI review** — *deprecated: prefer per-story gates
-  (`gate_spec`/`gate_code` below)* — stories with an explicit
+  (`gate_spec`/`gate_code` below)* — info and prep stories with an explicit
   `VERDICT: APPROVED` skip the human gate (stamped `auto (ai-approved)`);
-  unparsable verdicts always wait for a human. Off by default. Behaviour
-  unchanged; it is not routed through the gate checks.
+  code stories park at the spec gate, and unparsable verdicts always wait for
+  a human. Off by default. It is not routed through the gate checks.
 - **Gates per story (human or auto)** — every story carries `gate_spec` and
   `gate_code` (`human` by default, else `auto`). Set at create (REST, MCP
   `create_story`, or the new-story dialog), while the story is editable via

@@ -133,7 +133,7 @@ allowed to merge (a refusal is surfaced as a protected-files error, `pr.py:55`).
 |---|---|
 | `name` | any |
 | `root` | absolute path of the local clone |
-| `delivery` | `push` (branch is pushed and a PR opened; default is `merge` into the root checkout) |
+| `delivery` | `push` (branch is pushed and a PR opened; default is `merge` into the root checkout, which needs an `origin`: a code story is `done` only after you push the target; without an `origin` it can only be closed as no code) |
 | `pr_api_base` | `https://<gitea-host>` (API calls go to `<base>/api/v1/...`) |
 | `pr_web_base` | optional public URL for stored PR links |
 | `pr_repo` | `<owner>/<repo>` |

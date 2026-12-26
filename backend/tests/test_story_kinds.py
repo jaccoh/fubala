@@ -265,6 +265,7 @@ def subprocess_run_ok(cwd, *args):
     return res
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_code_story_still_walks_the_full_pipeline(tmp_path, monkeypatch):
     """kind omitted: spec -> approve -> coder worktree -> merge, exactly as
     before the kind column existed."""

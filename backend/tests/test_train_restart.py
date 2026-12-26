@@ -183,6 +183,7 @@ def test_flush_crash_recovers_to_the_uninterrupted_end_state(
         _stop_server(server)
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_merged_pr_of_a_landing_story_is_done_on_the_first_poll_after_restart(
     tmp_path, monkeypatch
 ):

@@ -77,7 +77,8 @@ def test_prompt_override_reaches_runner(tmp_path, monkeypatch):
         assert FAIL_FAST_RULES in system
 
 
-def test_auto_approve_skips_human_gate(tmp_path, monkeypatch):
+@pytest.mark.parametrize("kind", ["code", "info"])
+def test_auto_approve_skips_human_gate(tmp_path, monkeypatch, kind):
     from fastapi.testclient import TestClient
     from test_stories import SequencedGateway
 
@@ -92,7 +93,7 @@ def test_auto_approve_skips_human_gate(tmp_path, monkeypatch):
     with TestClient(create_app(gateway=gateway)) as client:
         client.patch("/api/v1/settings", json={"story_poll_interval": 0.05})
         client.patch("/api/v1/settings", json={"auto_approve_after_ai_review": True})
-        story = client.post("/api/v1/stories", json={"title": "auto"}).json()
+        story = client.post("/api/v1/stories", json={"title": "auto", "kind": kind}).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
 
         import time
@@ -101,11 +102,15 @@ def test_auto_approve_skips_human_gate(tmp_path, monkeypatch):
         final = None
         while time.time() < deadline:
             final = client.get(f"/api/v1/stories/{story['id']}").json()
-            if final["status"] in ("done", "failed"):
+            if final["status"] in ("done", "failed", "human_review"):
                 break
             time.sleep(0.05)
-        assert final["status"] == "done"
-        assert final["approved_by"] == "auto (ai-approved)"
+        # auto-approve of a spec never proves code: it parks at the spec gate
+        if kind == "code":
+            assert final["status"] == "human_review" and final["approved_by"] is None
+        else:
+            assert final["status"] == "done"
+            assert final["approved_by"] == "auto (ai-approved)"
 
 
 PHASE_KEYS = ("spec_model", "review_model", "spec_effort", "code_effort", "review_effort")

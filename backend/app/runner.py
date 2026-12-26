@@ -39,6 +39,7 @@ from . import (
     changed_lines,
     code_graph,
     complexity_review,
+    finish,
     forge_errors,
     move_check,
     pods,
@@ -657,6 +658,8 @@ def _land_merge_outcome(
     refused because the PR is behind (the caller re-lands, skipping the dwell)."""
     from .forge import forge_for
 
+    if not _may_merge(db, story, head_sha):
+        return None
     try:
         forge_for(project).merge_pull(
             project.pr_api_base,
@@ -710,14 +713,6 @@ def _land_merge_outcome(
             },
         )
         return None
-    merge_sha = _pull_merge_sha(project, token, story)
-    if _park_on_landed_diff(db, project, story, merge_sha):
-        return None
-    prev = story.status
-    story.error = None
-    story.land_state = None
-    story.status = StoryStatus.DONE
-    _record_landed(db, story, merge_sha)
     flags = {
         **tag,
         "merged": True,
@@ -725,14 +720,93 @@ def _land_merge_outcome(
         "pr_index": story.pr_index,
         "pr_url": story.pr_url,
     }
-    record_event(db, story.id, "note", {"delivery": "push", **flags})
+    _finish_own_merge(db, project, token, story, head_sha, flags, {"delivery": "push", **flags})
+    return None
+
+
+def _park_landing(
+    db: Session, story: Story, error: str, extra: dict | None = None
+) -> None:
+    """Park a landing story at the human gate with `error`, and publish."""
+    prev = story.status
+    story.status = StoryStatus.HUMAN_REVIEW
+    story.error = error
+    story.land_state = None
     _landing_publish(
         db,
         story,
         prev,
-        {"from": prev, "to": StoryStatus.DONE, "landing": True, **flags},
+        {
+            "from": prev,
+            "to": StoryStatus.HUMAN_REVIEW,
+            "landing": True,
+            "error": story.error,
+            **(extra or {}),
+            "pr_index": story.pr_index,
+            "pr_url": story.pr_url,
+        },
     )
-    return None
+
+
+def _may_merge(db: Session, story: Story, head_sha: str) -> bool:
+    """The check before Fubala's own merge call; parks on commits after the
+    approval, waits when git cannot tell."""
+    ok, bad = finish.check_commits(db, story, str(head_sha))
+    if ok is False:
+        error = (
+            finish.extra_commits_error(bad) if story.approved_sha else finish.UNAPPROVED
+        )
+        _park_landing(db, story, error)
+    return ok is True
+
+
+def _finish_own_merge(
+    db: Session,
+    project: Project,
+    token: str,
+    story: Story,
+    head_sha: str,
+    extra: dict,
+    note: dict,
+) -> None:
+    """Settle a story whose PR Fubala just merged. An unreadable PR leaves it
+    landing: the next poll sees it merged."""
+    from .forge import forge_for
+
+    try:
+        info = forge_for(project).get_pull(
+            project.pr_api_base, project.pr_repo, token, int(story.pr_index)
+        )
+    except forge_errors.PullRequestError:
+        return
+    _finish_merged_pull(
+        db, project, story, {**info, "head_sha": head_sha}, extra=extra, note=note
+    )
+
+
+_MERGE_PROOF = "merge_proof"
+
+
+def _settle_unproven(db: Session, story: Story, proof: finish.Proof) -> None:
+    """A merged PR without a proof, on a landing story: unknown changes
+    nothing, a merge commit not visible yet dwells, anything else parks."""
+    from . import train as train_module
+
+    if proof.ok is None:
+        finish.note_unknown(db, story, proof)
+        return
+    if proof.why == "missing":
+        seen = _land_stamp_since(_MERGE_PROOF, story.land_state)
+        now = utcnow()
+        if seen is None or (now - seen).total_seconds() < train_module.LAND_MISSING_MIN_DWELL:
+            if seen is None:
+                story.land_state = f"{_MERGE_PROOF}:{as_utc_iso(now)}"
+            story.updated_at = now
+            db.add(story)
+            db.commit()
+            return
+    finish.set_final(db, story, StoryStatus.DONE, proof=proof)  # merged=False
+    _park_landing(db, story, proof.error)
 
 
 def _land_waiting_note_exists(db: Session, story_id: str, head_sha: Any) -> bool:
@@ -2489,6 +2563,12 @@ def story_payload(story: Story, project_executor: str | None = None) -> dict[str
         "status": story.status,
         "live_at": as_utc_iso(story.live_at) if story.live_at else None,
         "live_state": story_live_state(story),
+        "merged": story.merged,
+        "merged_sha": story.merged_sha,
+        "merged_branch": story.merged_branch,
+        "approved_sha": story.approved_sha,
+        "no_code_reason": story.no_code_reason,
+        "merged_state": finish.merged_state(story),
         "project_id": story.project_id,
         "epic_id": story.epic_id,
         "promote_of_epic": story.promote_of_epic,
@@ -4151,26 +4231,7 @@ def _watch_one_landing(db: Session, story: Story) -> None:
     now = utcnow()
 
     if info.get("merged"):
-        if _park_on_landed_diff(db, project, story, info.get("merge_commit_sha")):
-            return
-        prev = story.status
-        story.error = None
-        story.land_state = None
-        story.status = StoryStatus.DONE
-        _record_landed(db, story, info.get("merge_commit_sha"))
-        _landing_publish(
-            db,
-            story,
-            prev,
-            {
-                "from": prev,
-                "to": StoryStatus.DONE,
-                "landing": True,
-                "merged": True,
-                "pr_index": story.pr_index,
-                "pr_url": story.pr_url,
-            },
-        )
+        _finish_merged_pull(db, project, story, info)
         return
 
     if info.get("state") == "closed":
@@ -4192,6 +4253,15 @@ def _watch_one_landing(db: Session, story: Story) -> None:
             },
         )
         return
+
+    pr_head = info.get("head_sha")
+    if pr_head and story.approved_sha and pr_head != story.approved_sha:
+        ok, bad = finish.check_commits(db, story, str(pr_head))
+        if ok is None:
+            return
+        if not ok:
+            _park_landing(db, story, finish.extra_commits_error(bad))
+            return
 
     if status == "failure":
         # A merge race (main moved between the green suite and the merge)
@@ -4283,26 +4353,8 @@ def _watch_one_landing(db: Session, story: Story) -> None:
                 except forge_errors.PullRequestError:
                     post = None
                 if post is not None and post.get("merged"):
-                    if _park_on_landed_diff(db, project, story, post.get("merge_commit_sha")):
-                        return
-                    prev = story.status
-                    story.error = None
-                    story.land_state = None
-                    story.status = StoryStatus.DONE
-                    _record_landed(db, story, post.get("merge_commit_sha"))
-                    _landing_publish(
-                        db,
-                        story,
-                        prev,
-                        {
-                            "from": prev,
-                            "to": StoryStatus.DONE,
-                            "landing": True,
-                            "merged": True,
-                            "re_land_race": True,
-                            "pr_index": story.pr_index,
-                            "pr_url": story.pr_url,
-                        },
+                    _finish_merged_pull(
+                        db, project, story, post, extra={"re_land_race": True}
                     )
                     return
                 # anything else parks the story at the gate with the real
@@ -4589,27 +4641,7 @@ def _watch_one_landing(db: Session, story: Story) -> None:
             except forge_errors.PullRequestError:
                 post = None
             if post is not None and post.get("merged"):
-                if _park_on_landed_diff(db, project, story, post.get("merge_commit_sha")):
-                    return
-                prev = story.status
-                story.error = None
-                story.land_state = None
-                story.status = StoryStatus.DONE
-                _record_landed(db, story, post.get("merge_commit_sha"))
-                _landing_publish(
-                    db,
-                    story,
-                    prev,
-                    {
-                        "from": prev,
-                        "to": StoryStatus.DONE,
-                        "landing": True,
-                        "merged": True,
-                        "re_land_green": True,
-                        "pr_index": story.pr_index,
-                        "pr_url": story.pr_url,
-                    },
-                )
+                _finish_merged_pull(db, project, story, post, extra={"re_land_green": True})
                 return
         refusal: dict = {}
         if unsupported or isinstance(update_err, forge_errors.PullRequestUpToDateError):
@@ -4618,6 +4650,8 @@ def _watch_one_landing(db: Session, story: Story) -> None:
                 # the head is already current and carries the green status
                 # (or the forge cannot update branches): merge it ourselves,
                 # pinned to that sha
+                if not _may_merge(db, story, str(head_sha)):
+                    return
                 try:
                     forge_for(project).merge_pull(
                         project.pr_api_base,
@@ -4754,12 +4788,6 @@ def _watch_one_landing(db: Session, story: Story) -> None:
                             },
                         )
                         return
-                    merge_sha = _pull_merge_sha(project, token, story)
-                    if _park_on_landed_diff(db, project, story, merge_sha):
-                        return
-                    story.land_state = None
-                    story.status = StoryStatus.DONE
-                    _record_landed(db, story, merge_sha)
                     flags = {
                         "delivery": "push",
                         "re_land_green": True,
@@ -4768,17 +4796,8 @@ def _watch_one_landing(db: Session, story: Story) -> None:
                         "pr_index": story.pr_index,
                         "pr_url": story.pr_url,
                     }
-                    record_event(db, story.id, "note", dict(flags))
-                    _landing_publish(
-                        db,
-                        story,
-                        prev,
-                        {
-                            "from": prev,
-                            "to": StoryStatus.DONE,
-                            "landing": True,
-                            **flags,
-                        },
+                    _finish_own_merge(
+                        db, project, token, story, str(head_sha), flags, dict(flags)
                     )
                     return
         if local_outcome == "conflict":
@@ -4986,27 +5005,46 @@ def _branch_merges_landed_files(
     return kept, sorted(files)
 
 
+def _note_diff_once(
+    db: Session, story_id: str, key: str, sha: str | None, extra: dict | None = None
+) -> None:
+    """Record the landed-diff note `key` once per (story, merge sha)."""
+    rows = db.exec(
+        select(StoryEvent.data).where(
+            StoryEvent.story_id == story_id, StoryEvent.kind == "note"
+        )
+    ).all()
+    for row in rows:
+        try:
+            data = json.loads(row or "{}")
+        except ValueError:
+            continue
+        if isinstance(data, dict) and data.get(key) and data.get("sha") == sha:
+            return
+    record_event(db, story_id, "note", {key: True, "sha": sha, **(extra or {})})
+
+
 def _park_on_landed_diff(
-    db: Session, project: Project, story: Story, sha: str | None
+    db: Session, project: Project, story: Story, sha: str | None, *, proven: bool = True
 ) -> bool:
     """Called before a merged PR marks the story DONE. True when the merged
     diff shares no file with the approved ones: the story is parked (the
-    merge on the target stays; the loss becomes visible), the caller returns."""
+    merge on the target stays; the loss becomes visible), the caller returns.
+    The notes that only inform are written for a proven merge."""
     result = _landed_diff_overlaps(db, project, story, sha)
     if result is None:
-        record_event(db, story.id, "note", {"landed_diff_unchecked": True, "sha": sha})
+        if proven:
+            _note_diff_once(db, story.id, "landed_diff_unchecked", sha)
         return False
     approved, landed = result
     if set(approved) & set(landed):
         return False
     cumulative = _branch_merges_landed_files(project, story, str(sha))
     if cumulative and set(approved) & set(cumulative[1]):
-        record_event(
-            db,
-            story.id,
-            "note",
-            {"landed_diff_cumulative": True, "sha": sha, "merges": cumulative[0]},
-        )
+        if proven:
+            _note_diff_once(
+                db, story.id, "landed_diff_cumulative", sha, {"merges": cumulative[0]}
+            )
         return False
     prev = story.status
     _record_landed(db, story, sha)
@@ -5049,19 +5087,6 @@ def _record_landed(db: Session, story: Story, sha: str | None) -> None:
         story.landed_sha = str(sha)
 
 
-def _pull_merge_sha(project: Project, token: str, story: Story) -> str | None:
-    """merge_commit_sha of the story's PR, re-read after our own merge call."""
-    from .forge import forge_for
-
-    try:
-        info = forge_for(project).get_pull(
-            project.pr_api_base, project.pr_repo, token, int(story.pr_index)
-        )
-    except forge_errors.PullRequestError:
-        return None
-    return info.get("merge_commit_sha")
-
-
 def _watch_one_gate_landing(db: Session, story: Story) -> None:
     """Close a gate story out when its PR merged anyway (incident 6a438b3d).
 
@@ -5096,17 +5121,37 @@ def _watch_one_gate_landing(db: Session, story: Story) -> None:
     _finish_merged_pull(db, project, story, info)
 
 
-def _finish_merged_pull(db: Session, project: Project, story: Story, info: dict) -> bool:
-    """A story's PR is merged: park on a landed-diff mismatch or finish DONE.
+def _finish_merged_pull(
+    db: Session,
+    project: Project,
+    story: Story,
+    info: dict,
+    *,
+    extra: dict | None = None,
+    note: dict | None = None,
+) -> bool:
+    """A story's PR is merged: park on a landed-diff mismatch or finish DONE
+    on a proof. An unproven landing story waits or parks, any other is left
+    alone.
 
-    Returns True when the story went to DONE, False when it was parked."""
-    if _park_on_landed_diff(db, project, story, info.get("merge_commit_sha")):
+    Returns True when the story went to DONE."""
+    proof = finish.prove_pr(
+        db, story, info.get("merge_commit_sha"), info.get("head_sha")
+    )
+    if proof.ok is not None and _park_on_landed_diff(
+        db, project, story, info.get("merge_commit_sha"), proven=proof.ok
+    ):
         return False
     prev = story.status
+    if not finish.set_final(db, story, StoryStatus.DONE, proof=proof):
+        if story.status == StoryStatus.LANDING:
+            _settle_unproven(db, story, proof)
+        return False
     story.error = None
     story.land_state = None
-    story.status = StoryStatus.DONE
     _record_landed(db, story, info.get("merge_commit_sha"))
+    if note is not None:
+        record_event(db, story.id, "note", note)
     _landing_publish(
         db,
         story,
@@ -5118,6 +5163,7 @@ def _finish_merged_pull(db: Session, project: Project, story: Story, info: dict)
             "merged": True,
             "pr_index": story.pr_index,
             "pr_url": story.pr_url,
+            **(extra or {}),
         },
     )
     return True
@@ -5241,6 +5287,9 @@ def _reconcile_one_failed(db: Session, story: Story) -> None:
         return
     if not contained:
         return
+    proof = finish.prove_pr(db, story, merge_sha, head)
+    if proof.ok is not True:
+        return  # unproven: stays failed for a human
 
     # The verdict above was computed from a row snapshot that may be seconds
     # old: the Gitea probes are network I/O, and an operator retry, a
@@ -5275,7 +5324,7 @@ def _reconcile_one_failed(db: Session, story: Story) -> None:
     # the work provably landed: done, error cleared, merge commit named
     story.pushed_sha = head
     prev = story.status
-    story.status = StoryStatus.DONE
+    finish.set_final(db, story, StoryStatus.DONE, proof=proof)
     _record_landed(db, story, merge_sha)
     story.error = None
     story.land_state = None
@@ -10003,6 +10052,11 @@ class StoryRunner:
             project_root = _story_project_root_for_diff(db, story)
             story_model = story.model
             pushed_sha = story.pushed_sha
+            approved_sha = story.approved_sha
+        if not approved_sha:
+            # withdrawn (unland) or never given: nothing may land
+            self._park_conflict_round(story_id, finish.UNAPPROVED)
+            return
         proj_root, _extras, proj_id = self._project_roots(project_id)
         project_root = proj_root or project_root
         if not project_root:
@@ -10270,9 +10324,13 @@ class StoryRunner:
 
         from .routers.stories import _land_executed_story  # noqa: PLC0415
 
+        merge_sha = await asyncio.to_thread(workspaces.worktree_head, wt)
         with session_scope(self.engine) as db:
             story = db.get(Story, story_id)
             if story is None or story.status != StoryStatus.LANDING:
+                return
+            if not story.approved_sha:  # withdrawn while the round ran
+                park(finish.UNAPPROVED)
                 return
             if _landing_held(db, story):
                 return
@@ -10296,6 +10354,7 @@ class StoryRunner:
                     "landed_ids": landed_ids,
                     "mode": mode,
                     "outcome": "re-landing",
+                    "merge_sha": merge_sha,
                     "park_reason": None,
                     "guard_rule": guard_rule,
                     "by": "fubala",
@@ -14075,9 +14134,11 @@ class StoryRunner:
                 uncovered = _uncovered_ac(review, n_acs)
                 if uncovered is not None:
                     verdict, reason = "rejected", uncovered
-        if verdict == "approved" and load_settings(self.engine)[
-            "auto_approve_after_ai_review"
-        ]:
+        if (
+            verdict == "approved"
+            and load_settings(self.engine)["auto_approve_after_ai_review"]
+            and self._story_kind(story_id) != StoryKind.CODE
+        ):
             # operator opted out of the human gate for AI-approved specs
             self._reset_spec_rejects(story_id)
             self._finish(
@@ -14225,6 +14286,11 @@ class StoryRunner:
             spec_review=True,
         )
 
+    def _story_kind(self, story_id: str) -> str:
+        with session_scope(self.engine) as db:
+            story = db.get(Story, story_id)
+            return (story.kind if story else None) or StoryKind.CODE
+
     def _bump_spec_rejects(self, story_id: str) -> int:
         with session_scope(self.engine) as db:
             story = db.get(Story, story_id)
@@ -14319,7 +14385,11 @@ class StoryRunner:
             if story is None or story.status not in entry_statuses:
                 return
             prev = story.status
-            story.status = status
+            if status in finish.FINAL:
+                if not finish.set_final(db, story, status):
+                    return
+            else:
+                story.status = status
             story.error = error
             if fail_kind is not None:
                 story.fail_kind = fail_kind

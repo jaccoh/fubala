@@ -24,6 +24,7 @@ import time
 from pathlib import Path
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 from headless_helpers import install_fake_claude
 
@@ -231,6 +232,7 @@ def test_runner_git_calls_stay_off_the_loop(tmp_path, monkeypatch):
 # ---- 3. approve stays a sync endpoint (threadpool) -----------------------
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_sync_approve_endpoint_stays_off_the_loop(tmp_path, monkeypatch):
     """Invariant: `approve_story` is a SYNC `def` endpoint, so Starlette runs
     merge/discard in its worker threadpool — off the loop for free. This test

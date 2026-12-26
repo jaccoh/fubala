@@ -952,9 +952,25 @@ def _add_missing_columns(engine) -> None:
             ("projects", project_cols, "live_check", "TEXT"),
             ("stories", story_cols, "landed_sha", "TEXT"),
             ("stories", story_cols, "live_at", dt),
+            ("stories", story_cols, "merged", "BOOLEAN"),
+            ("stories", story_cols, "merged_sha", "TEXT"),
+            ("stories", story_cols, "merged_branch", "TEXT"),
+            ("stories", story_cols, "no_code_reason", "TEXT"),
         ):
             if col not in have:
                 conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}"))
+
+        if "approved_sha" not in story_cols:
+            conn.execute(text("ALTER TABLE stories ADD COLUMN approved_sha TEXT"))
+            # stories in flight survive the deploy (unconfirmed: no approval note)
+            if {"pushed_sha", "status", "error", "kind"} <= cols("stories"):
+                conn.execute(
+                    text(
+                        "UPDATE stories SET approved_sha = pushed_sha "
+                        "WHERE (kind IS NULL OR kind = 'code') AND (status = 'landing' "
+                        "OR (status = 'human_review' AND error LIKE 'land failed:%'))"
+                    )
+                )
 
         tables = set(inspect(conn).get_table_names())
         for table in SQLModel.metadata.sorted_tables:
@@ -1362,6 +1378,7 @@ def _rebuild_stories(engine) -> None:
         "last_fail_tokens", "pr_url", "pr_index", "pushed_sha",
         "land_state", "train_batch_id", "land_base_sha", "land_other_merges",
         "landed_sha", "live_at",
+        "merged", "merged_sha", "merged_branch", "approved_sha", "no_code_reason",
         "consumer_story_id", "no_consumer_reason", "assignee", "due", "parent_story_id",
         "project_id", "epic_id", "promote_of_epic",
         "depends_on", "refs", "repo_pins", "created_at", "updated_at",
@@ -1441,6 +1458,11 @@ def _rebuild_stories(engine) -> None:
             land_other_merges INTEGER,
             landed_sha TEXT,
             live_at DATETIME,
+            merged BOOLEAN,
+            merged_sha TEXT,
+            merged_branch TEXT,
+            approved_sha TEXT,
+            no_code_reason TEXT,
             consumer_story_id TEXT,
             no_consumer_reason TEXT,
             assignee TEXT,

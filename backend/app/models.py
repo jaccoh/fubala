@@ -175,6 +175,13 @@ class Story(SQLModel, table=True):
     live_at: datetime | None = Field(
         default=None, description="Set once production runs landed_sha (a mark, not a status)"
     )
+    merged: bool | None = Field(default=None, description="Set by the git proof (finish.py) only")
+    merged_sha: str | None = None
+    merged_branch: str | None = None
+    approved_sha: str | None = Field(
+        default=None, description="Story branch head at the code gate approve"
+    )
+    no_code_reason: str | None = None
     project_id: str | None = Field(default=None, index=True)
     epic_id: str | None = Field(default=None, index=True)
     promote_of_epic: str | None = Field(

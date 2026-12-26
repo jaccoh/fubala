@@ -311,6 +311,7 @@ def test_non_git_root_rejected(tmp_path):
 # ---- full coder cycle -------------------------------------------------------
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_full_execution_cycle(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
 
@@ -369,6 +370,7 @@ def test_full_execution_cycle(tmp_path, monkeypatch):
         assert cli_prompts(log, "code")
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_approve_conflict_returns_409_and_keeps_story_in_review(tmp_path, monkeypatch):
     """Merge safety (endpoint): a conflicting approve is a 409 naming the
     conflicted file, the story stays in human_review, and main keeps the
@@ -591,6 +593,7 @@ def test_watchdog_cancels_and_requeues_hung_stream(tmp_path, monkeypatch):
         assert current["status"] != "failed", current.get("error")
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_verify_stage_runs_fix_round_and_gates_merge(tmp_path, monkeypatch, legacy_review):
     """Verify command fails first (marker file missing), the coder fixes it in
     a bounded fix round, verify passes, and the story carries the result."""
@@ -662,6 +665,7 @@ def test_verify_stage_runs_fix_round_and_gates_merge(tmp_path, monkeypatch, lega
         assert final["status"] == "done"
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_merge_gate_blocks_failed_verify(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
 
@@ -828,6 +832,7 @@ def test_fix_round_gets_fresh_call_budget(tmp_path, monkeypatch):
             assert row["max_turns"] == 2, row
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_red_verify_forces_code_review_rejection(tmp_path, monkeypatch, legacy_review):
     """A red verify must never reach the human gate as ai_verdict="approved",
     even when the code reviewer replies VERDICT: APPROVED (fix rounds already
@@ -1968,6 +1973,7 @@ def test_code_reject_noop_when_only_the_takein_merge_landed(tmp_path, monkeypatc
         )
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_take_in_main_conflict_gets_one_resolution_round_then_marked(
     tmp_path, monkeypatch
 ):

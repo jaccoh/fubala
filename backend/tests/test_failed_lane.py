@@ -20,6 +20,7 @@ import pytest
 from db_rows import force_row, read_rows
 from fastapi.testclient import TestClient
 from headless_helpers import use_script_fake
+from sqlmodel import Session
 from test_delivery_push import (
     ScriptedGW,
     _fake_gitea,
@@ -35,6 +36,7 @@ from app import pr as pr_module
 from app import runner as runner_module
 from app import workspaces
 from app.main import create_app
+from app.models import Story, StoryStatus
 
 
 @pytest.fixture(autouse=True)
@@ -352,6 +354,17 @@ def _fail_landing(client, pid: str) -> str:
     return sid
 
 
+def _as_legacy_failed(client, sid: str) -> dict:
+    """A failed landing as older versions left it (an outage no longer fails)."""
+    wait_status(client, sid, ("human_review",))
+    with Session(client.app.state.engine) as db:
+        story = db.get(Story, sid)
+        story.status = StoryStatus.FAILED
+        db.add(story)
+        db.commit()
+    return client.get(f"/api/v1/stories/{sid}").json()
+
+
 def test_transient_blip_then_success_lands_not_failed(tmp_path, monkeypatch):
     """AC: PR create failing transiently N-1 times then succeeding leaves the
     story in `landing`, never `failed`."""
@@ -391,8 +404,9 @@ def test_transient_blip_then_success_lands_not_failed(tmp_path, monkeypatch):
         _shutdown(server)
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_exhausted_retries_fail_with_transient_prefix(tmp_path, monkeypatch):
-    """AC: all attempts exhausted ⇒ failed with `transient network error`."""
+    """AC: all attempts exhausted ⇒ parked with `transient network error`."""
     repo = init_repo(tmp_path)
     init_remote(tmp_path, repo)
     token_file = tmp_path / "token.txt"
@@ -413,7 +427,8 @@ def test_exhausted_retries_fail_with_transient_prefix(tmp_path, monkeypatch):
             )
             pid = _push_project(client, repo, server, token_file)
             sid = _fail_landing(client, pid)
-            failed = wait_status(client, sid, ("failed",))
+            failed = wait_status(client, sid, ("human_review", "failed"))
+            assert failed["status"] == "human_review"
             assert "transient network error (3 attempts)" in (failed["error"] or "")
             notes = [
                 n
@@ -427,6 +442,7 @@ def test_exhausted_retries_fail_with_transient_prefix(tmp_path, monkeypatch):
         _shutdown(server)
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_reconcile_merged_failed_story_self_heals_to_done(tmp_path, monkeypatch):
     """AC: failed + own commits + merged branch ⇒ done, `land_reconciled`
     event naming the merge commit, error cleared."""
@@ -462,7 +478,7 @@ def test_reconcile_merged_failed_story_self_heals_to_done(tmp_path, monkeypatch)
             )
             pid = _push_project(client, repo, server, token_file)
             sid = _fail_landing(client, pid)
-            failed = wait_status(client, sid, ("failed",))
+            failed = _as_legacy_failed(client, sid)
             assert failed["pushed_sha"]
             assert failed["pushed_sha"] != _git_out(repo, "rev-parse", "main")
 
@@ -485,6 +501,7 @@ def test_reconcile_merged_failed_story_self_heals_to_done(tmp_path, monkeypatch)
         _shutdown(server)
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_reconcile_not_merged_stays_failed(tmp_path, monkeypatch):
     """AC: an unmerged branch never self-heals."""
     repo = init_repo(tmp_path)
@@ -507,7 +524,7 @@ def test_reconcile_not_merged_stays_failed(tmp_path, monkeypatch):
             )
             pid = _push_project(client, repo, server, token_file)
             sid = _fail_landing(client, pid)
-            failed = wait_status(client, sid, ("failed",))
+            failed = _as_legacy_failed(client, sid)
             server.branches[f"fubala/{sid}"] = failed["pushed_sha"]
             time.sleep(0.8)
             still = client.get(f"/api/v1/stories/{sid}").json()
@@ -517,6 +534,7 @@ def test_reconcile_not_merged_stays_failed(tmp_path, monkeypatch):
         _shutdown(server)
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_reconcile_skips_no_changes_story(tmp_path, monkeypatch):
     """AC: branch head == base_ref (a story that produced no commit) stays
     failed — "0 ahead" proves nothing without a commit of its own."""
@@ -541,7 +559,7 @@ def test_reconcile_skips_no_changes_story(tmp_path, monkeypatch):
             )
             pid = _push_project(client, repo, server, token_file)
             sid = _fail_landing(client, pid)
-            wait_status(client, sid, ("failed",))
+            _as_legacy_failed(client, sid)
             base = _git_out(repo, "rev-parse", "main")
             _force_story_row(db_path, story_id=sid, base_ref=base, pushed_sha=base)
             server.branches[f"fubala/{sid}"] = base
@@ -651,6 +669,7 @@ def test_reconcile_skips_merge_mode_stories(tmp_path, monkeypatch):
         _shutdown(server)
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_reconcile_skips_deleted_branch(tmp_path, monkeypatch):
     """A 404 on the compare/branch endpoint means "cannot prove" — skip."""
     repo = init_repo(tmp_path)
@@ -673,7 +692,7 @@ def test_reconcile_skips_deleted_branch(tmp_path, monkeypatch):
             )
             pid = _push_project(client, repo, server, token_file)
             sid = _fail_landing(client, pid)
-            failed = wait_status(client, sid, ("failed",))
+            failed = _as_legacy_failed(client, sid)
             # head unknown on the remote AND pushed_sha wiped (legacy row)
             _force_story_row(
                 tmp_path / "deleted.db", story_id=sid, pushed_sha=None
@@ -934,6 +953,7 @@ def test_supersede_running_statuses_are_refused(tmp_path, monkeypatch):
         )
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_supersede_endpoint_and_lane_split(tmp_path, monkeypatch):
     """AC: POST /supersede on failed ⇒ superseded + event; 409 otherwise;
     the failed lane excludes it."""
@@ -957,7 +977,7 @@ def test_supersede_endpoint_and_lane_split(tmp_path, monkeypatch):
             )
             pid = _push_project(client, repo, server, token_file)
             sid = _fail_landing(client, pid)
-            wait_status(client, sid, ("failed",))
+            _as_legacy_failed(client, sid)
 
             closed = client.post(
                 f"/api/v1/stories/{sid}/supersede",

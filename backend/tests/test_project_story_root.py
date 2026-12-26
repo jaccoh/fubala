@@ -167,6 +167,7 @@ def test_story_detail_diffs_the_story_project_root(tmp_path, monkeypatch):
         assert "feature.py" in raw.text
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_approve_merges_a_project_story_into_its_own_repo(tmp_path, monkeypatch):
     """AC2: merge-mode approve lands the work in the project's checkout.
 

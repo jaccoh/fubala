@@ -10,6 +10,7 @@ import asyncio
 import json
 import time
 
+import pytest
 from headless_helpers import TakeInGW, cli_calls, use_script_fake
 
 from app import mcp_tools as mcp
@@ -194,6 +195,7 @@ def test_spec_gate_approve_with_model_runs_coder_on_it(tmp_path, monkeypatch):
 # ---- (d) code-gate approve with model: 409 -----------------------------------
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_code_gate_approve_with_model_is_409(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
     from test_execution import init_repo

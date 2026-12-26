@@ -481,6 +481,15 @@ class StoryOut(BaseModel):
         default=None,
         description="Branch head pushed to the remote at approve time",
     )
+    merged: bool | None = None
+    merged_sha: str | None = None
+    merged_branch: str | None = None
+    approved_sha: str | None = None
+    no_code_reason: str | None = None
+    merged_state: str | None = Field(
+        default=None,
+        description="yes | no | no_code | not_checked; null for info, prep and task",
+    )
     created_at: UtcDatetime
     updated_at: UtcDatetime
     queue_position: int | None = Field(
@@ -667,6 +676,12 @@ class StoryCompactOut(BaseModel):
     fail_kind: str | None
     freeze_reason: str | None = None
     pr_url: str | None
+    merged: bool | None = None
+    merged_sha: str | None = None
+    merged_branch: str | None = None
+    approved_sha: str | None = None
+    no_code_reason: str | None = None
+    merged_state: str | None = None
     verify: StoryCompactVerify | None = None
     ai_verdict: str | None
     ai_review: str | None = Field(default=None, description="First 1500 characters")
@@ -807,6 +822,11 @@ class AcceptBody(BaseModel):
         if v is not None and not v.strip():
             raise ValueError("title must not be empty")
         return v
+
+
+class CloseNoCodeBody(BaseModel):
+    by: str = Field(min_length=1, max_length=100)
+    reason: str = Field(max_length=2000)
 
 
 class ConfirmLandedBody(BaseModel):

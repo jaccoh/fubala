@@ -374,6 +374,7 @@ def test_unreachable_remote_still_reaches_human_review(tmp_path, monkeypatch):
         assert "fetch" in warnings[0]["warning"]
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_merge_delivery_project_never_syncs(tmp_path, monkeypatch):
     repo = init_repo(tmp_path)
     init_remote(tmp_path, repo)

@@ -222,11 +222,11 @@ def test_done_closes_epic_and_deletes_branch(tmp_path, monkeypatch, path):
     _assert_promoted(engine, repo, head)
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_train_done_closes_epic_and_deletes_branch(tmp_path, monkeypatch):
     engine, repo, head = _env(tmp_path, monkeypatch)
     sid = _promote_story(engine)
     monkeypatch.setattr(train, "_fetch_origin", lambda root: None)
-    monkeypatch.setattr(train, "_member_landed", lambda *a: (True, ""))
     with Session(engine) as db:
         batch = TrainBatch(
             project_id="p1", state=TrainBatchState.OPEN, story_ids=json.dumps([sid])

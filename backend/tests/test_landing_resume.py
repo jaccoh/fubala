@@ -101,6 +101,7 @@ def test_red_run_after_resume_pauses_again(env):
     assert project.landing_paused_at is not None
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_resume_then_tick_lands_waiting_story(tmp_path, monkeypatch):
     server = _order_fake()
     try:

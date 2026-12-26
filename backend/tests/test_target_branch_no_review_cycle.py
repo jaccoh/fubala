@@ -14,7 +14,7 @@ from test_delivery_push import (
     init_repo,
     wait_status,
 )
-from test_failed_lane import _fail_landing, _force_story_row, _shutdown
+from test_failed_lane import _as_legacy_failed, _fail_landing, _force_story_row, _shutdown
 
 from app import post_merge, review_trigger, train
 from app import runner as runner_module
@@ -95,6 +95,7 @@ def test_mark_pending_is_a_noop_on_a_target_story(db):
 @pytest.mark.parametrize(
     "target,expected_dirty", [("proto/x", False), (None, True)]
 )
+@pytest.mark.usefixtures("stub_proof")
 def test_merged_batch_dirty_only_without_target(db, dirty, monkeypatch, target, expected_dirty):
     story = _story(db, target=target)
     story.pushed_sha = "def"
@@ -110,7 +111,6 @@ def test_merged_batch_dirty_only_without_target(db, dirty, monkeypatch, target, 
     db.add(story)
     db.commit()
     monkeypatch.setattr(train, "_fetch_origin", lambda root: None)
-    monkeypatch.setattr(train, "_member_landed", lambda *a: (True, ""))
     monkeypatch.setattr(train, "_publish_story", lambda db, story: None)
     train._land_batch(db, db.get(Project, story.project_id), batch)
     db.refresh(story)
@@ -118,6 +118,7 @@ def test_merged_batch_dirty_only_without_target(db, dirty, monkeypatch, target, 
     assert dirty == ([] if not expected_dirty else [story.project_id])
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_reconcile_of_a_target_story_sets_no_mark_and_no_dirty(tmp_path, monkeypatch):
     dirty = []
     monkeypatch.setattr(review_trigger, "mark_dirty", dirty.append)
@@ -154,7 +155,7 @@ def test_reconcile_of_a_target_story_sets_no_mark_and_no_dirty(tmp_path, monkeyp
             pid = _push_project(client, repo, server, token_file)
             client.patch(f"/api/v1/projects/{pid}", json={"post_merge_command": "make check"})
             sid = _fail_landing(client, pid)
-            failed = wait_status(client, sid, ("failed",))
+            failed = _as_legacy_failed(client, sid)
             with Session(client.app.state.engine) as s:
                 epic = Epic(title="e", target_branch="proto/x")
                 s.add(epic)

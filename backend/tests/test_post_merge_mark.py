@@ -15,7 +15,7 @@ from test_delivery_push import (
     init_repo,
     wait_status,
 )
-from test_failed_lane import _fail_landing, _force_story_row, _shutdown
+from test_failed_lane import _as_legacy_failed, _fail_landing, _force_story_row, _shutdown
 
 from app import post_merge, train
 from app import runner as runner_module
@@ -105,6 +105,7 @@ def test_train_path_never_calls_mark_pending(monkeypatch):
     assert "post_merge" not in inspect.getsource(train)
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_reconcile_marks_a_self_healed_story(tmp_path, monkeypatch):
     repo = init_repo(tmp_path)
     init_remote(tmp_path, repo)
@@ -139,7 +140,7 @@ def test_reconcile_marks_a_self_healed_story(tmp_path, monkeypatch):
             pid = _push_project(client, repo, server, token_file)
             client.patch(f"/api/v1/projects/{pid}", json={"post_merge_command": "make check"})
             sid = _fail_landing(client, pid)
-            failed = wait_status(client, sid, ("failed",))
+            failed = _as_legacy_failed(client, sid)
             _force_story_row(db_path, story_id=sid, pr_index=7)
             server.branches[f"fubala/{sid}"] = failed["pushed_sha"]
             wait_status(client, sid, ("done",), timeout=30.0)

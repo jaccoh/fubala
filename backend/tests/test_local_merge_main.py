@@ -260,6 +260,7 @@ def site(world, tmp_path, monkeypatch):
             id=SID, title="t", status=StoryStatus.LANDING, project_id=project.id,
             pr_index=3, pr_url="https://x/3",
             pushed_sha=git(world.bare, "rev-parse", BRANCH),
+            approved_sha=HEAD,  # the head _SiteForge reports
         )
         db.add(story)
         db.commit()

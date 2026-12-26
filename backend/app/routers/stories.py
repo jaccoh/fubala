@@ -38,6 +38,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from sqlmodel import Session, func, or_, select
 
 from .. import (
+    finish,
     forge_errors,
     post_merge,
     promote,
@@ -48,7 +49,12 @@ from .. import (
     workspaces,
 )
 from .. import refs as story_refs
-from ..auth import caller_role, require_human, with_actor_role
+from ..auth import (
+    caller_role,
+    require_human,
+    require_human_or_coordinator,
+    with_actor_role,
+)
 from ..coordinator_lines import gate_coordinator_lines
 from ..db import session_scope
 from ..events import bus
@@ -86,7 +92,9 @@ from ..runner import (
     _land_local_merge,
     _landing_publish,
     _latest_note_value,
+    _park_landing,
     _record_landed,
+    _settle_unproven,
     provides_of,
     queued_pickup_order,
     record_event,
@@ -99,6 +107,7 @@ from ..schemas import (
     AskFulfil,
     BlockingStory,
     CancelBody,
+    CloseNoCodeBody,
     CompleteBody,
     ConfirmLandedBody,
     DeclineBody,
@@ -709,7 +718,7 @@ def complete_story(story_id: str, payload: CompleteBody, request: Request) -> St
                 detail=f"only an open task can be completed (task is {story.status})",
             )
         db.add(StoryNote(story_id=story.id, body=note, author="local"))
-        story.status = StoryStatus.DONE
+        finish.set_final(db, story, StoryStatus.DONE)
         return _commit_and_publish(
             db, story, "status", {"from": StoryStatus.BACKLOG, "to": StoryStatus.DONE}
         )
@@ -1103,6 +1112,12 @@ def _compact_story(request: Request, story_id: str) -> StoryCompactOut:
         fail_kind=payload["fail_kind"],
         freeze_reason=freeze_reason,
         pr_url=payload["pr_url"],
+        merged=payload["merged"],
+        merged_sha=payload["merged_sha"],
+        merged_branch=payload["merged_branch"],
+        approved_sha=payload["approved_sha"],
+        no_code_reason=payload["no_code_reason"],
+        merged_state=payload["merged_state"],
         verify=_compact_verify(verify),
         ai_verdict=payload["ai_verdict"],
         ai_review=review[:1500] if review is not None else None,
@@ -1845,7 +1860,7 @@ def approve_story(
                             f"{story_id}] (and this story's epic_id) first"
                         ),
                     )
-            story.status = StoryStatus.DONE
+            finish.set_final(db, story, StoryStatus.DONE)
             return _commit_and_publish(
                 db,
                 story,
@@ -2043,12 +2058,35 @@ def _land_executed_story(
         )
     # resolved before discard, which may clear the story's git config
     target = story_target_branch(db, story)
+
+    def check(head: str) -> None:
+        finish.check_approval(db, story, head)
+        finish.record_approval(db, story, head, approved_by, conflict_round=conflict_round)
+        if not conflict_round:
+            _note_approved_files(db, story, project_root, head)
+
     try:
-        workspaces.merge(project_root, story_id, target=target)
+        if blocker := workspaces.merge_blocker(project_root, story_id):
+            raise HTTPException(status_code=409, detail=f"merge failed: {blocker}")
+        workspaces.merge(project_root, story_id, target=target, check=check)
+    except workspaces.NoOwnWorkError:
+        _refuse_no_work(db, story, prev, approved_by)
+    except (workspaces.RemoteError, forge_errors.PullRequestError) as e:
+        _remote_down(db, story, prev, approved_by, str(e))
     except workspaces.WorkspaceError as e:
         raise HTTPException(status_code=409, detail=f"merge failed: {e}") from e
-    workspaces.discard(project_root, story_id)
-    story.status = StoryStatus.DONE
+    proof = finish.prove_sha(db, story)
+    if proof.ok is None:
+        _remote_down(db, story, prev, approved_by, "cannot read the remote target")
+    if not finish.set_final(db, story, StoryStatus.DONE, proof=proof):
+        error = (
+            f"land failed: merged locally, not on origin/{proof.branch}; "
+            f"push {proof.branch}, then approve again"
+            if proof.why == "unmerged"
+            else proof.error
+        )
+        return _park_gate(db, story, prev, approved_by, error)
+    story.error = None
     if not target:
         try:
             story.landed_sha = workspaces.head(project_root)
@@ -2063,6 +2101,7 @@ def _land_executed_story(
         "status",
         {"from": prev, "to": story.status, "approved_by": approved_by, "merged": True},
     )
+    workspaces.discard(project_root, story_id)
     # Self-update manages the FUBALA checkout only: the helper
     # restarts this server onto the merge it just made and reverts it
     # if the new code won't boot. A story merged into a foreign
@@ -2094,14 +2133,86 @@ def _land_executed_story(
     return out
 
 
+def _park_gate(
+    db: Session, story: Story, prev: str, approved_by: str | None, error: str
+) -> StoryOut:
+    """Stay at (or return to) the human gate with a land error; commits."""
+    story.status = StoryStatus.HUMAN_REVIEW
+    story.error = error
+    story.land_state = None
+    record_event(db, story.id, "note", {"error": error, "by": "fubala"})
+    return _commit_and_publish(
+        db,
+        story,
+        "status",
+        {"from": prev, "to": story.status, "approved_by": approved_by, "error": error},
+    )
+
+
+def _refuse_no_work(db: Session, story: Story, prev: str, approved_by: str | None):
+    _park_gate(db, story, prev, approved_by, finish.NO_CHANGES)
+    raise HTTPException(status_code=409, detail=finish.NO_CHANGES)
+
+
+def _remote_down(
+    db: Session, story: Story, prev: str, approved_by: str | None, message: str
+):
+    """The remote or the forge failed: never `failed`, approve again retries."""
+    _park_gate(db, story, prev, approved_by, f"land failed: push failed: {message}")
+    raise HTTPException(status_code=409, detail=f"push failed: {message}")
+
+
+def _refuse_unproven_merge(db: Session, story: Story, proof: finish.Proof):
+    """A merged PR without a proof on an operator action: the poller's
+    outcomes, answered with 409."""
+    if proof.ok is None:
+        raise HTTPException(
+            status_code=409, detail="cannot verify the merge: the remote cannot be read"
+        )
+    if proof.why != "missing":
+        finish.set_final(db, story, StoryStatus.DONE, proof=proof)  # merged=False
+        _park_landing(db, story, proof.error)
+    elif story.status == StoryStatus.LANDING:
+        _settle_unproven(db, story, proof)
+    raise HTTPException(status_code=409, detail=proof.error)
+
+
+def _note_approved_files(db: Session, story: Story, project_root: str, sha: str) -> None:
+    """What the approval put on the branch: the landed-diff check reads it."""
+    if not (sha and story.base_ref and project_root):
+        return
+    try:
+        files = workspaces.changed_files(project_root, story.base_ref, sha).split()
+    except workspaces.WorkspaceError:
+        return
+    record_event(db, story.id, "note", {"approved_files": files, "pushed_sha": sha})
+
+
+def _approve_fetched_branch(
+    db: Session, story: Story, prev: str, approved_by: str | None
+) -> None:
+    """Approve again without a worktree: the fetched tip of the story branch."""
+    try:
+        head = finish.fetched_head(db, story)
+        finish.check_approval(db, story, head)
+    except workspaces.NoOwnWorkError:
+        _refuse_no_work(db, story, prev, approved_by)
+    except (workspaces.RemoteError, forge_errors.PullRequestError) as e:
+        _remote_down(db, story, prev, approved_by, str(e))
+    finish.record_approval(db, story, head, approved_by)
+
+
 def _close_if_pr_merged(
     db: Session, story: Story, project: Project, by: str | None
 ) -> StoryOut | None:
-    """The story's PR already merged: finish it as done, push nothing.
+    """The story's PR already merged: finish it as done when the merge is
+    proven and nothing is left over.
 
     None when there is no PR to read, it is not merged, or the forge cannot
     be asked (an outage must not block landing; the foreign-commit guard in
-    `workspaces.push` still protects the branch)."""
+    `workspaces.push` still protects the branch). None also when the merge
+    lacks work: the worktree is then restored so the branch is delivered
+    again as a new PR."""
     from ..forge import forge_for
 
     if story.pr_index is None or not all(
@@ -2118,6 +2229,36 @@ def _close_if_pr_merged(
     except forge_errors.PullRequestError:
         return None
     if not info.get("merged"):
+        return None
+    try:
+        dirty = workspaces.worktree_dirty(project.root, story.id)
+    except workspaces.WorkspaceError:
+        dirty = False
+    if dirty:
+        return None
+    prev = story.status
+    proof = finish.prove_pr(
+        db, story, info.get("merge_commit_sha"), info.get("head_sha")
+    )
+    if proof.ok is None:
+        _remote_down(db, story, prev, by, "cannot read the remote target")
+    if proof.ok is False and proof.why == "missing":
+        # not visible yet: the poller dwells on it
+        story.status = StoryStatus.LANDING
+        story.error = None
+        story.land_state = None
+        return _commit_and_publish(
+            db,
+            story,
+            "status",
+            {"from": prev, "to": story.status, "approved_by": by, "landing": True},
+        )
+    if proof.ok is False:
+        try:
+            workspaces.restore_worktree(project.root, story.id)
+        except workspaces.WorkspaceError:
+            _park_gate(db, story, prev, by, proof.error)
+            raise HTTPException(status_code=409, detail=proof.error) from None
         return None
     record_event(
         db,
@@ -2163,6 +2304,7 @@ def _approve_push(
     if story.pr_index is not None and not workspaces.worktree_exists(
         project.root, story_id
     ):
+        _approve_fetched_branch(db, story, prev, approved_by)
         if (story.error or "").startswith("land failed: main moved during land"):
             # main moved under a green suite: a bare re-enter would read the
             # same red head again, so update the branch first (the helper
@@ -2303,9 +2445,18 @@ def _deliver_push_inner(
             repo=primary,
             verify_tree=verify_tree,
             expected_remote=story.pushed_sha,
+            check=lambda head: finish.check_approval(db, story, head),
             **push_kwargs,
         )
         pushed_sha = str(pushed) if pushed else ""
+        if pushed_sha:
+            # stored before anything lands: the proof starts here
+            story.pushed_sha = pushed_sha
+            finish.record_approval(
+                db, story, pushed_sha, approved_by, conflict_round=conflict_round
+            )
+            if not conflict_round:
+                _note_approved_files(db, story, project.root, pushed_sha)
         if getattr(pushed, "adopted", False):
             # the worktree HEAD was not on fubala/<id> (a coder that
             # committed on another branch): the story branch was moved onto
@@ -2447,10 +2598,21 @@ def _deliver_push_inner(
             },
         )
         raise HTTPException(status_code=409, detail=message) from e
+    except workspaces.NoOwnWorkError:
+        _refuse_no_work(db, story, prev, approved_by)
     except (workspaces.WorkspaceError, forge_errors.PullRequestError) as e:
+        # an unreachable remote or forge parks for a retry; only local
+        # refusals still fail the story
         message = str(e)
-        story.status = StoryStatus.FAILED
-        story.error = message
+        unreachable = isinstance(
+            e, (workspaces.RemoteError, forge_errors.PullRequestError)
+        )
+        if unreachable:
+            story.status = StoryStatus.HUMAN_REVIEW
+            story.error = f"land failed: push failed: {message}"
+        else:
+            finish.set_final(db, story, StoryStatus.FAILED)
+            story.error = message
         # persist the head now that it is known: the reconcile sweep needs
         # proof the story produced a commit, and the note alone is a weak
         # (and unindexed) place to keep it
@@ -2478,7 +2640,7 @@ def _deliver_push_inner(
                 "to": story.status,
                 "approved_by": approved_by,
                 "pushed": False,
-                "error": message,
+                "error": story.error,
             },
         )
         raise HTTPException(status_code=409, detail=f"push failed: {message}") from e
@@ -2491,21 +2653,6 @@ def _deliver_push_inner(
         train_module.join(db, project, story, prev, approved_by, pushed_sha)
         return _story_out(story, _project_executor(db, story), story_target_branch(db, story))
 
-    if not conflict_round and pushed_sha and story.base_ref and project.root:
-        # what the approval put on the branch: the landed-diff check reads it
-        try:
-            approved_files = workspaces.changed_files(
-                project.root, story.base_ref, pushed_sha
-            ).split()
-        except workspaces.WorkspaceError:
-            approved_files = None
-        if approved_files is not None:
-            record_event(
-                db,
-                story_id,
-                "note",
-                {"approved_files": approved_files, "pushed_sha": pushed_sha},
-            )
     record_event(
         db,
         story_id,
@@ -2548,7 +2695,18 @@ def _deliver_push_inner(
         # the branch lives on the remote now — cleanup matches merge mode
         workspaces.discard(project.root, story_id)
         return out
-    story.status = StoryStatus.DONE
+    story.pushed_sha = pushed_sha or story.pushed_sha
+    proof = finish.prove_sha(db, story)
+    if proof.ok is None:
+        _remote_down(db, story, prev, approved_by, "cannot read the remote target")
+    if not finish.set_final(db, story, StoryStatus.DONE, proof=proof):
+        error = (
+            f"land failed: branch {branch} pushed, not merged into {proof.branch}; "
+            "merge it, then approve again"
+            if proof.why == "unmerged"
+            else proof.error
+        )
+        return _park_gate(db, story, prev, approved_by, error)
     story.error = None
     story.land_state = None
     out = _commit_and_publish(
@@ -2690,6 +2848,7 @@ def discard_story(story_id: str, request: Request) -> StoryOut:
         prev = story.status
         story.status = StoryStatus.BACKLOG
         story.base_ref = None
+        finish.clear_approval(story)
         # a fresh execution re-pins base_ref from scratch: the old code-gate
         # reject marker would otherwise park the next run for changes that
         # were thrown away with the branch
@@ -2808,6 +2967,7 @@ def reject_story(story_id: str, payload: RejectBody, request: Request) -> StoryO
         # disables the auto gates for this story (PATCH can never clear it —
         # update_story never writes this column).
         story.human_rejected = True
+        finish.clear_approval(story)
         _commit_and_publish(db, story, "status", {"from": prev, "to": story.status})
         # the gate marker rides as a SEPARATE event: the reason event must
         # stay exactly {reason, by} so `_reject_feedback` / `prev_feedback`
@@ -2989,6 +3149,12 @@ def _refuse_retry(db: Session, story: Story, stage: str, fresh_branch: bool) -> 
         return
     if stage == "landing" and story.pr_index is None:
         raise HTTPException(status_code=409, detail="story has no pull request")
+    if stage == "landing" and not story.approved_sha:
+        raise HTTPException(
+            status_code=409,
+            detail="story has no approved commit: retry with stage human_review "
+            "and approve again",
+        )
     if story.status == StoryStatus.BACKLOG:
         _refuse_planned_epic_queue(db, story)
     if not (story.spec or "").strip() and stage in ("executing", "ai_review", "human_review"):
@@ -3105,6 +3271,9 @@ def retry_story(story_id: str, payload: RetryBody, request: Request) -> StoryOut
       - `human_review` -> straight to the human gate; a failed verify still
         409s the merge there (override_verify on /approve is that path)
 
+    `landing` needs a pull request and the approved commit; without one it
+    answers 409 (retry with `human_review` and approve again).
+
     `stage=queued` with an existing spec reuses that spec; use
     POST /stories/{id}/re-spec to get a fresh spec.
 
@@ -3156,6 +3325,10 @@ def retry_story(story_id: str, payload: RetryBody, request: Request) -> StoryOut
         # stamp would let the poller skip its fresh verdict.
         story.error = None
         story.land_state = None
+        if stage == "landing":
+            story.no_code_reason = None  # the landing proves the kept approval
+        else:
+            finish.clear_approval(story)
         if fresh is not None:
             story.base_ref = fresh["new_base_ref"]
             story.code_reject_head = None
@@ -3250,14 +3423,18 @@ def _update_branch_and_reland(
     gate story."""
     from ..forge import ForgeUnsupported, forge_for
 
-    def _merged_done() -> StoryOut:
-        """The PR merged meanwhile: the story is simply done, not failed.
+    def _merged_done(info: dict) -> StoryOut:
+        """The PR merged meanwhile: proven, the story is simply done.
 
         Same shape as the poller's merged path — error and land_state
         cleared, a status event (merged: True) published, 200 to the
         caller."""
         prev = story.status
-        story.status = StoryStatus.DONE
+        proof = finish.prove_pr(
+            db, story, info.get("merge_commit_sha"), info.get("head_sha")
+        )
+        if not finish.set_final(db, story, StoryStatus.DONE, proof=proof):
+            _refuse_unproven_merge(db, story, proof)
         story.error = None
         story.land_state = None
         out = _commit_and_publish(
@@ -3304,7 +3481,7 @@ def _update_branch_and_reland(
         # the real error on its own
         pre = None
     if pre is not None and pre.get("merged"):
-        return _merged_done()
+        return _merged_done(pre)
 
     def _land_failed(message: str) -> None:
         """Park the story at the human gate with the failure reason — the
@@ -3382,7 +3559,7 @@ def _update_branch_and_reland(
         except forge_errors.PullRequestError:
             post = None
         if post is not None and post.get("merged"):
-            return _merged_done()
+            return _merged_done(post)
         if isinstance(e, forge_errors.PullRequestUpToDateError):
             # Gitea refused the update because the PR branch already
             # contains its base (it reports this as a misused 500 with
@@ -3527,9 +3704,13 @@ def _unland_per_pr(
             )
         prev = story.status
         if merged:
+            proof = finish.prove_pr(
+                db, story, info.get("merge_commit_sha"), info.get("head_sha")
+            )
+            if not finish.set_final(db, story, StoryStatus.DONE, proof=proof):
+                _refuse_unproven_merge(db, story, proof)
             story.error = None
             story.land_state = None
-            story.status = StoryStatus.DONE
             _commit_and_publish(
                 db,
                 story,
@@ -3547,6 +3728,8 @@ def _unland_per_pr(
         story.status = StoryStatus.HUMAN_REVIEW
         story.error = None
         story.land_state = None
+        story.merged = False
+        finish.clear_approval(story)
         record_event(
             db,
             story_id,
@@ -3598,6 +3781,8 @@ def unland_story(
             story.status = StoryStatus.HUMAN_REVIEW
             story.land_state = None
             story.error = None
+            story.merged = False
+            finish.clear_approval(story)
             record_event(
                 db,
                 story_id,
@@ -3710,6 +3895,48 @@ def accept_story(story_id: str, payload: AcceptBody, request: Request) -> StoryO
         )
 
 
+@router.post("/{story_id}/close-no-code", response_model=StoryOut)
+def close_no_code(story_id: str, payload: CloseNoCodeBody, request: Request) -> StoryOut:
+    """A person or the coordinator closes a code story that needs no code:
+    done with merged=false and the reason."""
+    from ..guardrails import redact_secrets
+
+    reason = redact_secrets(payload.reason).strip()
+    if not reason:
+        raise HTTPException(status_code=422, detail="a reason is required")
+    with session_scope(request.app.state.engine) as db:
+        story = _get_story(db, story_id)
+        if (story.kind or StoryKind.CODE) != StoryKind.CODE:
+            raise HTTPException(status_code=409, detail="only code stories close as no code")
+        if story.status != StoryStatus.HUMAN_REVIEW:
+            raise HTTPException(
+                status_code=409,
+                detail=f"only stories in human review can be closed (story is {story.status})",
+            )
+        project = db.get(Project, story.project_id) if story.project_id else None
+        require_human_or_coordinator(
+            request,
+            "close as no code",
+            payload.by,
+            [project.coordinator if project else ""],
+        )
+        problem = finish.unlanded_work(db, story)
+        if problem:
+            raise HTTPException(status_code=409, detail=f"cannot close as no code: {problem}")
+        prev = story.status
+        finish.set_final(db, story, StoryStatus.DONE, no_code=reason)
+        story.error = None
+        story.land_state = None
+        data = {"no_code": True, "by": payload.by, "no_code_reason": reason}
+        record_event(db, story.id, "note", data)
+        return _commit_and_publish(
+            db,
+            story,
+            "status",
+            with_actor_role({"from": prev, "to": story.status, **data}, request),
+        )
+
+
 @router.post("/{story_id}/confirm-landed", response_model=StoryOut)
 def confirm_landed(story_id: str, payload: ConfirmLandedBody, request: Request) -> StoryOut:
     """Coordinator closes a land-failed story whose approved files are on the
@@ -3757,9 +3984,18 @@ def confirm_landed(story_id: str, payload: ConfirmLandedBody, request: Request) 
         ):
             raise not_confirmable
         prev = story.status
+        proof = finish.prove_confirm(db, story, sha)
+        if not finish.set_final(db, story, StoryStatus.DONE, proof=proof):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"{sha} does not prove the approved commit "
+                    f"{story.approved_sha or 'none'} is on {target}"
+                ),
+            )
+        sha = proof.sha
         story.error = None
         story.land_state = None
-        story.status = StoryStatus.DONE
         _record_landed(db, story, sha)
         record_event(
             db,
@@ -3799,7 +4035,7 @@ def decline_story(story_id: str, payload: DeclineBody, request: Request) -> Stor
         _triage_guard(db, story, payload.by)
         _refuse_live_dependents(db, story.id)
         db.add(StoryNote(story_id=story.id, body=body, author=payload.by))
-        story.status = StoryStatus.SUPERSEDED
+        finish.set_final(db, story, StoryStatus.SUPERSEDED)
         if story.tier == 2:
             story.tier_decided_by = payload.by
         out = _commit_and_publish(
@@ -3885,7 +4121,7 @@ def decline_proposal(
             )
         _refuse_live_dependents(db, story.id)
         db.add(StoryNote(story_id=story.id, body=body, author="owner"))
-        story.status = StoryStatus.SUPERSEDED
+        finish.set_final(db, story, StoryStatus.SUPERSEDED)
         return _commit_and_publish(
             db,
             story,
@@ -3928,7 +4164,7 @@ def merge_into_story(story_id: str, payload: MergeIntoBody, request: Request) ->
         reason = f"merged into {target.id}"
         db.add(StoryNote(story_id=target.id, body=body, author=payload.by))
         db.add(StoryNote(story_id=source.id, body=f"Merged into {target.id}", author=payload.by))
-        source.status = StoryStatus.SUPERSEDED
+        finish.set_final(db, source, StoryStatus.SUPERSEDED)
         out = _commit_and_publish(
             db,
             source,
@@ -4098,7 +4334,7 @@ def supersede_story(story_id: str, request: Request, payload: SupersedeBody) -> 
         project = pr_config_snapshot(row)
         pr_index = story.pr_index
         prev = story.status
-        story.status = StoryStatus.SUPERSEDED
+        finish.set_final(db, story, StoryStatus.SUPERSEDED)
         story.error = None
         story.land_state = None
         db.add(StoryNote(story_id=story.id, body=note_body, author=payload.by))
@@ -4230,6 +4466,7 @@ def respec_story(story_id: str, request: Request, payload: ReSpecBody | None = N
         story.spec_rejects = 0  # the reject loop restarts with the spec
         story.spec_history = None
         story.base_ref = None
+        finish.clear_approval(story)
         # hygiene: base_ref restarts from scratch, so the code-gate reject
         # marker must not survive into the next execution round (step 6b)
         story.code_reject_head = None

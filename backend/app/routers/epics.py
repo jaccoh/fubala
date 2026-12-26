@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, func
 from sqlmodel import Session, col, select
 
-from .. import train, unblock, workspaces
+from .. import finish, train, unblock, workspaces
 from ..auth import caller_role, require_human, require_human_or_coordinator, with_actor_role
 from ..db import session_scope
 from ..epic_tasks import open_tasks, open_tasks_detail
@@ -585,7 +585,7 @@ _INFLIGHT = (StoryStatus.IN_PROGRESS, StoryStatus.EXECUTING, StoryStatus.AI_REVI
 
 def _supersede_for_abandon(db: Session, story: Story, by: str, request: Request) -> None:
     prev = story.status
-    story.status = StoryStatus.SUPERSEDED
+    finish.set_final(db, story, StoryStatus.SUPERSEDED)
     story.error = None
     story.land_state = None
     story.updated_at = utcnow()

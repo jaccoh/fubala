@@ -598,6 +598,7 @@ def test_pending_status_with_none_mergeable_never_conflicts(landing, monkeypatch
     assert story.status == StoryStatus.LANDING
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_success_status_with_none_mergeable_lands(landing, monkeypatch):
     db, story = landing
     _poll(db, story, _Forge("success"), monkeypatch, 2)

@@ -38,7 +38,7 @@ from typing import Any
 
 from sqlmodel import Session, select
 
-from . import forge_errors, promote, review_trigger, unblock, workspaces
+from . import finish, forge_errors, promote, review_trigger, unblock, workspaces
 from .events import bus
 from .forge import ForgeUnsupported, forge_for, latest_context_states, touches_ci_paths
 from .models import (
@@ -577,15 +577,6 @@ def _remove_worktree(project_root: str, wt: Path) -> None:
         log.debug("removing batch worktree %s failed: %s", wt, e)
 
 
-def _is_ancestor(project_root: str, ref: str, base: str) -> bool:
-    repo = workspaces._repo_root(project_root)
-    try:
-        _git(repo, "merge-base", "--is-ancestor", ref, base)
-    except workspaces.WorkspaceError:
-        return False
-    return True
-
-
 def _fetch_origin(project_root: str) -> None:
     repo = workspaces._repo_root(project_root)
     _git(repo, "fetch", "origin")
@@ -715,8 +706,28 @@ def _flush(db: Session, project: Project, batch: TrainBatch, red_runs: int = 0) 
     wt = _batch_worktree(project_root, batch.id)
     branch = _batch_branch(batch.id)
     repo = workspaces._repo_root(project_root)
-    _fetch_origin(project_root)
-    base_ref = f"origin/{base}"
+    try:
+        _fetch_origin(project_root)
+    except workspaces.WorkspaceError as e:
+        log.warning("batch %s: fetch before the flush failed: %s", batch.id, e)
+        return  # nothing changed: the next tick retries
+    # check every member before anything changes: an unknown verdict makes the
+    # whole flush wait. A missing branch cannot be merged, so it goes on below.
+    # each member ref is resolved once: the sha checked is the sha merged
+    checks: dict[str, tuple[bool | None, list[str]]] = {}
+    pins: dict[str, str] = {}
+    for sid in members:
+        story = db.get(Story, sid)
+        if story is None or story.status != StoryStatus.LANDING:
+            continue
+        ref = workspaces.tracking(f"fubala/{sid}")
+        pin = workspaces.resolve_sha(project_root, ref)
+        pins[sid] = pin or ref  # a missing branch fails the merge below
+        checks[sid] = finish.check_commits(db, story, pins[sid])
+        if checks[sid][0] is None and pin:
+            log.warning("batch %s: cannot check the commits of story %s", batch.id, sid)
+            return  # the next tick retries
+    base_ref = workspaces.tracking(base)
     # pin the flush-time base from the SAME base_ref every flush: the done
     # gate later tells "the member's own commit is in main" from "the branch
     # added nothing" by comparing pushed_sha against THIS sha, so a re-flush
@@ -731,8 +742,9 @@ def _flush(db: Session, project: Project, batch: TrainBatch, red_runs: int = 0) 
     head_sha = ""
     try:
         _remove_worktree(project_root, wt)  # a crashed earlier attempt
-        _git(repo, "worktree", "add", "--detach", str(wt), base_ref)
-        _git(wt, "checkout", "-q", "-B", branch, base_ref)
+        start = base_sha or base_ref
+        _git(repo, "worktree", "add", "--detach", str(wt), start)
+        _git(wt, "checkout", "-q", "-B", branch, start)
         for sid in members:
             story = db.get(Story, sid)
             if story is None or story.status != StoryStatus.LANDING:
@@ -749,9 +761,27 @@ def _flush(db: Session, project: Project, batch: TrainBatch, red_runs: int = 0) 
                     },
                 )
                 continue
-            member_ref = f"origin/fubala/{sid}"
+            ok, bad = checks[sid]
+            if ok is False:
+                error = (
+                    finish.extra_commits_error(bad)
+                    if story.approved_sha
+                    else finish.UNAPPROVED
+                )
+                _bounce(
+                    db,
+                    story,
+                    error,
+                    {
+                        "delivery": "push",
+                        "merge_train": True,
+                        "train_batch_id": batch.id,
+                        "reason": error,
+                    },
+                )
+                continue
             try:
-                _git(wt, "merge", "--no-ff", member_ref, "-m", f"train {batch.id}: story {sid}")
+                _git(wt, "merge", "--no-ff", pins[sid], "-m", f"train {batch.id}: story {sid}")
                 landed.append(sid)
             except workspaces.WorkspaceError:
                 files = _conflict_files(wt)
@@ -995,35 +1025,13 @@ _LAND_ABSENT = "land failed: story commit absent from merged batch"
 _LAND_NOT_IN_MAIN = "land failed: story branch not in main after the batch merge"
 
 
-def _member_landed(
-    project_root: str, story: Story, batch: TrainBatch, base_ref: str
-) -> tuple[bool, str]:
-    """(landed, bounce message) for one member of a merged batch.
-
-    A member counts as landed only when its OWN commit is in the merged
-    main: pushed_sha set, an ancestor of origin/<base>, and NOT an ancestor
-    of the batch's flush-time base_sha. A pushed_sha the base already
-    carried is the empty-push shape — the branch added nothing, the batch
-    merged no story work for it — and must never read as done (an
-    ancestor-of-base_sha check also passes through the take_in_main merge
-    commit, because the member's own commit postdates the batch base).
-
-    Legacy rows — no pushed_sha recorded, or a batch flushed before
-    base_sha existed — fall back to today's member-ref check, so nothing
-    already in landing is stranded by the upgrade."""
-    pushed = (story.pushed_sha or "").strip()
-    base_sha = (batch.base_sha or "").strip()
-    if not pushed or not base_sha:
-        ok = _is_ancestor(project_root, f"origin/fubala/{story.id}", base_ref)
-        return ok, _LAND_NOT_IN_MAIN
-    if not _is_ancestor(project_root, pushed, base_ref):
-        return False, _LAND_NOT_IN_MAIN
-    if _is_ancestor(project_root, pushed, base_sha):
-        return False, _LAND_ABSENT
-    return True, _LAND_NOT_IN_MAIN
-
-
-def _land_batch(db: Session, project: Project, batch: TrainBatch) -> None:
+def _land_batch(
+    db: Session,
+    project: Project,
+    batch: TrainBatch,
+    merge_sha: str | None = None,
+    head_sha: str | None = None,
+) -> None:
     """The batch PR merged: fetch main, land every member that is in it.
 
     "Merged" and "our fetch of main contains it" are two observations that
@@ -1037,8 +1045,6 @@ def _land_batch(db: Session, project: Project, batch: TrainBatch) -> None:
     from .runner import record_event
 
     project_root = project.root
-    base = batch.target_branch or project.pr_base_branch or "main"
-    base_ref = f"origin/{base}"
     try:
         _fetch_origin(project_root)
     except workspaces.WorkspaceError as e:
@@ -1054,11 +1060,13 @@ def _land_batch(db: Session, project: Project, batch: TrainBatch) -> None:
             continue
         if story.status not in (StoryStatus.LANDING, StoryStatus.HUMAN_REVIEW):
             continue
-        # done gate: the member's OWN commit must be in the merged main —
-        # an empty branch (tip == the batch base) is an ancestor of main
-        # too, and marking it done would discard real, reviewed work
-        in_main, bounce_message = _member_landed(project_root, story, batch, base_ref)
-        if not in_main:
+        # done gate: the member's OWN approved commit must be in what the
+        # batch landed; a commit subject is never proof
+        proof = finish.prove_member(db, story, batch.base_sha, merge_sha, head_sha)
+        if proof.ok is None:
+            finish.note_unknown(db, story, proof)
+            continue
+        if not proof.ok:
             seen = _missing_since(story.land_state)
             if seen is None:
                 # first reading: start the dwell clock, judge again later
@@ -1072,6 +1080,11 @@ def _land_batch(db: Session, project: Project, batch: TrainBatch) -> None:
                 db.add(story)
                 db.commit()
                 continue
+            bounce_message = {
+                "in_base": _LAND_ABSENT,
+                "absent": _LAND_NOT_IN_MAIN,
+            }.get(proof.why) or proof.error
+            finish.set_final(db, story, StoryStatus.DONE, proof=proof)  # merged=False
             _bounce(
                 db,
                 story,
@@ -1081,17 +1094,16 @@ def _land_batch(db: Session, project: Project, batch: TrainBatch) -> None:
                     "merge_train": True,
                     "train_batch_id": batch.id,
                     "pr_url": batch.pr_url,
-                    "reason": (
-                        "story commit absent from the merged batch "
-                        "(pushed_sha is the batch base)"
-                        if bounce_message is _LAND_ABSENT
-                        else "branch not an ancestor of main after the batch merge"
-                    ),
+                    "reason": {
+                        "in_base": "story commit absent from the merged batch "
+                        "(pushed_sha is the batch base)",
+                        "absent": "branch not an ancestor of main after the batch merge",
+                    }.get(proof.why, bounce_message),
                 },
             )
             continue
         prev = story.status
-        story.status = StoryStatus.DONE
+        finish.set_final(db, story, StoryStatus.DONE, proof=proof)
         story.error = None
         story.land_state = None
         story.train_batch_id = None
@@ -1445,7 +1457,13 @@ def _judge(db: Session, project: Project, batch: TrainBatch) -> None:
     if info.get("merged"):
         db.add(batch)
         db.commit()
-        _land_batch(db, project, batch)
+        _land_batch(
+            db,
+            project,
+            batch,
+            info.get("merge_commit_sha"),
+            info.get("head_sha") or batch.head_sha,
+        )
         return
     if info.get("state") == "closed":
         # the batch PR was closed by hand: members go back to the gate
@@ -1573,13 +1591,18 @@ def retire_target_batches(db: Session, project: Project, target: str) -> list[st
                 and member.train_batch_id == batch.id
                 and member.status == StoryStatus.LANDING
             ):
-                member.status = StoryStatus.SUPERSEDED
+                finish.set_final(db, member, StoryStatus.SUPERSEDED)
                 member.land_state = None
                 db.add(member)
                 db.add(StoryNote(story_id=sid, body="prototype abandoned", author="system"))
         db.commit()
         _retire(project, batch, "prototype abandoned", close=True)
     return [b.id for b in batches]
+
+
+def _unlanded(story: Story) -> None:
+    story.merged = False
+    finish.clear_approval(story)
 
 
 def unland(db: Session, project: Project, story: Story, by: str | None) -> None:
@@ -1591,6 +1614,7 @@ def unland(db: Session, project: Project, story: Story, by: str | None) -> None:
         members = [s for s in json.loads(batch.story_ids or "[]") if s != story.id]
         batch.story_ids = json.dumps(members)
         db.add(batch)
+        _unlanded(story)
         _bounce(
             db,
             story,
@@ -1612,6 +1636,7 @@ def unland(db: Session, project: Project, story: Story, by: str | None) -> None:
     for sid in json.loads(batch.story_ids or "[]"):
         member = db.get(Story, sid)
         if member is not None and member.train_batch_id == batch.id:
+            _unlanded(member)
             _bounce(
                 db,
                 member,

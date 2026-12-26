@@ -17,7 +17,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, col, select
 
 from .. import brief as brief_module
-from .. import live, mirrors, post_merge, review_cadence, review_methods, review_trigger
+from .. import finish, live, mirrors, post_merge, review_cadence, review_methods, review_trigger
 from ..auth import caller_role, require_human, require_human_or_coordinator, with_actor_role
 from ..db import session_scope
 from ..events import bus
@@ -1337,7 +1337,7 @@ def abandon_review_cycle(
             if story.status in (StoryStatus.DONE, StoryStatus.SUPERSEDED):
                 continue
             prev = story.status
-            story.status = StoryStatus.SUPERSEDED
+            finish.set_final(db, story, StoryStatus.SUPERSEDED)
             story.error = None
             story.land_state = None
             story.updated_at = utcnow()

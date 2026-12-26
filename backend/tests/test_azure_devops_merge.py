@@ -204,6 +204,7 @@ def _poll(db, story, forge, monkeypatch, times=2):
         runner._watch_one_landing(db, story)
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_ado_completion_stays_landing_until_get_pull_completed(landing, monkeypatch):
     db, story = landing
     forge = _Forge(unsupported=True)
@@ -226,6 +227,7 @@ def test_ado_ci_path_pr_never_merges(landing, monkeypatch, path):
     assert any(n.get("ci_pr_green") for n in _notes(db, story))
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_gitea_up_to_date_merges_and_is_done(landing, monkeypatch):
     db, story = landing
     forge = _Forge(up_to_date=True)

@@ -3,6 +3,7 @@ first poll, with no dwell and no branch update. land_job=true stays as is."""
 
 import time
 
+import pytest
 from headless_helpers import use_script_fake  # noqa: F401
 
 from tests.test_delivery_push import (
@@ -60,6 +61,7 @@ def _wait_status_reads(server, at_least, timeout=30.0):
     assert _status_reads(server) >= at_least, server.requests
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_green_mergeable_pr_merges_on_the_first_poll(tmp_path, monkeypatch):
     _fast(monkeypatch)
     server = _server()
@@ -79,6 +81,7 @@ def test_green_mergeable_pr_merges_on_the_first_poll(tmp_path, monkeypatch):
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_the_skipped_entries_payload_merges(tmp_path, monkeypatch):
     _fast(monkeypatch)
     server = _server()
@@ -102,6 +105,7 @@ def test_the_skipped_entries_payload_merges(tmp_path, monkeypatch):
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_mergeable_none_waits_with_one_note_then_merges(tmp_path, monkeypatch):
     _fast(monkeypatch)
     server = _server(pulls={7: {"merged": False, "mergeable": None, "state": "open"}})
@@ -126,6 +130,7 @@ def test_mergeable_none_waits_with_one_note_then_merges(tmp_path, monkeypatch):
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_ci_path_pr_never_merges_this_way(tmp_path, monkeypatch):
     _fast(monkeypatch, dwell=0.3)
     server = _server(pull_files={7: [".gitea/workflows/ci.yml"]})
@@ -144,6 +149,7 @@ def test_ci_path_pr_never_merges_this_way(tmp_path, monkeypatch):
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_behind_pr_updates_the_branch_then_merges_on_the_next_poll(tmp_path, monkeypatch):
     _fast(monkeypatch)
     server = _server(branches={"main": "basehead2"}, merge_base="basehead1", compare_ahead=1)
@@ -169,6 +175,7 @@ def test_behind_pr_updates_the_branch_then_merges_on_the_next_poll(tmp_path, mon
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_pending_never_merges(tmp_path, monkeypatch):
     _fast(monkeypatch)
     server = _server()
@@ -188,6 +195,7 @@ def test_pending_never_merges(tmp_path, monkeypatch):
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_default_land_job_keeps_the_dwell(tmp_path, monkeypatch):
     _fast(monkeypatch)
     server = _server()
@@ -203,6 +211,7 @@ def test_default_land_job_keeps_the_dwell(tmp_path, monkeypatch):
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_failure_goes_to_human_review(tmp_path, monkeypatch):
     _fast(monkeypatch)
     server = _server()

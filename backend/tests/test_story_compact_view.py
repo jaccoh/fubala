@@ -14,6 +14,8 @@ from app.models import Story, StoryEvent
 
 LIMIT = 20_000
 FIELDS = {
+    "merged", "merged_sha", "merged_branch", "approved_sha", "no_code_reason",
+    "merged_state",
     "id", "title", "project_id", "project", "status", "stage", "priority", "kind",
     "depends_on", "error", "fail_kind", "freeze_reason", "pr_url", "verify", "ai_verdict",
     "ai_review", "ai_review_truncated", "diffstat", "events", "tasks", "description",

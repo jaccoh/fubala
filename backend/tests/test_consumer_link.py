@@ -70,12 +70,14 @@ def test_gate_blocks_without_consumer(gate):
     assert r.status_code == 409
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_gate_with_consumer_link(gate):
     r = gate.post("/api/v1/stories/prov/approve", json={"by": "o", "consumer_story_id": "cons"})
     assert r.status_code == 200, r.text
     assert _story(gate, "prov")["consumer_story_id"] == "cons"
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_gate_with_reason(gate):
     r = gate.post(
         "/api/v1/stories/prov/approve", json={"by": "o", "no_consumer_reason": "later"}

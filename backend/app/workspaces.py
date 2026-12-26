@@ -121,6 +121,14 @@ class WorkspaceError(Exception):
     """User-presentable workspace failure (message goes to story.error)."""
 
 
+class RemoteError(WorkspaceError):
+    """A remote git call finally failed: nothing is known about the remote."""
+
+
+class NoOwnWorkError(WorkspaceError):
+    """The story branch holds no work of its own."""
+
+
 class NotAncestorError(WorkspaceError):
     """The sha is not an ancestor of the remote target branch."""
 
@@ -1501,10 +1509,254 @@ def changed_files(root: Path | str, a: str, b: str) -> str:
 def verify_landed(root: Path | str, target: str, sha: str) -> list[str]:
     """Fetch origin/<target>, require sha to be its ancestor, return sha's changed files."""
     _git(Path(root), "fetch", "origin", target)
-    behind = _git(Path(root), "rev-list", "--count", sha, "--not", f"origin/{target}").strip()
+    behind = _git(Path(root), "rev-list", "--count", sha, "--not", tracking(target)).strip()
     if behind != "0":
         raise NotAncestorError(f"{sha} is not an ancestor of origin/{target}")
     return changed_files(root, f"{sha}^1", sha).split()
+
+
+# ---- git proofs (finish.py): every check answers True, False or None (unknown)
+
+
+def has_origin(project_root: str) -> bool:
+    try:
+        _git(_repo_root(project_root), "remote", "get-url", "origin")
+    except WorkspaceError:
+        return False
+    return True
+
+
+def merge_blocker(project_root: str, story_id: str) -> str | None:
+    """Why merge delivery may not even start; None when it may."""
+    if not has_origin(project_root):
+        return "no origin remote"
+    if not branch_head(project_root, story_id):
+        return f"branch fubala/{story_id} is missing"
+    return None
+
+
+def tracking(branch: str) -> str:
+    """The full ref of origin's `branch`; `origin/<branch>` can name a local one."""
+    return f"refs/remotes/origin/{branch}"
+
+
+def fetch_branch(
+    project_root: str,
+    branch: str,
+    repo: Repo | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> bool | None:
+    """Fetch origin/<branch>. True: fetched; False: the remote has no such
+    branch; None: no origin or the remote cannot be read."""
+    if not has_origin(project_root):
+        return None
+    root = _repo_root(project_root)
+    try:
+        _git_remote(
+            repo,
+            root,
+            "fetch",
+            "origin",
+            f"+refs/heads/{branch}:refs/remotes/origin/{branch}",
+            extra_env=extra_env,
+        )
+        return True
+    except WorkspaceError as e:
+        log.info("fetch of %s failed: %s", branch, e)
+    try:
+        listed = _git_remote(
+            repo, root, "ls-remote", "origin", f"refs/heads/{branch}", extra_env=extra_env
+        )
+    except WorkspaceError:
+        return None
+    return None if listed.strip() else False
+
+
+def fetch_target_strict(
+    project_root: str,
+    branch: str,
+    repo: Repo | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> None:
+    """Fetch origin/<branch> inside the push retry window; RemoteError when
+    it cannot be done."""
+    try:
+        root = _repo_root(project_root)
+    except WorkspaceError as e:
+        raise RemoteError(str(e)) from e
+    _with_retry(
+        "fetch",
+        branch,
+        lambda: _git_remote(
+            repo,
+            root,
+            "fetch",
+            "origin",
+            f"+refs/heads/{branch}:refs/remotes/origin/{branch}",
+            extra_env=extra_env,
+        ),
+    )
+
+
+def remote_default_branch(
+    project_root: str,
+    repo: Repo | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> str:
+    root = _repo_root(project_root)
+    ref = _remote_default_ref(root, "origin", repo, extra_env)
+    if ref == "refs/remotes/origin/HEAD":
+        ref = _git(root, "symbolic-ref", ref).strip()
+    return ref.removeprefix("refs/remotes/origin/")
+
+
+def resolve_sha(project_root: str, ref: str) -> str:
+    """The full commit sha of `ref`, "" when git does not have it."""
+    try:
+        return _git(
+            _repo_root(project_root), "rev-parse", "-q", "--verify", f"{ref}^{{commit}}"
+        ).strip()
+    except WorkspaceError:
+        return ""
+
+
+def parents(project_root: str, sha: str) -> list[str]:
+    try:
+        out = _git(_repo_root(project_root), "rev-list", "--parents", "-n", "1", sha)
+    except WorkspaceError:
+        return []
+    return out.split()[1:]
+
+
+def is_ancestor(project_root: str, old: str, new: str) -> bool | None:
+    if not resolve_sha(project_root, old) or not resolve_sha(project_root, new):
+        return None
+    return _is_ancestor(_repo_root(project_root), old, new)
+
+
+def _tree(root: Path, ref: str) -> str:
+    return _git(root, "rev-parse", "--verify", f"{ref}^{{tree}}").strip()
+
+
+def merged_tree_matches(project_root: str, ours: str, theirs: str, result: str) -> bool | None:
+    """True when git's own merge of `ours` and `theirs` has `result`'s tree;
+    None when git cannot tell."""
+    if not all(resolve_sha(project_root, s) for s in (ours, theirs, result)):
+        return None
+    root = _repo_root(project_root)
+    try:
+        # exit 1 is a conflict (more than the tree line follows), not an error
+        lines = _git(
+            root, "merge-tree", "--write-tree", ours, theirs, ok_codes=(1,)
+        ).splitlines()
+        return len(lines) == 1 and lines[0].strip() == _tree(root, result)
+    except WorkspaceError:
+        return None
+
+
+def own_work(project_root: str, head: str, base_side: str) -> bool | None:
+    """At least one commit of head is not on the base side, and the diff from
+    their merge base to head is not empty."""
+    if not resolve_sha(project_root, head) or not resolve_sha(project_root, base_side):
+        return None
+    root = _repo_root(project_root)
+    try:
+        if _git(root, "rev-list", "--count", head, "--not", base_side).strip() == "0":
+            return False
+        base = _git(root, "merge-base", base_side, head).strip()
+        return _tree(root, base) != _tree(root, head)
+    except WorkspaceError:
+        return None
+
+
+def _first_parent_line(root: Path, ref: str) -> set[str]:
+    return set(_git(root, "rev-list", "--first-parent", ref).split())
+
+
+def own_work_after_landing(
+    project_root: str, head: str, target: str, base_ref: str | None
+) -> bool | None:
+    """Own work for a head that is already on origin/<target>, where
+    `own_work` always finds nothing."""
+    if not base_ref:
+        return False
+    if not all(resolve_sha(project_root, s) for s in (head, base_ref, tracking(target))):
+        return None
+    root = _repo_root(project_root)
+    try:
+        line = _first_parent_line(root, tracking(target))
+        head = resolve_sha(project_root, head)
+        if head in line:
+            return False
+        compare = base_ref
+        for merge_sha in _git(
+            root, "rev-list", "--first-parent", "--merges", f"{base_ref}..{head}"
+        ).split():
+            sides = parents(project_root, merge_sha)
+            if len(sides) == 2 and sides[1] in line:
+                compare = sides[1]
+                break
+        return _tree(root, head) != _tree(root, compare)
+    except WorkspaceError:
+        return None
+
+
+def only_target_merges(
+    project_root: str,
+    approved: str,
+    head: str,
+    onto: list[str],
+    recorded: set[str] | frozenset[str] = frozenset(),
+) -> tuple[bool | None, list[str]]:
+    """(verdict, offending shas): head equals or descends from `approved` and
+    every first-parent commit between them is a clean merge of the target or
+    a commit a conflict round recorded. `onto` names the target as it was
+    before the landing; a merge of anything it does not hold is offending."""
+    head_sha = resolve_sha(project_root, head)
+    approved_sha = resolve_sha(project_root, approved)
+    if not head_sha or not approved_sha:
+        return None, []
+    if head_sha == approved_sha:
+        return True, []
+    root = _repo_root(project_root)
+    if not _is_ancestor(root, approved_sha, head_sha):
+        return False, [head_sha]
+    tips = [sha for sha in (resolve_sha(project_root, ref) for ref in onto) if sha]
+    if onto and not tips:
+        return None, []
+    bad: list[str] = []
+    unknown = False
+    for sha in _git(
+        root, "rev-list", "--first-parent", f"{approved_sha}..{head_sha}"
+    ).split():
+        if sha in recorded:
+            continue
+        sides = parents(project_root, sha)
+        if len(sides) != 2 or not any(_is_ancestor(root, sides[1], t) for t in tips):
+            bad.append(sha)
+            continue
+        clean = merged_tree_matches(project_root, sides[0], sides[1], sha)
+        if clean is None:
+            unknown = True
+        elif not clean:
+            bad.append(sha)
+    if bad:
+        return False, bad
+    return (None if unknown else True), []
+
+
+def worktree_dirty(project_root: str, story_id: str) -> bool:
+    """True when the story worktree holds uncommitted changes."""
+    wt = worktree_path(project_root, story_id)
+    if not wt.exists():
+        return False
+    return bool(_git(wt, "status", "--porcelain").strip())
+
+
+def current_branch(project_root: str) -> str:
+    """The branch the root checkout is on, "" when detached."""
+    name = _git(_repo_root(project_root), "rev-parse", "--abbrev-ref", "HEAD").strip()
+    return "" if name == "HEAD" else name
 
 
 def merge_base_into_story(
@@ -1525,7 +1777,7 @@ def merge_base_into_story(
     wt = restore_worktree(project_root, story_id)
     branch = f"fubala/{story_id}"
     remote_branch = f"origin/{branch}"
-    remote_base = f"origin/{base}"
+    remote_base = tracking(base)
     _git_remote(repo, wt, "fetch", "origin", extra_env=extra_env)
 
     tip = _git(wt, "rev-parse", remote_branch).strip()
@@ -2176,7 +2428,12 @@ def _target_worktree(repo: Path, target: str) -> Path:
     return wt
 
 
-def merge(project_root: str, story_id: str, target: str | None = None) -> str:
+def merge(
+    project_root: str,
+    story_id: str,
+    target: str | None = None,
+    check: Callable[[str], None] | None = None,
+) -> str:
     """Merge the story branch back into the main checkout (--no-ff).
 
     With `target`, merge into the dedicated worktree
@@ -2207,6 +2464,8 @@ def merge(project_root: str, story_id: str, target: str | None = None) -> str:
     # commit FIRST: until the worktree's work is committed, the branch tip
     # is the fork point itself and would trivially read as "merged"
     commit(project_root, story_id, f"story {story_id}: executed changes")
+    if check is not None:
+        check(branch_head(project_root, story_id))
     if not _branch_exists(root, branch) or _is_merged(repo, branch):
         log.info("merge story %s skipped: branch %s missing or already merged", story_id, branch)
         return "already merged"
@@ -2428,6 +2687,43 @@ class PushedSha(str):
     head_branch: str = ""
 
 
+def _with_retry(label: str, branch: str, op):
+    """Run a remote git call inside the push retry window; transient failures
+    retry, anything else (and an exhausted window) raises RemoteError."""
+    last_error = ""
+    deadline = time.monotonic() + PUSH_RETRY_WINDOW
+    for attempt in range(1, PUSH_MAX_ATTEMPTS + 1):
+        try:
+            return op()
+        except WorkspaceError as e:
+            message = str(e)
+            if not _is_transient_push_failure(message):
+                raise RemoteError(message) from e
+            last_error = message
+            if attempt >= PUSH_MAX_ATTEMPTS:
+                break
+            # only an exhausted WINDOW stops the retrying: a zero backoff
+            # base must retry at once, not give up after the first attempt
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            delay = min(PUSH_BACKOFF_BASE * (2 ** (attempt - 1)), remaining)
+            log.warning(
+                "%s of %s failed transiently (attempt %d/%d): %s — retrying in %.1fs",
+                label,
+                branch,
+                attempt,
+                PUSH_MAX_ATTEMPTS,
+                message,
+                delay,
+            )
+            if delay > 0:
+                time.sleep(delay)
+    raise RemoteError(
+        f"transient network error ({attempt}): git {label} {branch}: {last_error}"
+    )
+
+
 def push(
     project_root: str,
     story_id: str,
@@ -2437,6 +2733,7 @@ def push(
     verify_tree: str | None = None,
     extra_env: dict[str, str] | None = None,
     expected_remote: str | None = None,
+    check: Callable[[str], None] | None = None,
 ) -> str:
     """Push the story's work to the remote; returns the pushed sha.
 
@@ -2502,10 +2799,13 @@ def push(
         except WorkspaceError:
             pass  # not an ancestor: there IS story work beyond the base
         else:
-            raise WorkspaceError(
+            raise NoOwnWorkError(
                 f"push refused: {head} adds nothing beyond base {base_ref} — "
                 "no story work to land"
             )
+    # the caller's own-work check: after the commit, before the remote changes
+    if check is not None:
+        check(head)
     # adopt the worktree HEAD onto the story branch when it is not there
     # already (a coder that committed on another branch, or a branch that
     # lost its worktree). tip == head — the normal checkout — skips the
@@ -2524,40 +2824,7 @@ def push(
     # the last pushed sha, or an ancestor of the head. Anything else is a
     # foreign commit and is never overwritten.
     def with_retry(label: str, op):
-        """Run a remote git call inside the push retry window; transient
-        failures retry, anything else (and an exhausted window) raises."""
-        last_error = ""
-        deadline = time.monotonic() + PUSH_RETRY_WINDOW
-        for attempt in range(1, PUSH_MAX_ATTEMPTS + 1):
-            try:
-                return op()
-            except WorkspaceError as e:
-                message = str(e)
-                if not _is_transient_push_failure(message):
-                    raise
-                last_error = message
-                if attempt >= PUSH_MAX_ATTEMPTS:
-                    break
-                # only an exhausted WINDOW stops the retrying: a zero backoff
-                # base must retry at once, not give up after the first attempt
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                delay = min(PUSH_BACKOFF_BASE * (2 ** (attempt - 1)), remaining)
-                log.warning(
-                    "%s of %s failed transiently (attempt %d/%d): %s — retrying in %.1fs",
-                    label,
-                    branch,
-                    attempt,
-                    PUSH_MAX_ATTEMPTS,
-                    message,
-                    delay,
-                )
-                if delay > 0:
-                    time.sleep(delay)
-        raise WorkspaceError(
-            f"transient network error ({attempt}): git {label} {branch}: {last_error}"
-        )
+        return _with_retry(label, branch, op)
 
     # fail closed: a tip we could not read is never forced over
     ls = with_retry(

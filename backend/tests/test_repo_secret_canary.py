@@ -82,6 +82,7 @@ def wait_status(client, sid, want, timeout=90.0):
     pytest.fail(f"never reached {want}; last: {cur and cur['status']} {cur and cur.get('error')}")
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_no_canary_in_any_sink(tmp_path, monkeypatch, caplog):
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "canary.db"))
     for name in ("GIT_ASKPASS", "GIT_SSH_COMMAND"):

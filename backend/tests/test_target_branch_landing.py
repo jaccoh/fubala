@@ -116,6 +116,7 @@ def test_push_approve_opens_the_pr_against_the_target(tmp_path, monkeypatch):
         server.server_close()
 
 
+@pytest.mark.usefixtures("stub_proof")
 def test_merge_approve_lands_on_the_target_and_leaves_root_head(tmp_path, monkeypatch):
     from app.routers import stories as stories_router
 
