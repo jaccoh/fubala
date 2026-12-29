@@ -8,6 +8,7 @@ fake `claude` from headless_fake_claude.py as the CLI.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -21,6 +22,7 @@ from pathlib import Path
 
 import pytest
 from db_rows import write_sql
+from sqlmodel import Session, select
 from test_headless import (
     SECRET_KEY,
     PromptRecordingGateway,
@@ -38,9 +40,11 @@ from test_headless import (
 )
 from test_pod_executor import SETTINGS, FakeKube
 from test_pod_spec import parse_frame
+from test_slots import SlotGateway, coder_settings, make_runner
 
-from app import code_graph, pods, procs, workspaces
+from app import code_graph, pods, procs, runner, workspaces
 from app import headless as hx
+from app.models import Story, StoryEvent, StoryNote, StoryStatus
 
 needs_setsid = pytest.mark.skipif(
     not (shutil.which("setsid") and shutil.which("timeout")),
@@ -991,6 +995,106 @@ def test_requeue_with_a_pending_merge_aborts_it_and_redoes_the_take_in(
         client.__exit__(None, None, None)
 
 
+@needs_setsid
+@pytest.mark.parametrize("main_file", ["feature.py", "other.py"], ids=["conflicting", "clean"])
+def test_full_quota_waits_before_any_merge_with_main(tmp_path, monkeypatch, gateway, main_file):
+    kube = LocalPodKube(tmp_path / "pod", install_fake_claude(tmp_path, "conflict_resolve"))
+    used = {"pods": "0"}
+    reads: list[str] = []
+
+    def read_resource_quota(name):
+        reads.append(name)
+        return {"hard": {"pods": "18"}, "used": dict(used)}
+
+    kube.read_resource_quota = read_resource_quota
+    monkeypatch.setattr(runner, "FALLBACK_WAIT_SECONDS", 0)
+    pods.set_kube_factory(lambda: kube)
+    client = _headless_client(
+        tmp_path, monkeypatch, gateway, "conflict_resolve",
+        run_executor="pod", worker_image="20261103-1",
+    )
+    try:
+        model = _seed_provider(client)
+        repo = Path(_init_repo(tmp_path / "repo-dir"))
+        proj = client.post("/api/v1/projects", json={"name": "demo", "root": str(repo)}).json()
+        sid = client.post(
+            "/api/v1/stories",
+            json={
+                "title": "Conflicting",
+                "project_id": proj["id"],
+                "execution": "headless",
+                "model": model,
+            },
+        ).json()["id"]
+        client.post(f"/api/v1/stories/{sid}/queue")
+        _wait_for_status(client, sid, "human_review", 60)
+        client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
+        _wait_for_status(client, sid, "human_review", 120)
+
+        (repo / main_file).write_text("VALUE = 'main'\n")
+        git(repo, "add", "-A")
+        git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "main moves")
+        wt = _story_wt(client, sid)
+
+        def branch_state():
+            base_ref = client.get(f"/api/v1/stories/{sid}").json()["base_ref"]
+            assert base_ref
+            return git(repo, "rev-parse", f"fubala/{sid}").strip(), base_ref
+
+        def conflict_notes():
+            return [
+                e for e in _events(client, sid, "note")
+                if e["data"].get("phase") == "merge-with-main" and "conflicts" in e["data"]
+            ]
+
+        before = branch_state()
+        takeins: list[str] = []
+        real_take_in = workspaces.take_in_main
+
+        def spy(project_root, story_id):
+            takeins.append(story_id)
+            return real_take_in(project_root, story_id)
+
+        monkeypatch.setattr(workspaces, "take_in_main", spy)
+        if main_file == "other.py":
+            # the fake coder rewrites the same feature.py: give the rerun a change
+            def rework(argv, stdin, on_output):
+                kube.hooks.pop("headless")
+                (tmp_path / "pod" / "repo" / "rework.py").write_text("x = 1\n")
+                return kube.exec("p", argv, stdin, on_output, 60)
+
+            kube.hooks["headless"] = rework
+        used["pods"] = "18"
+        created, read = len(kube.created), len(reads)
+        client.post(f"/api/v1/stories/{sid}/reject", json={"reason": "rerun"})
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline and len(reads) < read + 3:
+            time.sleep(0.05)
+        assert len(reads) >= read + 3, "the story was not picked up again"
+
+        assert takeins == []
+        assert conflict_notes() == []
+        assert client.get(f"/api/v1/stories/{sid}").json()["status"] == "queued"
+        assert len(kube.created) == created
+        waits = [
+            e for e in _events(client, sid)
+            if "waiting: namespace quota full" in e["raw"]
+        ]
+        assert len(waits) == 1, waits
+        assert branch_state() == before
+        assert workspaces.merge_head_sha(wt) is None
+
+        used["pods"] = "0"
+        final = _wait_for_status(client, sid, ("human_review", "failed"), 120)
+        assert final["status"] == "human_review", final.get("error")
+        assert not final.get("error"), final
+        assert takeins
+        main_sha = git(repo, "rev-parse", "HEAD").strip()
+        git(wt, "merge-base", "--is-ancestor", main_sha, "HEAD")
+    finally:
+        client.__exit__(None, None, None)
+
+
 # ---- the pod's work reaches the story branch ----------------------------------------
 
 
@@ -1175,8 +1279,12 @@ def test_side_work_is_reported_and_never_landed(tmp_path, monkeypatch, gateway, 
         # a clean worktree on an older commit, holding copies of the new tests
         "git worktree add -q ../base HEAD && echo 'T = 1' > test_feature.py "
         f"&& git add -A && {GIT_ID} commit -qm t && cp test_feature.py ../base/",
+        # its file differs from main now and equals an older version in history
+        "git worktree add -q ../base HEAD && echo 'V = 1' > feature.py && git add -A "
+        f"&& {GIT_ID} commit -qm one && cp feature.py ../base/ && echo 'V = 2' > feature.py "
+        f"&& {GIT_ID} commit -qam two",
     ],
-    ids=["stash-pop", "old-worktree"],
+    ids=["stash-pop", "old-worktree", "old-version"],
 )
 def test_no_side_note_without_side_work(tmp_path, shell):
     root, wt = story_worktree(tmp_path)
@@ -1296,3 +1404,174 @@ def test_round_without_a_change_is_reported_when_the_target_moved(
         ), heads
     finally:
         client.__exit__(None, None, None)
+
+
+# ---- a limit, refused markers and local work around a pod conflict round -------------
+
+
+def _resolving_hook(kube, pod_repo):
+    def resolve(argv, stdin, on_output):
+        kube.hooks.pop("headless")
+        (pod_repo / "a.txt").write_text("resolved\n")
+        git(pod_repo, "add", "a.txt")
+        return kube.exec("p", argv, stdin, on_output, 60)
+
+    return resolve
+
+
+@needs_setsid
+def test_local_work_is_saved_before_the_pull_back(tmp_path):
+    root, wt, main_sha = _conflicting_take_in(tmp_path)
+    (wt / "README.md").write_text("local edit\n")
+    (wt / "notes.txt").write_text("untracked\n")
+    kube = LocalPodKube(tmp_path / "pod", install_fake_claude(tmp_path, "capture"))
+    kube.hooks["headless"] = _resolving_hook(kube, tmp_path / "pod" / "repo")
+    saved: list[str] = []
+    ex = make_executor(kube)
+    ex._on_pod_event = lambda kind, data: kind == "work_saved" and saved.append(data["ref"])
+    ex.run_headless(
+        "=== CODE REQUEST === resolve",
+        make_config(),
+        None,
+        workspace=wt,
+        project_root=root,
+        commit_message="m",
+        merge_head=main_sha,
+    )
+    (ref,) = saved
+    assert git(wt, "show", f"{ref}:README.md") == "local edit\n"
+    assert git(wt, "show", f"{ref}:notes.txt") == "untracked\n"
+    assert main_sha in git(wt, "rev-list", "--parents", "-n1", "HEAD").split()[1:]
+
+
+def _pod_conflict_run(tmp_path, monkeypatch, mode):
+    """Run the coder of a story whose take-in conflicts, CLI in the pod."""
+    settings = coder_settings(tmp_path)
+    runner = make_runner(tmp_path, SlotGateway(), **settings)
+    root = Path(settings["project_root"])
+    with Session(runner.engine) as db:
+        story = Story(
+            title="s", status=StoryStatus.EXECUTING, model="zai-plan/glm-5.3", spec="do it"
+        )
+        db.add(story)
+        db.commit()
+        sid = story.id
+    wt, base, _new = workspaces.create(str(root), sid)
+    with Session(runner.engine) as db:
+        story = db.get(Story, sid)
+        story.base_ref = base
+        db.add(story)
+        db.commit()
+    for cwd, text in ((wt, "story\n"), (root, "main\n")):
+        (Path(cwd) / "a.txt").write_text(text)
+        git(cwd, "add", "-A")
+        git(cwd, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "a")
+    before = git(wt, "rev-list", "HEAD")
+    kube = LocalPodKube(tmp_path / "pod", install_fake_claude(tmp_path, mode))
+    runner._executors[sid] = pods.PodExecutor(
+        sid,
+        {**SETTINGS, "run_executor": "pod"},
+        kube_factory=lambda: kube,
+        mode="pod",
+    )
+
+    async def go() -> None:
+        runner._running.add(sid)
+        await runner._run_coder(sid)
+
+    asyncio.run(go())
+    with Session(runner.engine) as db:
+        story = db.get(Story, sid)
+        events = db.exec(select(StoryEvent.data).where(StoryEvent.story_id == sid)).all()
+        notes = db.exec(select(StoryNote.body).where(StoryNote.story_id == sid)).all()
+    return runner, story, Path(wt), before, "".join(events), list(notes)
+
+
+@needs_setsid
+def test_limit_in_a_pod_conflict_round_only_waits(tmp_path, monkeypatch):
+    runner, story, wt, before, events, _notes = _pod_conflict_run(
+        tmp_path, monkeypatch, "limit_conflict"
+    )
+    assert story.status == StoryStatus.QUEUED, story.error
+    assert [h["provider_id"] for h in runner.provider_holds()] == ["zai-plan"]
+    assert workspaces.merge_head_sha(wt) is None
+    assert git(wt, "rev-list", "HEAD") == before
+    assert "pod_lost_requeue" not in events
+
+
+@needs_setsid
+def test_markers_after_a_pod_conflict_round_are_named(tmp_path, monkeypatch):
+    _runner, story, *_ = _pod_conflict_run(tmp_path, monkeypatch, "capture")
+    assert story.status == StoryStatus.HUMAN_REVIEW, story.error
+    assert "conflict markers in a.txt" in story.error
+    assert "worker pod lost" not in story.error
+
+
+@needs_setsid
+def test_failed_save_at_the_pull_back_parks_and_keeps_the_pod_patch(tmp_path, monkeypatch):
+    def fail(*_args):
+        raise workspaces.WorkSaveFailed("uncommitted work could not be saved: disk full")
+
+    monkeypatch.setattr(workspaces, "_save_uncommitted", fail)
+    _runner, story, wt, _before, _events_, notes = _pod_conflict_run(
+        tmp_path, monkeypatch, "conflict_resolve"
+    )
+    assert story.status == StoryStatus.HUMAN_REVIEW, story.error
+    assert "uncommitted work could not be saved: disk full" in story.error
+    assert any("refused commit/pull-back" in body for body in notes), notes
+    assert workspaces.merge_in_progress(wt)
+
+
+# ---- the prompt is in the pod before the CLI starts --------------------------
+
+
+@needs_setsid
+def test_a_late_frame_still_gives_the_cli_the_whole_prompt(tmp_path):
+    capture = tmp_path / "argv.txt"
+    bindir = install_fake_claude(tmp_path, "capture", env={"FAKE_CLAUDE_CAPTURE": str(capture)})
+    kube = LocalPodKube(tmp_path / "pod", bindir)
+    script = pods.HEADLESS_SCRIPT.replace("/work", str(kube.root))
+    prompt = "the whole prompt\n"
+    proc = subprocess.Popen(
+        ["sh", "-c", script, "_", str(tmp_path), "1"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=kube.env,
+    )  # fmt: skip
+    time.sleep(4)  # the late first bytes of a busy exec
+    frame = pods.headless_frame(
+        60, {"CLAUDE_CONFIG_DIR": str(tmp_path / "cfg")}, ["claude", "-p", prompt]
+    )
+    _out, err = proc.communicate(frame, timeout=60)
+    assert proc.returncode == 0, err
+    assert capture.read_text() == f"-p\n{prompt}"
+
+
+class RemappedFrameKube(LocalPodKube):
+    """Also remaps `/work` inside the headless frame: a spilled prompt's path
+    is part of the CLI argv there."""
+
+    def exec(self, name, argv, stdin_bytes, on_output, timeout):
+        if kind_of(argv) == "headless":
+            env, child = parse_frame(stdin_bytes)
+            child = [a.replace("/work/.exec", f"{self.root}/.exec") for a in child]
+            stdin_bytes = pods.headless_frame(60, env, child)
+        return super().exec(name, argv, stdin_bytes, on_output, timeout)
+
+
+@needs_setsid
+def test_a_spilled_prompt_file_is_gone_after_the_run(tmp_path):
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    (bindir / "claude").write_text("#!/bin/sh\nwc -c\n")
+    (bindir / "claude").chmod(0o755)
+    kube = RemappedFrameKube(tmp_path / "pod", bindir)
+    _root, wt = story_worktree(tmp_path)
+    prompt = "x" * (pods.SPILL_BYTES + 1)
+
+    rc, out, err = make_executor(kube).run_cli_session(["claude", "-p"], {}, prompt, 60.0, wt)
+
+    assert rc == 0, err
+    assert out.strip() == str(len(prompt))
+    assert any(a[-1].endswith(".prompt") for a, _s in kube.execs)  # it was spilled
+    assert not list((tmp_path / "pod").rglob("*.prompt"))
+    for tree in (wt, tmp_path / "pod" / "repo"):
+        assert git(tree, "status", "--porcelain") == ""

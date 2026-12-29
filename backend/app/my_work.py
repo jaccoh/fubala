@@ -7,19 +7,25 @@ one query per story."""
 from __future__ import annotations
 
 import json
+import logging
 from collections import Counter
-from datetime import datetime, timedelta
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, time, timedelta
 
+from sqlalchemy import select as sa_select
 from sqlmodel import Session, col, select
 
+from . import finish, memory_batch
 from . import refs as story_refs
 from .coordinator_lines import coordinator_lines
 from .live import newest_build, project_repos
+from .memory_models import memory_facts
 from .models import (
     Epic,
     EpicEvent,
     EpicProject,
     Project,
+    Repo,
     ReviewCycle,
     Story,
     StoryEvent,
@@ -34,8 +40,10 @@ from .models import (
 from .review_guard import cycle_members
 from .schemas import as_utc_iso
 from .settings_store import load_settings
-from .target_branch import epic_targets
+from .target_branch import epic_targets, story_target_branch
 from .wait_queue import as_utc
+
+log = logging.getLogger(__name__)
 
 STALE_HOURS = 72
 COORDINATOR_HINT = "this spec names coordinator work; file it as tasks with create_task"
@@ -58,7 +66,17 @@ KIND_RANK = {
     "ref_wait": 12,
     "consumer_waiting": 13,
     "not_live": 14,
+    "live_decision": 15,
+    "doubtful_facts": 16,
+    "memory_candidates": 16,
 }
+DOUBTFUL_DETAIL_MAX = 20
+OVERDUE_IDLE_DAYS = 7
+FINISHED_MAX = 50
+_FINISHED = ("live", "dropped")
+# least advanced first
+_ASK_RANK = {"building": 0, "merged": 1, "off": 2, "shadow": 3, "live": 4}
+_UNCONFIRMED = "delivered, not confirmed in use"
 
 
 class UnknownNameError(LookupError):
@@ -73,9 +91,9 @@ def _chunks(ids: list[str]):
         yield ids[i : i + _CHUNK]
 
 
-def _status_events(db: Session, ids: list[str]) -> dict[str, dict[str, datetime]]:
-    """story id -> {target status: latest created_at} from status events."""
-    out: dict[str, dict[str, datetime]] = {}
+def _status_rows(db: Session, ids: list[str]) -> list[tuple[str, dict, datetime]]:
+    """(story id, data, created_at) of the status events, in event-id order."""
+    out: list[tuple[str, dict, datetime]] = []
     for part in _chunks(ids):
         rows = db.exec(
             select(StoryEvent)
@@ -84,12 +102,25 @@ def _status_events(db: Session, ids: list[str]) -> dict[str, dict[str, datetime]
         ).all()
         for row in rows:
             try:
-                to = json.loads(row.data or "{}").get("to")
+                data = json.loads(row.data or "{}")
             except ValueError:
                 continue
-            if to:
-                out.setdefault(row.story_id, {})[to] = row.created_at
+            out.append((row.story_id, data, row.created_at))
     return out
+
+
+def _latest_times(rows: list[tuple[str, dict, datetime]]) -> dict[str, dict[str, datetime]]:
+    """story id -> {target status: latest created_at}."""
+    out: dict[str, dict[str, datetime]] = {}
+    for story_id, data, created_at in rows:
+        if to := data.get("to"):
+            out.setdefault(story_id, {})[to] = created_at
+    return out
+
+
+def _status_events(db: Session, ids: list[str]) -> dict[str, dict[str, datetime]]:
+    """story id -> {target status: latest created_at} from status events."""
+    return _latest_times(_status_rows(db, ids))
 
 
 def _approved_ids(db: Session, ids: list[str]) -> set[str]:
@@ -115,26 +146,242 @@ def _detail_of_failure(error: str | None) -> str | None:
 
 
 def known_names(db: Session) -> tuple[str, list[Project]]:
-    owner = (load_settings(db.get_bind())["owner_name"] or "owner").strip() or "owner"
+    owner = _owner_name(db)
     return owner, list(db.exec(select(Project)).all())
 
 
-def _ask_rows(db: Session, stories: list[Story], now: datetime) -> list[dict]:
-    """Every unfulfilled, live ask (story or epic) with its status, rank and age."""
-    asks = [s for s in stories if s.asked_by and s.fulfilled_at is None]
-    asks = [s for s in asks if s.status != StoryStatus.SUPERSEDED]
+@dataclass(frozen=True)
+class AskState:
+    state: str  # building | merged | off | shadow | live | dropped
+    since: datetime
+    detail: str | None
+    moved: datetime  # the last time anything happened
+
+
+def _least(results: list[AskState]) -> AskState:
+    found = min(results, key=lambda r: _ASK_RANK[r.state])
+    return replace(found, moved=max(r.moved for r in results))
+
+
+class AskStates:
+    """Where each ask stands, computed from the stories (nothing is stored).
+
+    `stories` are all stories; `asked` the asked stories and epics to judge."""
+
+    def __init__(self, db: Session, stories: list[Story], asked: list[Story | Epic]):
+        self.db = db
+        self.by_id = {s.id: s for s in stories}
+        self.by_epic: dict[str, list[Story]] = {}
+        self.dependents: dict[str, list[Story]] = {}
+        for s in stories:
+            if s.epic_id:
+                self.by_epic.setdefault(s.epic_id, []).append(s)
+            for dep in json.loads(s.depends_on or "[]"):
+                self.dependents.setdefault(dep, []).append(s)
+        self.times: dict[str, dict[str, datetime]] = {}
+        self.superseded: dict[str, dict] = {}
+        self._projects: dict[str, tuple[Project | None, str | None]] = {}
+        # load the events of every story a state can depend on, level by level
+        frontier: list[Story] = []
+        for a in asked:
+            frontier += self.by_epic.get(a.id, []) if isinstance(a, Epic) else [a]
+        seen: set[str] = set()
+        while frontier:
+            batch = {s.id: s for s in frontier if s.id not in seen}
+            seen.update(batch)
+            self._load(list(batch.values()))
+            frontier = []
+            for s in batch.values():
+                if s.status == StoryStatus.SUPERSEDED and (nxt := self._successor(s)):
+                    frontier.append(nxt)
+                elif s.kind == StoryKind.PREP:
+                    frontier += self.dependents.get(s.id, [])
+
+    def _load(self, stories: list[Story]) -> None:
+        rows = _status_rows(self.db, [s.id for s in stories])
+        self.times.update(_latest_times(rows))
+        ids = {s.id for s in stories if s.status == StoryStatus.SUPERSEDED}
+        for story_id, data, _ in rows:
+            if story_id in ids and data.get("to") == StoryStatus.SUPERSEDED:
+                self.superseded[story_id] = data
+
+    def _successor(self, s: Story) -> Story | None:
+        data = self.superseded.get(s.id, {})
+        ref = str(data.get("superseded_by") or data.get("merged_into") or "").strip()
+        if ref in self.by_id:
+            return self.by_id[ref]
+        found = [x for i, x in self.by_id.items() if len(ref) >= 8 and i.startswith(ref)]
+        return found[0] if len(found) == 1 else None
+
+    def _status_at(self, s: Story, status: str | None = None) -> datetime:
+        events = self.times.get(s.id, {})
+        if status is not None and status in events:
+            return as_utc(events[status])
+        return max((as_utc(t) for t in events.values()), default=as_utc(s.created_at))
+
+    def _moved(self, s: Story) -> datetime:
+        times = [self._status_at(s), s.live_at, s.live_when_since]
+        return max(as_utc(t) for t in times if t is not None)
+
+    def _why_not_live(self, s: Story) -> str:
+        if s.project_id not in self._projects:
+            project = self.db.get(Project, s.project_id) if s.project_id else None
+            repo = (
+                self.db.get(Repo, project.primary_repo_id)
+                if project is not None and project.primary_repo_id
+                else None
+            )
+            self._projects[s.project_id] = (project, repo.name if repo else None)
+        project, repo_name = self._projects[s.project_id]
+        try:
+            namespaces = json.loads((project and project.live_namespaces) or "[]")
+            checked = json.loads((project and project.live_check) or "{}")
+        except ValueError:
+            namespaces, checked = [], {}
+        if not any(namespaces):
+            return "no live_namespaces"
+        entry = (checked.get("repos") or {}).get(repo_name)
+        if not entry:
+            return "live state not checked yet"
+        if entry.get("status") != "ok":
+            return entry.get("reason") or "live state unknown"
+        if not s.landed_sha and not (s.merged_sha and story_target_branch(self.db, s)):
+            return "no landed commit recorded"
+        return "not in production yet"
+
+    def story(self, s: Story, seen: frozenset[str] = frozenset()) -> AskState:
+        moved = self._moved(s)
+        seen = seen | {s.id}
+
+        def at(state: str, since: datetime | None, detail: str | None = None) -> AskState:
+            return AskState(state, as_utc(since) if since else moved, detail, moved)
+
+        if s.ask_dropped_at is not None:
+            return at("dropped", s.ask_dropped_at, s.ask_dropped_reason)
+        if s.status == StoryStatus.SUPERSEDED:
+            nxt = self._successor(s)
+            if nxt is not None and nxt.id not in seen:
+                found = self.story(nxt, seen)
+                return replace(found, moved=max(found.moved, moved))
+            data = self.superseded.get(s.id, {})
+            reason = data.get("reason") or data.get("superseded_by") or "superseded"
+            return at("dropped", self._status_at(s, StoryStatus.SUPERSEDED), reason)
+        if s.status != StoryStatus.DONE:
+            return at("building", self._status_at(s))
+        kind = s.kind or StoryKind.CODE
+        if kind == StoryKind.PREP:
+            found = [
+                self.story(d, seen) for d in self.dependents.get(s.id, []) if d.id not in seen
+            ]
+            if found:
+                going = [r for r in found if r.state != "dropped"]
+                best = _least(going) if going else found[0]
+                return replace(best, moved=max(best.moved, moved))
+        done_at = self._status_at(s, StoryStatus.DONE)
+        if kind != StoryKind.CODE or s.no_code_reason:
+            if s.live_when_state == "live":
+                return at("live", s.live_when_since)
+            return at("merged", done_at, _UNCONFIRMED)
+        if s.live_at is None:
+            return at("merged", done_at, self._why_not_live(s))
+        if s.live_when_state in ("shadow", "off"):
+            since = as_utc(s.live_when_since or s.live_at)
+            word = "in shadow" if s.live_when_state == "shadow" else "off"
+            detail = f"in production, still {word} since {since.date().isoformat()}"
+            return at(s.live_when_state, since, detail)
+        return at("live", max(as_utc(t) for t in (s.live_at, s.live_when_since) if t))
+
+    def epic(self, e: Epic) -> AskState:
+        stories = self.by_epic.get(e.id, [])
+        updated = as_utc(e.updated_at)
+        moved = max([updated, *(self._moved(s) for s in stories)])
+        if e.ask_dropped_at is not None:
+            return AskState("dropped", as_utc(e.ask_dropped_at), e.ask_dropped_reason, moved)
+        if e.status not in ("done", "archived"):
+            return AskState("building", updated, None, moved)
+
+        def has_code(s: Story) -> bool:
+            return (s.kind or StoryKind.CODE) == StoryKind.CODE and not s.no_code_reason
+
+        code_epic = any(has_code(s) for s in stories)
+        judged = [
+            self.story(s)
+            for s in stories
+            if not (code_epic and s.status == StoryStatus.DONE and not has_code(s))
+        ]
+        judged = [r for r in judged if r.state != "dropped"]
+        if not judged:
+            return AskState("merged", updated, _UNCONFIRMED, moved)
+        best = _least(judged)
+        return replace(best, moved=max(best.moved, moved))
+
+    def of(self, ask: Story | Epic) -> AskState:
+        return self.epic(ask) if isinstance(ask, Epic) else self.story(ask)
+
+
+def _owner_name(db: Session) -> str:
+    return (load_settings(db.get_bind())["owner_name"] or "owner").strip() or "owner"
+
+
+def unfinished_owner_ask(db: Session, ask: Story | Epic) -> str | None:
+    """The state of an owner ask that is not live (so cannot be fulfilled), else None."""
+    if not _is_owner_ask({"asked_by": ask.asked_by}, _owner_name(db)):
+        return None
+    stories = list(db.exec(select(Story)).all())
+    state = AskStates(db, stories, [ask]).of(ask).state
+    return None if state == "live" else state
+
+
+def may_drop_ask(db: Session, by: str, project_ids: list[str | None]) -> bool:
+    """True for the owner and for the coordinator of one of the projects."""
+    names = {_owner_name(db), "owner"}
+    for pid in project_ids:
+        project = db.get(Project, pid) if pid else None
+        if project is not None and (project.coordinator or "").strip():
+            names.add(project.coordinator.strip())
+    return by.strip().casefold() in {n.casefold() for n in names}
+
+
+def _ask_rows(db: Session, stories: list[Story], now: datetime, owner: str) -> list[dict]:
+    """Every ask (story or epic) with its state, status, rank and age.
+
+    An owner ask is always listed (`finished` once live or dropped); an ask of
+    anyone else until it is fulfilled, superseded or archived."""
+
+    def mine(a) -> bool:
+        return _is_owner_ask({"asked_by": a.asked_by}, owner)
+
+    asks = [
+        s
+        for s in stories
+        if s.asked_by
+        and (mine(s) or (s.fulfilled_at is None and s.status != StoryStatus.SUPERSEDED))
+    ]
     all_epics = list(db.exec(select(Epic)).all())
     epics = [
-        e for e in all_epics if e.asked_by and e.fulfilled_at is None and e.status != "archived"
+        e
+        for e in all_epics
+        if e.asked_by and (mine(e) or (e.fulfilled_at is None and e.status != "archived"))
     ]
     links: dict[str, dict[str, int | None]] = {}
     for link in db.exec(select(EpicProject)).all():
         links.setdefault(link.epic_id, {})[link.project_id] = link.rank
     epic_titles = {e.id: e.title for e in all_epics}
-    changes = _status_events(db, [s.id for s in asks])
+    states = AskStates(db, stories, [*asks, *epics])
+    changes = states.times
 
     def age_days(day) -> int | None:
         return (now.date() - day).days if day else None
+
+    def state_fields(a: Story | Epic) -> dict:
+        found = states.of(a)
+        return {
+            "state": found.state,
+            "state_since": as_utc_iso(found.since),
+            "state_detail": found.detail,
+            "idle_days": max(0, (now - found.moved).days),
+            "finished": mine(a) and found.state in _FINISHED,
+        }
 
     rows = []
     for s in asks:
@@ -157,6 +404,7 @@ def _ask_rows(db: Session, stories: list[Story], now: datetime) -> list[dict]:
                 "last_status_change": as_utc_iso(
                     as_utc(max(events.values(), key=as_utc) if events else s.created_at)
                 ),
+                **state_fields(s),
             }
         )
     for e in epics:
@@ -178,6 +426,7 @@ def _ask_rows(db: Session, stories: list[Story], now: datetime) -> list[dict]:
                 "asked_words": e.asked_words,
                 "done_when": e.done_when,
                 "last_status_change": as_utc_iso(as_utc(e.updated_at)),
+                **state_fields(e),
             }
         )
     for row in rows:
@@ -353,6 +602,18 @@ def _train_items(
     return out
 
 
+def _newest_pushes(db: Session, story_ids: list[str]) -> dict[str, dict]:
+    """The newest branch_push event of each story."""
+    if not story_ids:
+        return {}
+    rows = db.exec(
+        select(StoryEvent.story_id, StoryEvent.data)
+        .where(col(StoryEvent.story_id).in_(story_ids), StoryEvent.kind == "branch_push")
+        .order_by(col(StoryEvent.id))
+    ).all()
+    return {story_id: json.loads(data or "{}") for story_id, data in rows}
+
+
 def _review_cycle_stuck_items(
     db: Session, mine: list[Story], by_id: dict[str, Story], my_projects, build_item
 ) -> list[dict]:
@@ -376,7 +637,7 @@ def _review_cycle_stuck_items(
             land_failed = s.status == StoryStatus.HUMAN_REVIEW and (s.error or "").startswith(
                 "land failed:"
             )
-            if s.status != StoryStatus.FAILED and not land_failed:
+            if s.status != StoryStatus.FAILED and not land_failed and not finish.is_parked(s):
                 continue
             detail = _detail_of_failure(s.error)
             out.append(
@@ -492,7 +753,9 @@ def _not_live_items(
             it["repo"] = repo.name
             it["unknown"] = unknown
             it["reason"] = reason
-            it["stories"] = [{"id": s.id, "title": s.title} for _, s in listed]
+            it["stories"] = [
+                {"id": s.id, "title": s.title, "since": as_utc_iso(at)} for at, s in listed
+            ]
             it["unknown_count"] = unknown_count
             it["newest_build"] = (
                 {"tag": newest.tag, "commit_sha": newest.commit_sha} if newest else None
@@ -500,6 +763,121 @@ def _not_live_items(
             it["running_image"] = entry.get("running_image")
             out.append(it)
     return out
+
+
+def _doubtful_fact_items(
+    db: Session, projects: list[Project], my_projects: set[str], build_item
+) -> list[dict]:
+    """One item per project for the doubtful facts and the owner rules whose
+    source changed; general facts (and epic facts without a linked project)
+    form one item without a project."""
+    if db.get_bind().dialect.name != "postgresql":
+        return []
+    c = memory_facts.c
+    query = (
+        sa_select(c.id, c.scope, c.project_id, c.epic_id, c.kind, c.state, c.doc, c.updated_at)
+        .where(c.state.in_(("current", "doubtful")))
+        .order_by(c.updated_at, c.id)
+    )
+    facts = [
+        f
+        for f in db.connection().execute(query)
+        if f.state == "doubtful" or (f.kind == "owner_rule" and f.doc.get("source_note"))
+    ]
+    if not facts:
+        return []
+    links: dict[str, list[str]] = {}
+    for link in db.exec(select(EpicProject)).all():
+        links.setdefault(link.epic_id, []).append(link.project_id)
+    sees_general = any(p.enabled and p.id in my_projects for p in projects)
+    grouped: dict[str | None, list] = {}
+    for f in facts:
+        if f.scope == "project":
+            targets = [f.project_id]
+        else:
+            targets = links.get(f.epic_id) or [None]
+        for pid in targets:
+            if pid in my_projects or (pid is None and sees_general):
+                grouped.setdefault(pid, []).append(f)
+
+    out = []
+    for pid, found in grouped.items():
+        lines = [
+            f"{f.id} {f.doc.get('doubt_reason') or f.doc.get('source_note') or ''}"
+            for f in found[:DOUBTFUL_DETAIL_MAX]
+        ]
+        out.append(
+            build_item(
+                "doubtful_facts",
+                found[0].updated_at,
+                "Confirm, replace or retire",
+                story_id=None,
+                epic_id=None,
+                project_id=pid,
+                title=f"Memory facts to settle: {len(found)}",
+                link="",
+                detail="\n".join(" ".join(line.split()) for line in lines),
+            )
+        )
+    return out
+
+
+def _memory_items(
+    db: Session, stories: list[Story], my_projects: set[str], build_item
+) -> list[dict]:
+    """One item per project for the candidates the memory batch will not take;
+    general ones form one item without a project. A memory error leaves the
+    items out."""
+    engine = db.get_bind()
+    if engine.dialect.name != "postgresql":
+        return []
+    try:
+        model_set = bool(load_settings(engine)["memory_model"])
+        # a savepoint: a failed query must not spoil the rest of the session
+        with db.begin_nested():
+            facts = memory_batch.for_coordinator(db.connection(), model_set)
+            links = db.exec(select(EpicProject)).all()
+        project_of = {s.id: s.project_id for s in stories}
+        groups: dict[str | None, list[dict]] = {}
+        for fact in facts:
+            source = fact["doc"].get("source") or {}
+            story_id = source.get("id") if source.get("type") == "story" else None
+            projects = [fact["project_id"]]
+            if fact["scope"] == "epic":
+                own = project_of.get(story_id)
+                linked = [x.project_id for x in links if x.epic_id == fact["epic_id"]]
+                projects = [own] if own else linked or [None]
+            row = {
+                "id": fact["id"],
+                "kind": fact["kind"],
+                "text": fact["doc"]["text"],
+                "story_id": story_id,
+                "created_at": fact["created_at"],
+            }
+            for project_id in projects:
+                groups.setdefault(project_id, []).append(row)
+        items = []
+        for project_id, rows in groups.items():
+            if project_id is not None and project_id not in my_projects:
+                continue
+            item = build_item(
+                "memory_candidates",
+                min(row["created_at"] for row in rows),
+                "Accept or retire (set_fact_state)",
+                story_id=None,
+                epic_id=None,
+                project_id=project_id,
+                title=f"Memory candidates waiting for acceptance: {len(rows)}",
+                link=None,
+            )
+            item["facts"] = [
+                {k: row[k] for k in ("id", "kind", "text", "story_id")} for row in rows[:20]
+            ]
+            items.append(item)
+        return items
+    except Exception:  # noqa: BLE001 - my_work never breaks on the memory
+        log.exception("memory candidates left out of my_work")
+        return []
 
 
 def build_my_work(db: Session, as_name: str, now: datetime) -> dict:
@@ -630,6 +1008,8 @@ def build_my_work(db: Session, as_name: str, now: datetime) -> dict:
     def entered(s: Story, status: str) -> datetime:
         return events.get(s.id, {}).get(status) or s.created_at
 
+    pushes = _newest_pushes(db, [s.id for s in gates if finish.is_parked(s)])
+
     items: list[dict] = []
     for s in gates:
         stage = "code" if s.id in approved else "spec"
@@ -637,6 +1017,12 @@ def build_my_work(db: Session, as_name: str, now: datetime) -> dict:
             "gate", s, entered(s, StoryStatus.HUMAN_REVIEW), f"Review the {stage}", stage=stage
         )
         lines = coordinator_lines(s.spec) if stage == "spec" and s.kind == StoryKind.CODE else []
+        if finish.is_parked(s):
+            gate["action"] = s.error
+            push = pushes.get(s.id)
+            gate["detail"] = s.error + (
+                f"; push failed: {push.get('error')}" if push and not push.get("ok") else ""
+            )
         gate["coordinator_lines"] = lines
         if lines:
             gate["hint"] = COORDINATOR_HINT
@@ -691,36 +1077,58 @@ def build_my_work(db: Session, as_name: str, now: datetime) -> dict:
     if is_owner:
         items.extend(_epic_items(db, list(epic_by_id.values()), stories, build_item))
 
-    ask_rows = _ask_rows(db, stories, now)
+    ask_rows = _ask_rows(db, stories, now, owner)
     your_asks: list[dict] = []
+    finished_asks: list[dict] = []
     if is_owner:
-        your_asks = [r for r in ask_rows if _is_owner_ask(r, owner)]
-        your_asks.sort(
-            key=lambda r: (
-                r["epic_rank"] is None,
-                r["epic_rank"] or 0,
-                r["asked_at"] or "9999",
-            )
+        owned = [r for r in ask_rows if _is_owner_ask(r, owner)]
+        your_asks = sorted(
+            (r for r in owned if not r["finished"]),
+            key=lambda r: (r["asked_at"] is None, r["asked_at"] or ""),
         )
+        finished_asks = sorted(
+            (r for r in owned if r["finished"]),
+            key=lambda r: datetime.fromisoformat(r["state_since"]),
+            reverse=True,
+        )[:FINISHED_MAX]
     for row in ask_rows if is_coord else []:
         projects_of = [row["project_id"]] if row["kind"] == "story" else row["project_ids"]
-        if not row["stale"] or not my_projects.intersection(projects_of):
+        overdue = _is_owner_ask(row, owner) and row["idle_days"] > OVERDUE_IDLE_DAYS
+        if row["finished"] or not (row["stale"] or overdue):
+            continue
+        if not my_projects.intersection(projects_of):
             continue
         is_story = row["kind"] == "story"
-        items.append(
-            build_item(
-                "stale_ask",
-                datetime.fromisoformat(row["last_status_change"]),
-                f"Ask by {row['asked_by']} has not moved: {row['done_when'] or '-'}",
-                story_id=row["id"] if is_story else None,
-                epic_id=row["epic_id"],
-                project_id=row["project_id"],
-                title=row["title"],
-                link=f"/board?story={row['id']}" if is_story else f"/board?epic={row['id']}",
-                stale=True,
-                detail=row["asked_words"],
-            )
+        idle = f" for {row['idle_days']} days" if overdue else ""
+        it = build_item(
+            "stale_ask",
+            datetime.fromisoformat(row["last_status_change"]),
+            f"Ask by {row['asked_by']} has not moved{idle}: {row['done_when'] or '-'}",
+            story_id=row["id"] if is_story else None,
+            epic_id=row["epic_id"],
+            project_id=row["project_id"],
+            title=row["title"],
+            link=f"/board?story={row['id']}" if is_story else f"/board?epic={row['id']}",
+            stale=True,
+            detail=row["asked_words"],
         )
+        if overdue:
+            it["overdue"] = True
+        items.append(it)
+
+    for s in mine if is_coord else []:
+        if (
+            s.live_when_state in ("shadow", "off")
+            and s.live_when_by is not None
+            and s.live_when_by < now.date()
+            and s.status != StoryStatus.SUPERSEDED
+            and s.ask_dropped_at is None
+        ):
+            since = datetime.combine(s.live_when_by, time.min, tzinfo=UTC)
+            action = f"Decide: still {s.live_when_state}, due {s.live_when_by}: {s.live_when}"
+            it = item("live_decision", s, since, action, detail=s.live_when)
+            it["overdue"] = True
+            items.append(it)
 
     queued = [s for s in mine if s.status == StoryStatus.QUEUED] if is_coord else []
     reasons = story_refs.ref_wait_reasons(db, queued) if queued else {}
@@ -742,6 +1150,9 @@ def build_my_work(db: Session, as_name: str, now: datetime) -> dict:
             )
         )
 
+    if is_coord:
+        items.extend(_doubtful_fact_items(db, projects, my_projects, build_item))
+
     me = as_name.strip().casefold()
     for s in stories:
         if s.kind != StoryKind.TASK or s.status != StoryStatus.BACKLOG:
@@ -755,8 +1166,17 @@ def build_my_work(db: Session, as_name: str, now: datetime) -> dict:
             it["overdue"] = s.due is not None and s.due < now.date()
             items.append(it)
 
+    if is_coord:
+        items.extend(_memory_items(db, stories, my_projects, build_item))
+
     task_ids = {s.id for s in stories if s.kind == StoryKind.TASK}
-    items = [i for i in items if i["kind"] == "coordinator_task" or i["story_id"] not in task_ids]
+    items = [
+        i
+        for i in items
+        if i["kind"] in ("coordinator_task", "live_decision")
+        or i.get("overdue")
+        or i["story_id"] not in task_ids
+    ]
 
     seen: set[tuple] = set()
     unique = []
@@ -764,6 +1184,8 @@ def build_my_work(db: Session, as_name: str, now: datetime) -> dict:
         key = (
             (it["kind"], it["project_id"], it["repo"])
             if it["kind"] == "not_live"
+            else (it["kind"], it["project_id"])
+            if it["kind"] in ("doubtful_facts", "memory_candidates")
             else (it["kind"], it["story_id"] or it["epic_id"] or it["batch_id"])
         )
         if key not in seen:
@@ -781,4 +1203,5 @@ def build_my_work(db: Session, as_name: str, now: datetime) -> dict:
         "generated_at": as_utc_iso(now),
         "items": unique,
         "your_asks": your_asks,
+        "finished_asks": finished_asks,
     }

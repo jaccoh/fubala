@@ -7,6 +7,7 @@ import { parseLocation } from "@/url";
 import type {
   AppSettings,
   Epic,
+  MergedFilter,
   ModelsResponse,
   Project,
   ProjectForge,
@@ -149,6 +150,8 @@ interface FubalaState {
   epicFilter: string | null;
   projectFilter: string | null;
   setProjectFilter: (id: string | null) => void;
+  mergedFilter: MergedFilter | null;
+  setMergedFilter: (value: MergedFilter | null) => void;
 
   /** ID of the story whose toast is currently showing (null = no toast) */
   pendingToastId: string | null;
@@ -184,7 +187,7 @@ interface FubalaState {
     gate_code?: StoryGate;
     priority?: "normal" | "urgent";
   }) => Promise<void>;
-  deleteStory: (id: string) => Promise<void>;
+  deleteStory: (id: string, reason?: string) => Promise<void>;
   storyAction: (
     id: string,
     action: "queue" | "unqueue" | "approve" | "reject" | "discard",
@@ -204,7 +207,7 @@ interface FubalaState {
   /** Re-arm the landing poller for a failed push+PR story (retry to `landing`). */
   retryLanding: (id: string, by: string) => Promise<void>;
   /** Retry a failed story from the current target tip (fresh branch, PR closed). */
-  retryFresh: (id: string, by: string) => Promise<void>;
+  retryFresh: (id: string, by: string, reason: string) => Promise<void>;
   connectBoard: () => void;
   /** Dismiss the current toast (if any) */
   dismissToast: () => void;
@@ -294,6 +297,7 @@ interface FubalaState {
       train_max?: number;
       brief_token_budget?: number;
       brief_in_spec_prompt?: boolean;
+      memory_in_prompts?: boolean;
       code_graph_enabled?: boolean;
       pr_api_base?: string;
     pr_web_base?: string;
@@ -373,6 +377,7 @@ export const useStore = create<FubalaState>()((set, get) => ({
   epics: [],
   epicFilter: null,
   projectFilter: null,
+  mergedFilter: null,
   pendingToastId: null,
   schedulerStalledSince: null,
   authRequired: false,
@@ -429,11 +434,12 @@ export const useStore = create<FubalaState>()((set, get) => ({
   },
 
   applyLocation: async (loc) => {
-    const { view, story, project, epic } = parseLocation(loc.pathname, loc.search);
+    const { view, story, project, epic, merged } = parseLocation(loc.pathname, loc.search);
     set({
       view,
       projectFilter: project ?? null,
       epicFilter: epic ?? null,
+      mergedFilter: merged ?? null,
     });
     // Only restore a story we actually know about — a stale `?story=` (deleted
     // elsewhere, wrong board) is ignored rather than opening an empty panel.
@@ -478,8 +484,8 @@ export const useStore = create<FubalaState>()((set, get) => ({
     set({ stories: upsertStory(get().stories, story), view: "board" });
   },
 
-  deleteStory: async (id) => {
-    await api.deleteStory(id);
+  deleteStory: async (id, reason) => {
+    await api.deleteStory(id, reason);
     set({
       stories: get().stories.filter((s) => s.id !== id),
       ...(get().openStoryId === id ? { openStoryId: null, storyDetail: null } : {}),
@@ -565,8 +571,8 @@ export const useStore = create<FubalaState>()((set, get) => ({
     }
   },
 
-  retryFresh: async (id, by) => {
-    const story = await api.retryFresh(id, by);
+  retryFresh: async (id, by, reason) => {
+    const story = await api.retryFresh(id, by, reason);
     set({ stories: upsertStory(get().stories, story) });
     if (get().openStoryId === id) {
       try {
@@ -782,6 +788,7 @@ export const useStore = create<FubalaState>()((set, get) => ({
 
   setEpicFilter: (epicId) => set({ epicFilter: epicId }),
   setProjectFilter: (id) => set({ projectFilter: id }),
+  setMergedFilter: (value) => set({ mergedFilter: value }),
 
   createEpic: async (title, projectId, targetBranch) => {
     try {

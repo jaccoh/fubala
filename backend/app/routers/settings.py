@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from .. import retention
 from ..pods import parse_cpu_millicores, parse_memory_bytes
+from ..providers.claude_code import is_cli_provider
 from ..registry import UnknownModelError
 from ..settings_store import (
     DEFAULTS,
@@ -98,6 +99,10 @@ class AppSettingsOut(BaseModel):
     retention_headless_days: int
     retention_cache_limit_gib: float
     retention_db_backup_days: int
+    memory_capture_backfill_days: int
+    memory_model: str
+    memory_weekly_token_cap: int
+    memory_batch_runs_per_day: int
     spec_max_output_tokens: int | None
     # last 4 chars of the API token; None when no token is configured.
     # The full token is returned exactly once, by POST /auth/token.
@@ -272,6 +277,28 @@ class AppSettingsUpdate(BaseModel):
         default=None, ge=1, le=365, description="days a .bak-* db copy is kept"
     )
     spec_max_output_tokens: int | None = Field(default=None, ge=256, le=131072)
+    memory_capture_backfill_days: int | None = Field(
+        default=None,
+        ge=0,
+        le=365,
+        description="memory capture: read events this many days back, once (raise to apply)",
+    )
+    memory_model: str | None = Field(
+        default=None,
+        description="provider/model of the memory batch, flat-rate CLI providers only; empty = off",
+    )
+    memory_weekly_token_cap: int | None = Field(
+        default=None,
+        ge=0,
+        le=10_000_000,
+        description="tokens per week after which the memory batch stops",
+    )
+    memory_batch_runs_per_day: int | None = Field(
+        default=None,
+        ge=1,
+        le=24,
+        description="memory batch runs per day, evenly spaced from 02:00 UTC",
+    )
 
 
 def _settings_out(engine, data: dict) -> AppSettingsOut:
@@ -306,6 +333,13 @@ def patch_settings(payload: AppSettingsUpdate, request: Request) -> AppSettingsO
                 raise HTTPException(
                     status_code=400, detail=f"{key}: unknown model: {value}"
                 ) from None
+    if wanted := (updates.get("memory_model") or "").strip():
+        try:
+            resolved = request.app.state.registry.resolve(wanted)
+        except UnknownModelError:
+            raise HTTPException(400, f"memory_model: unknown model: {wanted}") from None
+        if not is_cli_provider(resolved.provider):
+            raise HTTPException(400, f"memory_model: not a flat-rate CLI provider: {wanted}")
     # explicit null clears an override back to default
     updates = {
         k: (
@@ -351,9 +385,15 @@ def patch_settings(payload: AppSettingsUpdate, request: Request) -> AppSettingsO
         "retention_headless_days",
         "retention_cache_limit_gib",
         "retention_db_backup_days",
+        "memory_capture_backfill_days",
+        "memory_model",
+        "memory_weekly_token_cap",
+        "memory_batch_runs_per_day",
     ):
         if key in updates and updates[key] is None:
             updates[key] = DEFAULTS[key]
+    if "memory_model" in updates:
+        updates["memory_model"] = updates["memory_model"].strip()
     if "worker_image" in updates:
         updates["worker_image"] = (updates["worker_image"] or "").strip()
     for key in (*PHASE_MODEL_KEYS, *PHASE_EFFORT_KEYS):

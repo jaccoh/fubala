@@ -34,8 +34,16 @@ from ..models import (
     effective_active_limit,
     utcnow,
 )
+from ..my_work import may_drop_ask, unfinished_owner_ask
 from ..runner import record_event
-from ..schemas import AskFulfil, StoryCreate, apply_ask_fields, as_utc_iso, one_line_or_400
+from ..schemas import (
+    AskFulfil,
+    DropAsk,
+    StoryCreate,
+    apply_ask_fields,
+    as_utc_iso,
+    one_line_or_400,
+)
 from ..settings_store import load_settings
 from ..target_branch import epic_has_started_story, validate_target_branch
 from .stories import (
@@ -149,6 +157,8 @@ def epic_out(db: Session, epic: Epic) -> dict:
         "done_when": epic.done_when,
         "fulfilled_at": as_utc_iso(epic.fulfilled_at) if epic.fulfilled_at else None,
         "fulfilled_note": epic.fulfilled_note,
+        "ask_dropped_at": as_utc_iso(epic.ask_dropped_at) if epic.ask_dropped_at else None,
+        "ask_dropped_reason": epic.ask_dropped_reason,
         "state": epic.state,
         "is_maintenance": epic.is_maintenance,
         "projects": [
@@ -700,7 +710,7 @@ async def abandon_epic(epic_id: str, request: Request) -> dict:
         if status_ not in _INFLIGHT:
             if status_ == StoryStatus.QUEUED:
                 await anyio.to_thread.run_sync(cancel_superseded_pickup, runner, sid)
-            await anyio.to_thread.run_sync(discard_superseded_worktree, root, sid)
+            await anyio.to_thread.run_sync(discard_superseded_worktree, engine, root, sid)
 
     def retire_all() -> None:
         for info in projects:
@@ -899,6 +909,8 @@ def fulfil_epic_ask(epic_id: str, payload: AskFulfil, request: Request) -> dict:
         note = one_line_or_400("note", payload.note, 300)
         if not epic.asked_by:
             raise HTTPException(status_code=400, detail="epic has no ask (asked_by is empty)")
+        if state := unfinished_owner_ask(db, epic):
+            raise HTTPException(status_code=409, detail=f"ask is not live: state is {state}")
         if epic.fulfilled_at is not None:
             raise HTTPException(status_code=409, detail="ask is already fulfilled")
         epic.fulfilled_at = utcnow()
@@ -906,6 +918,33 @@ def fulfil_epic_ask(epic_id: str, payload: AskFulfil, request: Request) -> dict:
         epic.updated_at = utcnow()
         db.add(epic)
         _log(db, epic.id, "updated", {"ask": "fulfilled", "note": note}, request)
+        db.flush()
+        return epic_out(db, epic)
+
+
+@router.post("/{epic_id}/drop_ask")
+def drop_epic_ask(epic_id: str, payload: DropAsk, request: Request) -> dict:
+    with session_scope(request.app.state.engine) as db:
+        epic = db.get(Epic, epic_id)
+        if epic is None:
+            raise HTTPException(status_code=404, detail="epic not found")
+        reason = one_line_or_400("reason", payload.reason, 300)
+        if not epic.asked_by:
+            raise HTTPException(status_code=400, detail="epic has no ask (asked_by is empty)")
+        linked = db.exec(
+            select(EpicProject.project_id).where(EpicProject.epic_id == epic.id)
+        ).all()
+        if not may_drop_ask(db, payload.by, linked):
+            raise HTTPException(
+                status_code=403,
+                detail="only a linked project's coordinator or the owner can drop an ask",
+            )
+        epic.ask_dropped_at = utcnow()
+        epic.ask_dropped_reason = reason
+        epic.updated_at = utcnow()
+        db.add(epic)
+        _log(db, epic.id, "updated", {"ask": "dropped", "reason": reason, "by": payload.by},
+             request)
         db.flush()
         return epic_out(db, epic)
 

@@ -62,6 +62,16 @@ describe("MyWorkView", () => {
     expect(html).toContain("Which db?");
   });
 
+  it("shows the label and the sentences of doubtful facts", () => {
+    const html = render(
+      resp("coordinator", [
+        item({ kind: "doubtful_facts", link: "", detail: "m-1 Story ab was superseded." }),
+      ]),
+    );
+    expect(html).toContain("Doubtful facts");
+    expect(html).toContain("m-1 Story ab was superseded.");
+  });
+
   it("renders an unknown kind generically", () => {
     const html = render(resp("owner", [item({ kind: "future_kind", title: "T9", action: "do it" })]));
     expect(html).toContain("future_kind");
@@ -69,8 +79,40 @@ describe("MyWorkView", () => {
     expect(html).toContain("do it");
   });
 
+  it("lists memory candidates with a link to their source story", () => {
+    const facts = [
+      { id: "m-1", kind: "lesson", text: "Stream exports", story_id: "s9" },
+      { id: "m-2", kind: "fact", text: "No source", story_id: null },
+    ];
+    const html = render(resp("coordinator", [item({ kind: "memory_candidates", facts })]));
+    expect(html).toContain("Stream exports");
+    expect(html).toContain("No source");
+    expect(html.match(/source story/g)).toHaveLength(1);
+    expect(html).toContain("/board?story=s9");
+  });
+
   it("shows Nothing waits for no items", () => {
     expect(render(resp("owner", []))).toContain("Nothing waits");
+  });
+
+  it("shows your asks and finished asks also without items", () => {
+    const ask = {
+      kind: "story" as const,
+      id: "s1",
+      title: "Shadow ask",
+      state: "shadow" as const,
+      state_since: "2026-01-01T00:00:00Z",
+      state_detail: "in production, still in shadow since 2026-01-01",
+      idle_days: 9,
+    };
+    const html = render({
+      ...resp("owner", []),
+      your_asks: [ask],
+      finished_asks: [{ ...ask, id: "s2", title: "Done ask", state: "live", state_detail: null }],
+    });
+    expect(html).toContain("still in shadow since 2026-01-01");
+    expect(html).toContain("idle 9d");
+    expect(html.indexOf("Finished asks")).toBeLessThan(html.indexOf("Done ask"));
   });
 
   it("shows the error message", () => {

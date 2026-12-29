@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 from sqlmodel import Session, SQLModel, create_engine
@@ -121,6 +121,8 @@ def test_older_running_commit_lists_past_grace_only(world):
     _run(s, p)
     items = {i["repo"]: i for i in _items(s)}
     assert [x["id"] for x in items["app"]["stories"]] == ["late"]
+    since = datetime.fromisoformat(items["app"]["stories"][0]["since"])
+    assert timedelta(hours=29) < utcnow() - since < timedelta(hours=31)
     assert items["app"]["unknown"] is False
     assert items["app"]["newest_build"]["tag"] == "T1"
     assert items["app"]["running_image"] == "reg/app:T1"

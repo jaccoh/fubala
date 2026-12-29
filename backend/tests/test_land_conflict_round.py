@@ -199,6 +199,22 @@ def test_text_conflict_one_coder_round_with_both_sides_relands(
     assert (env.wt / "a.txt").read_text() == "ONE and uno\ntwo\nthree\n"
 
 
+def test_resolved_conflict_merge_is_pushed(tmp_path, monkeypatch, land_calls):
+    env = Env(tmp_path)
+    bare = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+    git(env.repo, "remote", "add", "origin", str(bare))
+    env.main_commit("a.txt", "uno\ntwo\nthree\n")
+    stub_coder(monkeypatch, env, {"a.txt": "ONE and uno\ntwo\nthree\n"}, [])
+    assert env.conflict(["a.txt"])
+
+    env.run()
+
+    head = git(env.wt, "rev-parse", "HEAD").strip()
+    ref = f"refs/heads/fubala-wip/{env.sid}"
+    assert git(bare, "for-each-ref", "--format=%(objectname)", ref).strip() == head
+
+
 @pytest.mark.parametrize("when", ["before", "during"])
 def test_round_without_an_approval_parks_and_lands_nothing(
     tmp_path, monkeypatch, land_calls, when

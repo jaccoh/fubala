@@ -722,3 +722,42 @@ def test_refused_connection_does_not_leak_the_token(case, server, caplog):
             op()
         _assert_clean(str(exc.value))
     _assert_clean(caplog.text)
+
+
+# ---- workflow run lookup ---------------------------------------------------
+
+RUN_LOOKUPS = [
+    pytest.param(pr.workflow_run, "/api/v1/repos/o/r/actions/runs/7507", id="gitea"),
+    pytest.param(GitHubForge().workflow_run, "/repos/o/r/actions/runs/7507", id="github"),
+]
+
+
+@pytest.mark.parametrize("lookup, path", RUN_LOOKUPS)
+def test_workflow_run_url_404_and_500(server, lookup, path):
+    server.routes = [("GET", f"^{path}$", lambda req: (200, {"head_sha": HEAD_SHA}))]
+    assert lookup(server.origin, "o/r", TOKEN, 7507)["head_sha"] == HEAD_SHA
+    assert [r.path for r in server.requests] == [path]
+    server.fixed_status = 404
+    assert lookup(server.origin, "o/r", TOKEN, 7507) is None
+    server.fixed_status = 500
+    with pytest.raises(pr.PullRequestError):
+        lookup(server.origin, "o/r", TOKEN, 7507)
+
+
+@pytest.mark.parametrize(
+    "lookup, payload, started_at",
+    [
+        (pr.workflow_run, {"started_at": "s"}, "s"),
+        (GitHubForge().workflow_run, {"run_started_at": "r", "created_at": "c"}, "r"),
+        (GitHubForge().workflow_run, {"created_at": "c"}, "c"),
+    ],
+)
+def test_workflow_run_start_time(server, lookup, payload, started_at):
+    server.routes = [("GET", "/actions/runs/7507$", lambda req: (200, payload))]
+    assert lookup(server.origin, "o/r", TOKEN, 7507)["started_at"] == started_at
+
+
+def test_workflow_run_pull_number_from_the_path(server):
+    payload = {"path": "test.yaml@refs/pull/1350/head"}
+    server.routes = [("GET", "/actions/runs/7507$", lambda req: (200, payload))]
+    assert pr.workflow_run(server.origin, "o/r", TOKEN, 7507)["pull"] == 1350

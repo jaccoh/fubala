@@ -456,3 +456,10 @@ def test_agent_may_not_lower_min_percent(client, tmp_path, monkeypatch):
     assert patch({"enabled": False}).status_code == 403
     assert patch({"min_percent": 90}).status_code == 200
     assert read_methods(client, url)["diff_coverage"] == {"enabled": True, "min_percent": 90}
+
+
+def test_the_coverage_run_drops_the_xdist_flags():
+    _, wrapped, _ = review_evidence.coverage_commands(
+        "uv run pytest -q -n auto --maxprocesses=4 tests/test_pay.py"
+    )
+    assert wrapped.endswith("-m pytest -q tests/test_pay.py")

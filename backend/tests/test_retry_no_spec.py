@@ -97,6 +97,7 @@ def test_execute_story_without_spec_fails_once(tmp_path):
             return story.status, story.error, _status_moves(runner, sid)
 
     status, error, moves = asyncio.run(scenario())
-    assert status == StoryStatus.FAILED
-    assert "no spec" in error
-    assert moves == [(StoryStatus.EXECUTING, StoryStatus.FAILED)], moves
+    # git cannot tell what "fubala/b" holds: parked, not failed
+    assert status == StoryStatus.HUMAN_REVIEW
+    assert error.startswith("failed with unmerged work: ") and "no spec" in error
+    assert moves == [(StoryStatus.EXECUTING, StoryStatus.HUMAN_REVIEW)], moves

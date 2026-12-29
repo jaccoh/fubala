@@ -4,6 +4,8 @@ the basis of its verdict."""
 
 from __future__ import annotations
 
+import pytest
+
 from app import review_evidence
 from app.review_evidence import Ledger, Mutation, MutationRun, SessionFlags, TestRun
 
@@ -106,3 +108,49 @@ def test_render_section_without_basis_is_unchanged():
     assert "Basis:" not in plain and plain.startswith("## Review evidence\n\n- Changed tests")
     with_basis = review_evidence.render_section(ledger, None, "approved: x")
     assert with_basis.replace("Basis: approved: x\n\n", "", 1) == plain
+
+
+@pytest.mark.parametrize(
+    ("rc", "status"),
+    [
+        (0, "survived"), (1, "killed"), (2, "not run"), (3, "not run"),
+        (4, "not run"), (5, "not run"), (124, "timeout"), (125, "not run"),
+    ],
+)  # fmt: skip
+def test_mutation_status_per_exit_code(rc, status):
+    assert review_evidence.mutation_status(rc) == status
+
+
+@pytest.mark.parametrize(
+    ("rc", "reason"),
+    [
+        (2, "interrupted or collection error"),
+        (3, "internal error"),
+        (4, "usage error, such as a missing test path"),
+        (5, "no tests collected"),
+        (125, "exit code 125 is not a test failure"),
+    ],
+)
+def test_a_mutation_that_did_not_run_never_carries_an_approval(rc, reason):
+    ledger = _ledger(test_run=TestRun("t", 0, ["t"]), mutations=[_mut("not run", rc)])
+    decision, cause = review_evidence.decide("approved", ledger, FLAGS)
+    assert (decision, cause) == ("incomplete", f"no mutation ran: {reason}")
+    assert f"**not run** ({reason}) (rc {rc})" in _section(ledger, decision, cause)
+
+
+def test_one_not_run_next_to_one_killed():
+    mutations = [_mut("killed"), _mut("not run", 4)]
+    ledger = _ledger(mutations=mutations)
+    decision, cause = review_evidence.decide("approved", ledger, FLAGS)
+    assert (decision, cause) == ("incomplete", "approved without a completed changed-test run")
+    ledger = _ledger(test_run=TestRun("t", 0, ["t"]), mutations=mutations)
+    assert review_evidence.decide("approved", ledger, FLAGS) == ("approved", None)
+    basis = review_evidence.verdict_basis("approved", None, ledger)
+    assert basis.endswith("1 of 2 mutations killed")
+
+
+def test_a_timeout_renders_as_not_run():
+    ledger = _ledger(mutations=[_mut("timeout", 124)], mutation_timeout_s=10.0)
+    assert "**not run** (timeout - budget too small (10s per run)) (rc 124)" in (
+        review_evidence.render_section(ledger)
+    )

@@ -396,6 +396,9 @@ def test_merged_pr_without_the_approved_files_parks(world, site, monkeypatch):
     monkeypatch.setattr(
         runner.unblock, "resume_blocked_dependents", lambda *a, **k: resumed.append(1) or []
     )
+    story.approved_sha = foreign_sha(world)  # real, not on main: a proven no
+    db.add(story)
+    db.commit()
     sha = _merged_main_commit(world)
     _approved(db, story, ["story.txt"])
     _poll(db, story, _MergedForge(sha), monkeypatch, 1)
@@ -465,6 +468,9 @@ def test_earlier_merge_of_the_branch_carries_the_approved_file(
 
 def test_gate_polls_after_a_mismatch_add_nothing(world, site, monkeypatch):
     db, story = site
+    story.approved_sha = foreign_sha(world)  # real, not on main: a proven no
+    db.add(story)
+    db.commit()
     sha = _merged_main_commit(world)
     _approved(db, story, ["story.txt"])
     fg = _MergedForge(sha)

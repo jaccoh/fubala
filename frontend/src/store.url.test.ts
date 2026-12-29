@@ -222,6 +222,20 @@ describe("parseLocation / buildUrl (pure)", () => {
       epic: "e1",
     });
   });
+
+  it("round-trips the merge filter and drops an unknown one", () => {
+    const built = buildUrl("board", null, null, null, "unmerged");
+    expect(built).toBe("/board?merged=unmerged");
+    expect(parseLocation("/board", "?merged=unmerged").merged).toBe("unmerged");
+    expect(parseLocation("/board", "?merged=maybe")).toEqual({ view: "board" });
+  });
+
+  it("restores the merge filter into the store", async () => {
+    await useStore.getState().applyLocation({ pathname: "/board", search: "?merged=discarded" });
+    expect(useStore.getState().mergedFilter).toBe("discarded");
+    await useStore.getState().applyLocation({ pathname: "/board", search: "" });
+    expect(useStore.getState().mergedFilter).toBeNull();
+  });
 });
 
 describe("applyLocation", () => {

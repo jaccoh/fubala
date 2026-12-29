@@ -125,6 +125,15 @@ def test_stage_errors_name_the_ref(world):
 
 
 
+def test_non_text_file_ref_is_refused(world):
+    client, _, roots = world
+    (roots["ems"] / "docs" / "latin1.md").write_bytes(b"caf\xe9\n")
+    subprocess.run(["git", "add", "docs/latin1.md"], cwd=roots["ems"], check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "latin1"], cwd=roots["ems"], check=True)
+    with pytest.raises(refs.RefError, match="not a text file"):
+        refs.stage(client.app.state.engine, "r", ["ems:docs/latin1.md"])
+
+
 def test_cli_argv_carries_add_dir(tmp_path):
     argv = headless.child_argv(
         "p", headless.HeadlessConfig(base_url=None, api_key="k", model="m", add_dirs=("/r",))

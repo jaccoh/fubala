@@ -8,6 +8,7 @@ export interface UrlSyncStore {
     openStoryId: string | null;
     projectFilter: string | null;
     epicFilter: string | null;
+    mergedFilter?: string | null;
     applyLocation: (loc: { pathname: string; search: string }) => Promise<void>;
   };
   subscribe: (listener: () => void) => () => void;
@@ -46,8 +47,8 @@ export function installUrlSync(store: UrlSyncStore, win: UrlSyncWindow): () => v
   };
 
   const urlFor = () => {
-    const { view: v, openStoryId, projectFilter, epicFilter } = store.getState();
-    return { v, url: buildUrl(v as never, openStoryId, projectFilter, epicFilter) };
+    const { view: v, openStoryId, projectFilter, epicFilter, mergedFilter } = store.getState();
+    return { v, url: buildUrl(v as never, openStoryId, projectFilter, epicFilter, mergedFilter) };
   };
 
   // Install-time baseline: state was just restored from the URL, so these

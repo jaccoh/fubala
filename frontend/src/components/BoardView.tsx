@@ -17,11 +17,13 @@ import {
   isCollapsedLane,
 } from "@/components/boardColumns";
 import { useStore } from "@/store";
-import type { Epic, Project, ProviderLimit, Story } from "@/types";
+import { MERGED_FILTERS } from "@/types";
+import type { Epic, MergedFilter, Project, ProviderLimit, Story } from "@/types";
 
 import { BudgetBadge } from "@/components/BudgetMeters";
 import { RunningToolBadge } from "@/components/RunningTool";
 import { LiveBadge, effectiveLiveState } from "@/components/LiveBadge";
+import { MergedBadge } from "@/components/MergedBadge";
 import { SlotChip } from "@/components/story/LiveStrip";
 import { timeAgo } from "@/utils/timeAgo";
 import { parseServerTime } from "@/utils/parseServerTime";
@@ -295,7 +297,8 @@ export function StoryCard({
             {story.queue_position}
           </p>
         )}
-      {(story.status === "failed" || story.status === "blocked") && story.error && (
+      <MergedBadge story={story} truncate />
+      {["failed", "blocked", "human_review"].includes(story.status) && story.error && (
         <p
           className={`mt-2 truncate text-[11px] ${
             story.status === "blocked" ? "text-amber-400" : "text-red-400"
@@ -303,6 +306,11 @@ export function StoryCard({
           title={story.error}
         >
           {story.error}
+        </p>
+      )}
+      {story.status === "landing" && story.land_wait && (
+        <p className="mt-2 truncate text-[11px] text-amber-400" title={story.land_wait}>
+          {story.land_wait}
         </p>
       )}
       {story.status === "waiting" && story.wait_until && (
@@ -355,6 +363,27 @@ export function matchesEpicFilter(story: Pick<Story, "epic_id">, filter: string 
   if (!filter) return true;
   if (filter === NO_EPIC) return !story.epic_id;
   return story.epic_id === filter;
+}
+
+const MERGED_FILTER_LABELS: Record<MergedFilter, string> = {
+  unmerged: "not merged or not checked",
+  yes: "merged",
+  no: "not merged",
+  discarded: "discarded",
+  no_code: "no code",
+  not_checked: "not checked",
+};
+
+export function matchesMergedFilter(
+  story: Pick<Story, "merged_state">,
+  filter: MergedFilter | null,
+): boolean {
+  if (!filter) return true;
+  const state = story.merged_state;
+  if (filter === "unmerged") {
+    return state === "no" || state === "discarded" || state === "not_checked";
+  }
+  return state === filter;
 }
 
 /** Abandon deletes the remote branch: ask first, and call nothing when cancelled. */
@@ -498,6 +527,8 @@ export function BoardView() {
   const epicFilter = useStore((s) => s.epicFilter);
   const setEpicFilter = useStore((s) => s.setEpicFilter);
   const projectFilter = useStore((s) => s.projectFilter);
+  const mergedFilter = useStore((s) => s.mergedFilter);
+  const setMergedFilter = useStore((s) => s.setMergedFilter);
   const setProjectFilter = useStore((s) => s.setProjectFilter);
   const pendingToastId = useStore((s) => s.pendingToastId);
   const openStory = useStore((s) => s.openStory);
@@ -525,6 +556,7 @@ export function BoardView() {
   const visible = stories.filter(
     (s) =>
       matchesEpicFilter(s, epicFilter) &&
+      matchesMergedFilter(s, mergedFilter) &&
       (!projectFilter || s.project_id === projectFilter),
   );
   const noEpicCount = stories.filter(
@@ -575,6 +607,21 @@ export function BoardView() {
               <option key={e.id} value={e.id}>
                 ◆ {e.title} ({e.done_count}/{e.story_count}
                 {e.waiting_count > 0 ? `, ${e.waiting_count} waiting` : ""})
+              </option>
+            ))}
+          </select>
+          <select
+            value={mergedFilter ?? ""}
+            onChange={(e) =>
+              setMergedFilter(MERGED_FILTERS.find((m) => m === e.target.value) ?? null)
+            }
+            className="rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-300 outline-none focus:border-zinc-500"
+            title="Filter by merged code"
+          >
+            <option value="">merged: all</option>
+            {MERGED_FILTERS.map((m) => (
+              <option key={m} value={m}>
+                {MERGED_FILTER_LABELS[m]}
               </option>
             ))}
           </select>

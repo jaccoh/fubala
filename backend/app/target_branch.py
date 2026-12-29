@@ -9,6 +9,7 @@ import subprocess
 from sqlmodel import Session, select
 
 from .models import Epic, EpicProject, Project, Repo, Story
+from .workspaces import git_env
 
 TARGET_BRANCH_RE = re.compile(r"^proto/[a-z0-9][a-z0-9._/-]*$")
 
@@ -39,6 +40,7 @@ def validate_target_branch(db: Session, name: str, epic_id: str | None) -> str:
         ["git", "check-ref-format", f"refs/heads/{name}"],
         capture_output=True,
         check=False,
+        env=git_env(),
     )
     if check.returncode != 0:
         raise ValueError(f"target_branch is not a valid git ref name: {name}")

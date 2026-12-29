@@ -102,7 +102,7 @@ def _git_argv(repo: Repo, args: list[str]) -> list[str]:
 
 
 def _git(repo: Repo, args: list[str], *, auth: bool = False, cwd: Path | None = None) -> str:
-    env = dict(scrub_child_env(dict(os.environ)) or {})
+    env = dict(scrub_child_env(dict(os.environ), git=True) or {})
     env["GIT_TERMINAL_PROMPT"] = "0"
     with credential_env(repo) if auth else contextlib.nullcontext(({}, [])) as (overlay, secrets):
         env.update(overlay)

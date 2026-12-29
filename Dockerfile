@@ -67,6 +67,7 @@ COPY backend/app ./app
 COPY backend/prompts ./prompts
 COPY docs/mcp-instructions.md /app/docs/mcp-instructions.md
 COPY docs/README.md docs/process-guard-rails.md /app/docs/
+COPY docs/examples /app/docs/examples
 COPY backend/tools ./tools
 COPY backend/tests ./tests
 # The CI guard tests (test_ci_timeout_dump.py) read the workflow at

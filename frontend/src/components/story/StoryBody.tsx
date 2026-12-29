@@ -74,7 +74,7 @@ export function StoryBody({
 
   return (
     <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-5 py-4">
-      {live.status === "failed" && live.error && (
+      {(live.status === "failed" || live.status === "human_review") && live.error && (
         <div className="rounded-lg border border-red-900/60 bg-red-950/40 p-3 text-xs text-red-300">
           {live.error}
         </div>

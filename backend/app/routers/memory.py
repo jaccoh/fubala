@@ -6,18 +6,21 @@ from datetime import UTC, datetime
 from datetime import date as date_
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, StringConstraints
-from sqlmodel import Session
+from sqlmodel import Session, select
 
-from .. import memory
+from .. import memory, memory_batch, memory_export, memory_pack, memory_sources
 from ..auth import caller_role
+from ..db import session_scope
 from ..guardrails import secret_pattern_name
-from ..memory_models import memory_facts
-from ..models import Epic
+from ..memory_models import memory_facts, memory_texts
+from ..models import Epic, Project, Story, utcnow
+from ..my_work import build_my_work
+from ..settings_store import load_settings
 from .stories import _resolve_project_ref
 
 NEEDS_POSTGRES = "Memory needs Postgres; this Fubala runs on SQLite."
@@ -83,6 +86,7 @@ class Source(BaseModel):
     id: str | None = None
     quote: str | None = None
     date: date_ | None = None
+    value: str | int | float | bool | None = None  # the setting's value when recorded
 
 
 class FactIn(BaseModel):
@@ -119,11 +123,17 @@ class SearchIn(BaseModel):
     epic: str | None = None
     kinds: list[Kind] | None = None
     since: datetime | None = None
-    limit: int = Field(default=20, ge=1, le=50)
+    limit: int = Field(default=10, ge=1, le=50)
+    sources: Literal["facts", "texts"] | None = None
 
 
 @router.post("/facts", status_code=201)
 def remember_fact(payload: FactIn, request: Request, response: Response) -> dict:
+    source = payload.source
+    if source.type == "setting" and (
+        source.id not in memory_sources.SETTING_KEYS or source.value is None
+    ):
+        raise HTTPException(422, "a setting source needs an allowed setting key as id and a value")
     with memory.transaction(request.app.state.engine) as conn:
         project_id = epic_id = None
         with Session(bind=conn) as db:
@@ -148,6 +158,8 @@ def remember_fact(payload: FactIn, request: Request, response: Response) -> dict
                 "tags",
             },
         )
+        if doc["source"]["value"] is None:
+            del doc["source"]["value"]
         result, fact = memory.remember(
             conn,
             role=caller_role(request),
@@ -180,16 +192,23 @@ def set_fact_state(fact_id: str, payload: StateIn, request: Request) -> dict:
 
 @router.post("/search")
 def search_memory(payload: SearchIn, request: Request) -> dict:
+    # scope and kinds exist only on facts
+    facts_only = bool(payload.scope or payload.kinds)
+    if facts_only and payload.sources == "texts":
+        raise HTTPException(422, "scope and kinds filter facts only, not texts")
     with memory.transaction(request.app.state.engine) as conn:
         columns = memory_facts.c
-        filters = []
+        filters, text_filters = [], []
         if payload.scope:
             filters.append(columns.scope == payload.scope)
         if payload.project:
             with Session(bind=conn) as db:
-                filters.append(columns.project_id == _resolve_project_ref(db, payload.project))
+                project_id = _resolve_project_ref(db, payload.project)
+            filters.append(columns.project_id == project_id)
+            text_filters.append(memory.TEXT_PROJECT == project_id)
         if payload.epic:
             filters.append(columns.epic_id == payload.epic)
+            text_filters.append(Story.epic_id == payload.epic)
         if payload.kinds:
             filters.append(columns.kind.in_(payload.kinds))
         if payload.since:
@@ -197,5 +216,183 @@ def search_memory(payload: SearchIn, request: Request) -> dict:
             if since.tzinfo is None:
                 since = since.replace(tzinfo=UTC)
             filters.append(columns.updated_at >= since)
-        hits = memory.search(conn, payload.phrasings, filters, payload.limit)
+            text_filters.append(memory_texts.c.source_at >= since)
+        hits = memory.search(
+            conn,
+            payload.phrasings,
+            None if payload.sources == "texts" else filters,
+            None if facts_only or payload.sources == "facts" else text_filters,
+            payload.limit,
+        )
     return {"hits": hits} if hits else {"hits": [], "answer": "not known"}
+
+
+@router.get("/pack")
+def get_start_pack(
+    request: Request,
+    project: str | None = None,
+    epic: str | None = None,
+    story: str | None = None,
+    role: Literal["coordinator", "spec_writer", "coder", "reviewer"] = "coordinator",
+    budget: Annotated[int | None, Query(ge=1, le=memory_pack.MAX_BUDGET)] = None,
+) -> dict:
+    budget = budget or memory_pack.DEFAULT_BUDGETS[role]
+    project, epic, story = ((v or "").strip() for v in (project, epic, story))
+    notices, story_text = [], ""
+    found_project = found_epic = None
+    coordinator = ""
+    engine = request.app.state.engine
+    # one block after the other: never two pool connections of its own
+    with memory.transaction(engine) as conn:
+        with Session(bind=conn) as db:
+
+            def get(model, ref: str):
+                return None if "\x00" in ref else db.get(model, ref)
+
+            if story:
+                if row := get(Story, story):
+                    project = project or row.project_id or ""
+                    epic = epic or row.epic_id or ""
+                    story_text = f"{row.title} {row.description} {row.acceptance}"
+                else:
+                    notices.append("Unknown story")
+            if project:
+                try:
+                    row = db.get(Project, _resolve_project_ref(db, project))
+                    found_project = (row.id, row.name)
+                    coordinator = (row.coordinator or "").strip()
+                except HTTPException:
+                    notices.append("Unknown or ambiguous project")
+            if epic:
+                if row := get(Epic, epic):
+                    found_epic = (row.id, row.title)
+                else:
+                    notices.append("Unknown epic")
+            enabled = db.exec(
+                select(Project).where(Project.enabled).order_by(Project.name, Project.id)
+            )
+            projects = [(p.id, p.name) for p in enabled]
+    items = []
+    if role == "coordinator" and coordinator:
+        with session_scope(engine) as db:
+            items = _open_end_items(db, coordinator, found_project[0])
+    with memory.transaction(engine) as conn:
+        pack, tokens = memory_pack.build(
+            conn,
+            budget=budget,
+            project=found_project,
+            epic=found_epic,
+            story_text=story_text,
+            notices=notices,
+            projects=projects,
+            role=role,
+            items=items,
+            coordinator_set=bool(coordinator),
+        )
+    return {"pack": pack, "tokens": tokens, "budget": budget}
+
+
+def _open_end_items(db: Session, coordinator: str, project_id: str) -> list[dict]:
+    """The project's my_work items that the start pack lists as open ends."""
+    return [
+        item
+        for item in build_my_work(db, coordinator, utcnow())["items"]
+        if item["project_id"] == project_id
+        and item["kind"] in ("not_live", "coordinator_task", "deliberate_fail")
+    ]
+
+
+def _scope(
+    db: Session, project: str | None, epic: str | None
+) -> tuple[tuple[str, str] | None, tuple[str, str] | None]:
+    """(id, name) of `project` and `epic` for export and changes; blank is absent."""
+    project, epic = (project or "").strip(), (epic or "").strip()
+    found_project = found_epic = None
+    if project:
+        try:
+            row = db.get(Project, _resolve_project_ref(db, project))
+        except HTTPException:
+            raise HTTPException(422, "Unknown or ambiguous project") from None
+        found_project = (row.id, row.name)
+    if epic:
+        row = None if "\x00" in epic else db.get(Epic, epic)
+        if row is None:
+            raise HTTPException(422, "Unknown epic")
+        found_epic = (row.id, row.title)
+    return found_project, found_epic
+
+
+@router.get("/export")
+def export_memory(
+    request: Request,
+    project: str,
+    epic: str | None = None,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> Response:
+    engine = request.app.state.engine
+    at = memory_export.copy_time(engine)
+    with memory.transaction(engine) as conn:
+        with Session(bind=conn) as db:
+            found_project, found_epic = _scope(db, project, epic)
+            if not found_project:
+                raise HTTPException(422, "Unknown or ambiguous project")
+            coordinator = (db.get(Project, found_project[0]).coordinator or "").strip()
+            items = []
+            if coordinator and not offset:
+                items = _open_end_items(db, coordinator, found_project[0])
+        body = memory_export.export(
+            conn,
+            at=at,
+            project=found_project,
+            epic=found_epic,
+            offset=offset,
+            items=items,
+            coordinator_set=bool(coordinator),
+        )
+    name = f"memory-{found_project[0][:8]}-{at:%Y%m%dT%H%M%SZ}.md"
+    return Response(
+        body,
+        media_type="text/markdown; charset=utf-8",
+        headers={
+            "Cache-Control": "no-store",
+            "Content-Disposition": f'attachment; filename="{name}"',
+        },
+    )
+
+
+@router.get("/changes")
+def memory_changes(
+    request: Request,
+    since: str,
+    project: str | None = None,
+    epic: str | None = None,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> dict:
+    try:
+        start = datetime.fromisoformat(since)
+        if start.tzinfo is None:
+            start = start.replace(tzinfo=UTC)
+        start = start.astimezone(UTC)
+    except (ValueError, OverflowError):
+        raise HTTPException(
+            422, "since must be an ISO 8601 time, for example 2026-12-28T14:00:00Z"
+        ) from None
+    engine = request.app.state.engine
+    at = memory_export.copy_time(engine)
+    with memory.transaction(engine) as conn:
+        with Session(bind=conn) as db:
+            found_project, found_epic = _scope(db, project, epic)
+        result = memory_export.changes(
+            conn,
+            since=start,
+            project_id=found_project[0] if found_project else None,
+            epic_id=found_epic[0] if found_epic else None,
+            offset=offset,
+        )
+    return {"time": None if offset else memory_export.stamp(at), **result}
+
+
+@router.get("/batch")
+def get_memory_batch(request: Request) -> dict:
+    engine = request.app.state.engine
+    return memory_batch.status(engine, load_settings(engine))

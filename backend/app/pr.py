@@ -497,6 +497,40 @@ def find_latest_workflow_run(
     return best
 
 
+def workflow_run(
+    base_url: str,
+    repo: str,
+    token: str,
+    run_id: int,
+    timeout: float | None = None,
+) -> dict | None:
+    """{head_sha, event, started_at, pull} of one Actions run, or None on a 404."""
+    quoted = urllib.parse.quote(str(repo), safe="/")
+    url = f"{base_url.rstrip('/')}/api/v1/repos/{quoted}/actions/runs/{int(run_id)}"
+    try:
+        parsed = _request_json(url, token, timeout=timeout)
+    except PullRequestError as e:
+        if getattr(e, "http_status", None) == 404:
+            return None
+        raise
+    return run_facts(parsed)
+
+
+def run_facts(parsed: Any) -> dict:
+    """The fields of a Gitea or GitHub run payload that map a tag to a commit."""
+    if not isinstance(parsed, dict):
+        raise PullRequestError("the workflow run response was not an object")
+    ref = re.search(r"refs/pull/(\d+)/head$", str(parsed.get("path") or ""))
+    return {
+        "pull": int(ref.group(1)) if ref else None,
+        "head_sha": parsed.get("head_sha"),
+        "event": parsed.get("event"),
+        "started_at": parsed.get("run_started_at")
+        or parsed.get("started_at")
+        or parsed.get("created_at"),
+    }
+
+
 def rerun_workflow_run(
     base_url: str,
     repo: str,

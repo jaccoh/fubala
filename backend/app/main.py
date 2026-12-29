@@ -771,6 +771,8 @@ def _migrate(engine) -> None:
             conn.execute(
                 text("ALTER TABLE projects ADD COLUMN brief_in_spec_prompt BOOLEAN")
             )
+        if "memory_in_prompts" not in project_cols:
+            conn.execute(text("ALTER TABLE projects ADD COLUMN memory_in_prompts BOOLEAN"))
         # review methods (move check): additive, NULL = the defaults
         if "review_methods" not in project_cols:
             conn.execute(text("ALTER TABLE projects ADD COLUMN review_methods TEXT"))
@@ -956,6 +958,7 @@ def _add_missing_columns(engine) -> None:
             ("stories", story_cols, "merged_sha", "TEXT"),
             ("stories", story_cols, "merged_branch", "TEXT"),
             ("stories", story_cols, "no_code_reason", "TEXT"),
+            ("stories", story_cols, "discard_reason", "TEXT"),
         ):
             if col not in have:
                 conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}"))
@@ -973,6 +976,14 @@ def _add_missing_columns(engine) -> None:
                 )
 
         tables = set(inspect(conn).get_table_names())
+        if "discard_reason" not in story_cols and "discard_records" in tables:
+            conn.execute(
+                text(
+                    "UPDATE stories SET discard_reason = (SELECT d.reason "
+                    "FROM discard_records d WHERE d.story_id = stories.id "
+                    "ORDER BY d.created_at DESC, d.id DESC LIMIT 1)"
+                )
+            )
         for table in SQLModel.metadata.sorted_tables:
             if table.name not in tables:
                 continue
@@ -1377,8 +1388,10 @@ def _rebuild_stories(engine) -> None:
         "deliberate_fail_count",
         "last_fail_tokens", "pr_url", "pr_index", "pushed_sha",
         "land_state", "train_batch_id", "land_base_sha", "land_other_merges",
-        "landed_sha", "live_at",
+        "landed_sha", "live_at", "live_version", "live_when", "live_when_state",
+        "live_when_since", "live_when_by", "ask_dropped_at", "ask_dropped_reason",
         "merged", "merged_sha", "merged_branch", "approved_sha", "no_code_reason",
+        "discard_reason",
         "consumer_story_id", "no_consumer_reason", "assignee", "due", "parent_story_id",
         "project_id", "epic_id", "promote_of_epic",
         "depends_on", "refs", "repo_pins", "created_at", "updated_at",
@@ -1458,11 +1471,19 @@ def _rebuild_stories(engine) -> None:
             land_other_merges INTEGER,
             landed_sha TEXT,
             live_at DATETIME,
+            live_version TEXT,
+            live_when TEXT,
+            live_when_state TEXT,
+            live_when_since DATETIME,
+            live_when_by DATE,
+            ask_dropped_at DATETIME,
+            ask_dropped_reason TEXT,
             merged BOOLEAN,
             merged_sha TEXT,
             merged_branch TEXT,
             approved_sha TEXT,
             no_code_reason TEXT,
+            discard_reason TEXT,
             consumer_story_id TEXT,
             no_consumer_reason TEXT,
             assignee TEXT,

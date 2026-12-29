@@ -1118,7 +1118,9 @@ def test_headless_missing_result_fails_the_story(tmp_path, monkeypatch, gateway)
     try:
         model = _seed_provider(client)
         sid = _run_headless_story(client, tmp_path, model, "NoResult")
-        final = _wait_for_status(client, sid, "failed", 120)
+        # the run left work behind: parked with the error, never failed
+        final = _wait_for_status(client, sid, "human_review", 120)
+        assert final["error"].startswith("failed with unmerged work: ")
         assert "without a result event" in (final.get("error") or "")
         _no_key_anywhere(client, sid)
     finally:

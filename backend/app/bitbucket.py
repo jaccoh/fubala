@@ -553,6 +553,9 @@ class BitbucketForge:
     def requeue_policy_evaluation(self, *args: Any, **kwargs: Any) -> Any:
         raise ForgeUnsupported("bitbucket: requeue_policy_evaluation not implemented")
 
+    def workflow_run(self, *args: Any, **kwargs: Any) -> Any:
+        raise ForgeUnsupported("bitbucket: workflow_run not implemented")
+
     def update_branch(self, *args: Any, **kwargs: Any) -> Any:
         raise ForgeUnsupported(
             "bitbucket: update_branch not supported (Bitbucket Cloud has no update-branch API)"

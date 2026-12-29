@@ -150,6 +150,13 @@ DEFAULTS: dict[str, Any] = {
     "retention_headless_days": 14,
     "retention_cache_limit_gib": 3.0,
     "retention_db_backup_days": 14,
+    # memory capture (app/memory_capture.py): read this many days back, once
+    "memory_capture_backfill_days": 0,
+    # the daily batch that shortens and merges candidates (app/memory_batch.py);
+    # "" = off. Flat-rate CLI providers only.
+    "memory_model": "",
+    "memory_weekly_token_cap": 400_000,
+    "memory_batch_runs_per_day": 1,
 }
 
 
@@ -158,6 +165,26 @@ def get_api_token(engine: Engine) -> str | None:
     with Session(engine) as db:
         row = db.get(AppSetting, API_TOKEN_KEY)
     return row.value if row and row.value else None
+
+
+# provider usage-limit holds as JSON, in their own row (not a setting)
+PROVIDER_HOLDS_KEY = "provider_holds"
+
+
+def get_provider_holds(engine: Engine) -> str | None:
+    with Session(engine) as db:
+        row = db.get(AppSetting, PROVIDER_HOLDS_KEY)
+    return row.value if row and row.value else None
+
+
+def set_provider_holds(engine: Engine, value: str) -> None:
+    with Session(engine) as db:
+        row = db.get(AppSetting, PROVIDER_HOLDS_KEY)
+        if row is None:
+            row = AppSetting(key=PROVIDER_HOLDS_KEY, value="")
+        row.value = value
+        db.add(row)
+        db.commit()
 
 
 def get_builds_token_hash(engine: Engine) -> str | None:

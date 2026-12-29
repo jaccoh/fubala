@@ -226,6 +226,23 @@ describe("target branch badge", () => {
     expect(card()).not.toContain("proto/");
   });
 
+  it("shows the land wait on a landing card only", () => {
+    setStore({ epics: [], stories: [], projects: [] });
+    const card = (status: Story["status"], land_wait: string | null) =>
+      renderToStaticMarkup(
+        createElement(StoryCard, {
+          story: { ...storyIn(), status, land_wait },
+          blockedBy: [],
+          projectFilter: null,
+        }),
+      );
+    const text = "waiting: cannot check the commits";
+    expect(card("landing", text)).toContain(`title="${text}"`);
+    expect(card("landing", text)).toContain("text-amber-400");
+    expect(card("landing", null)).not.toContain(text);
+    expect(card("done", text)).not.toContain(text);
+  });
+
   it("renders the verify command input with the project default as placeholder", () => {
     const target = epicOf({ target_branch: "proto/x" });
     setStore({ epics: [target], stories: [], projects: [] });

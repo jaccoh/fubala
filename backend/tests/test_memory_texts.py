@@ -1,0 +1,440 @@
+"""Search over stories, specs, notes and briefs, on Postgres."""
+
+import threading
+import time
+
+import pytest
+from conftest import FakeGateway
+from fastapi.testclient import TestClient
+from sqlalchemy import text
+from sqlmodel import Session
+from test_memory import BASE, _post, _search, _state, _tool
+
+from app import memory, memory_index
+from app.main import create_app
+from app.models import (
+    Epic,
+    EpicProject,
+    Project,
+    ProjectBriefVersion,
+    Story,
+    StoryNote,
+    utcnow,
+)
+
+
+@pytest.fixture
+def client(memory_pg):
+    app = create_app(gateway=FakeGateway())
+    with TestClient(app) as c:
+        with Session(app.state.engine) as db:
+            # Kim's facts are checked (current); captured ones stay candidates
+            db.add(Project(id="pa", name="alpha", root="/tmp/pa", coordinator="Kim"))
+            db.add(Epic(id="ep", title="epic"))
+            db.add(EpicProject(epic_id="ep", project_id="pa"))
+            db.commit()
+        yield c
+
+
+def _add(client, *rows):
+    with Session(client.app.state.engine, expire_on_commit=False) as db:
+        for row in rows:
+            db.add(row)
+            db.commit()
+
+
+def _story(story_id, title, **fields):
+    return Story(id=story_id, title=title, **{"status": "done", "project_id": "pa", **fields})
+
+
+def _index(client):
+    engine = client.app.state.engine
+    while memory_index.index_batch(engine):
+        pass
+    memory_index.tidy(engine)
+
+
+def _rows(client, sql):
+    with client.app.state.engine.connect() as conn:
+        return [tuple(row) for row in conn.execute(text(sql))]
+
+
+def _found(client, phrasing, **filters):
+    hits = _search(client, phrasing, **filters)["hits"]
+    return [(h["type"], h["id"]) for h in hits]
+
+
+def test_old_story_is_found_over_rest_and_mcp(client):
+    _add(client, _story("s1", "Invoice export", description="Stream the rows"))
+    _index(client)
+    (hit,) = _search(client, "invoice export")["hits"]
+    date = hit.pop("date")
+    assert date.endswith("+00:00") and date[:4] == str(utcnow().year)
+    assert hit == {
+        "type": "story",
+        "id": "s1",
+        "story_id": "s1",
+        "title": "Invoice export",
+        "project": "alpha",
+        "snippet": "Stream the rows",
+        "status": "done",
+    }
+    out = _tool(client.app, "search_memory", {"phrasings": ["invoice"]})
+    for part in ("- story s1 story s1 [done]", date, "project alpha", "Stream the rows"):
+        assert part in out
+    only_facts = _tool(client.app, "search_memory", {"phrasings": ["invoice"], "sources": "facts"})
+    assert only_facts == "not known"
+
+
+def test_every_source_type_and_coder_note(client):
+    _add(
+        client,
+        _story("s1", "First", spec="walrus plan", coder_note="pelican remark"),
+        _story("s2", "Second", spec=" "),
+    )
+    _add(client, StoryNote(story_id="s1", body="giraffe observed"))
+    _add(client, ProjectBriefVersion(project_id="pa", version=1, body="ocelot goals"))
+    _index(client)
+    assert _found(client, "walrus") == [("spec", "s1")]
+    assert _found(client, "pelican") == [("story", "s1")]
+    ((kind, _),) = _found(client, "giraffe")
+    assert kind == "note"
+    (brief,) = _search(client, "ocelot")["hits"]
+    assert (brief["type"], brief["id"], brief["title"]) == ("brief", "pa", "Brief v1: alpha")
+    assert (brief["story_id"], brief["status"], brief["project"]) == (None, None, "alpha")
+    assert _rows(client, "SELECT source_id FROM memory_texts WHERE source_type = 'spec'") == [
+        ("s1",)
+    ]
+    # an emptied spec loses its row
+    with Session(client.app.state.engine) as db:
+        story = db.get(Story, "s1")
+        story.spec, story.updated_at = "", utcnow()
+        db.add(story)
+        db.commit()
+    _index(client)
+    assert _found(client, "walrus") == []
+
+
+def test_facts_first_sources_and_shared_limit(client):
+    _add(client, _story("s1", "Lint the code"))
+    _index(client)
+    for n in range(12):
+        assert _post(client, f"Lint rule number {n}", relation="addition").status_code == 201
+    found = _found(client, "lint")
+    assert [kind for kind, _ in found] == ["fact"] * 9 + ["story"]
+    assert [kind for kind, _ in _found(client, "lint", limit=1)] == ["fact"]
+    assert [kind for kind, _ in _found(client, "lint", limit=3)] == ["fact", "fact", "story"]
+    assert _found(client, "lint", sources="texts") == [("story", "s1")]
+    assert [k for k, _ in _found(client, "lint", sources="facts")] == ["fact"] * 10
+    # scope and kinds exist only on facts
+    for filters in ({"scope": "general"}, {"kinds": ["decision"]}):
+        assert {k for k, _ in _found(client, "lint", **filters)} == {"fact"}
+        body = {"phrasings": ["lint"], "sources": "texts", **filters}
+        assert client.post(f"{BASE}/search", json=body).status_code == 422
+
+
+def test_unused_fact_places_go_to_texts(client):
+    _add(client, *[_story(f"s{n}", f"Lint part {n}") for n in range(12)])
+    _index(client)
+    assert _post(client, "Lint before merge").status_code == 201
+    assert [k for k, _ in _found(client, "lint")] == ["fact"] + ["story"] * 9
+
+
+def test_status_is_live(client):
+    _add(client, _story("s1", "Old plan"))
+    _index(client)
+    _rows_before = _rows(client, "SELECT source_at FROM memory_texts")
+    with client.app.state.engine.begin() as conn:
+        conn.execute(text("UPDATE stories SET status = 'superseded'"))
+    assert _search(client, "plan")["hits"][0]["status"] == "superseded"
+    assert _rows(client, "SELECT source_at FROM memory_texts") == _rows_before
+
+
+def test_title_ranks_above_body(client):
+    _add(
+        client,
+        _story("s1", "Other", description="kangaroo kangaroo"),
+        _story("s2", "Kangaroo"),
+    )
+    _add(client, StoryNote(story_id="s2", body="nothing here"))
+    _index(client)
+    # the note is not found by its story's title
+    assert _found(client, "kangaroo") == [("story", "s2"), ("story", "s1")]
+
+
+def test_only_the_current_brief(client):
+    _add(client, ProjectBriefVersion(project_id="pa", version=1, body="heron"))
+    _index(client)
+    assert _found(client, "heron") == [("brief", "pa")]
+    _add(client, ProjectBriefVersion(project_id="pa", version=2, body="badger"))
+    _index(client)
+    assert _found(client, "heron") == []
+    assert _search(client, "badger")["hits"][0]["title"] == "Brief v2: alpha"
+
+
+def test_deleted_story_disappears(client):
+    _add(client, _story("s1", "Ferret", spec="ferret spec"))
+    _add(client, StoryNote(story_id="s1", body="ferret note"))
+    _index(client)
+    assert len(_found(client, "ferret")) == 3
+    with client.app.state.engine.begin() as conn:
+        conn.execute(text("DELETE FROM story_notes"))
+        conn.execute(text("DELETE FROM stories"))
+    assert _found(client, "ferret") == []
+    memory_index.tidy(client.app.state.engine)
+    assert _rows(client, "SELECT * FROM memory_texts") == []
+
+
+def test_filters_follow_a_deleted_epic(client):
+    _add(client, _story("s1", "Otter", epic_id="ep"), _story("s2", "Otter", project_id=None))
+    _add(client, ProjectBriefVersion(project_id="pa", version=1, body="otter"))
+    _index(client)
+    for scope, key in (("project", {"project": "alpha"}), ("epic", {"epic": "ep"})):
+        res = _post(client, f"Otter {scope} fact", scope=scope, relation="addition", **key)
+        assert res.status_code == 201
+    everything = {("story", "s1"), ("story", "s2"), ("brief", "pa")}
+
+    def texts(**filters):
+        return set(_found(client, "otter", sources="texts", **filters))
+
+    def facts(**filters):
+        return len(_found(client, "otter", sources="facts", **filters))
+
+    assert texts() == everything
+    assert texts(project="alpha") == {("story", "s1"), ("brief", "pa")}
+    assert texts(epic="ep") == {("story", "s1")}
+    assert texts(since="2000-01-01T00:00:00") == everything
+    assert texts(since="2999-01-01T00:00:00Z") == set()
+    assert (facts(project="alpha"), facts(epic="ep"), facts(since="2999-01-01T00:00:00Z")) == (
+        1,
+        1,
+        0,
+    )
+    assert client.delete("/api/v1/epics/ep").status_code == 204
+    assert texts(epic="ep") == set()
+    assert texts(project="alpha") == {("story", "s1"), ("brief", "pa")}
+    _index(client)
+    (row,) = _rows(client, "SELECT epic_id FROM memory_texts WHERE source_id = 's1'")
+    assert row[0] not in (None, "ep")
+    assert texts(epic=row[0]) == {("story", "s1")}
+
+
+def test_secrets_never_appear_in_hits(client):
+    # built at runtime so the repo hygiene scan stays green
+    token = "gh" + "p_" + "a1" * 20
+    # the first match sits so that the snippet would end inside the token
+    edge = "newt " + "x " * 110 + token
+    _add(
+        client,
+        _story("s1", f"newt {token}", description=edge, spec=f"newt {token}"),
+    )
+    _add(client, StoryNote(story_id="s1", body=f"newt {token}"))
+    _add(client, ProjectBriefVersion(project_id="pa", version=1, body=edge))
+    _index(client)
+    res = client.post(f"{BASE}/search", json={"phrasings": ["newt"]})
+    assert len(res.json()["hits"]) == 4
+    assert token[:8] not in res.text
+    assert _rows(client, "SELECT title FROM memory_texts WHERE title LIKE '%a1a1%'") == []
+
+
+def test_restart_during_the_first_fill(memory_pg, monkeypatch):
+    monkeypatch.setattr(memory_index, "BATCH", 2)
+    app = create_app(gateway=FakeGateway())
+    count = "SELECT source_type, count(*) FROM memory_texts GROUP BY 1 ORDER BY 1"
+    with TestClient(app) as c:
+        # seed in one transaction while the scheduler may already be indexing
+        with Session(app.state.engine) as db:
+            db.add_all([Story(id=f"s{n}", title=f"Story {n}") for n in range(20)])
+            db.flush()
+            db.add_all([StoryNote(story_id=f"s{n}", body="note") for n in range(20)])
+            db.commit()
+        c.patch("/api/v1/settings", json={"story_poll_interval": 0.05})
+        app.state.story_runner._next_memory_index = 0.0
+        _wait(lambda: _rows(c, count))
+    other = create_app(gateway=FakeGateway())
+    with TestClient(other) as c:
+        _wait(lambda: _rows(c, count) == [("note", 20), ("story", 20)])
+
+
+def _wait(done):
+    deadline = time.monotonic() + 60
+    while not done():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.05)
+
+
+def test_health_answers_while_a_batch_is_blocked(client, monkeypatch):
+    entered = threading.Event()
+    real = memory_index.index_batch
+
+    def batch(engine):
+        entered.set()
+        return real(engine)
+
+    monkeypatch.setattr(memory_index, "index_batch", batch)
+    client.patch("/api/v1/settings", json={"story_poll_interval": 0.05})
+    engine = client.app.state.engine
+    with engine.connect() as conn:
+        conn.execute(text("LOCK TABLE memory_texts IN ACCESS EXCLUSIVE MODE"))
+        client.app.state.story_runner._next_memory_index = 0.0
+        assert entered.wait(30)
+        started = time.monotonic()
+        assert client.get("/api/v1/health").status_code == 200
+        assert time.monotonic() - started < 5
+        assert not client.app.state.story_runner._sweeps_inflight["memory"][0].done()
+        conn.rollback()
+
+
+def _candidate(client, event_key, fact_text, kind="fact", story_id="elsewhere"):
+    fact = {
+        "scope": "general",
+        "project_id": None,
+        "epic_id": None,
+        "kind": kind,
+        "doc": {"text": fact_text, "why": None, "source": {"type": "story", "id": story_id}},
+    }
+    with client.app.state.engine.begin() as conn:
+        assert memory.capture(conn, event_key, "test", fact=fact)
+
+
+FOUR_WORDS = "walrus pelican giraffe ocelot"
+
+
+@pytest.mark.parametrize(
+    "phrasings",
+    [[f"{FOUR_WORDS} device"], [f"apparaat start {FOUR_WORDS}", "why does the device not start"]],
+    ids=["one", "dutch and english"],
+)
+def test_more_words_beat_candidates_with_one_common_word(client, phrasings):
+    _add(client, _story("s1", "Zoo", description=FOUR_WORDS))
+    _index(client)
+    for n in range(6):
+        _candidate(client, f"e{n}", f"device {n}")
+    hits = _search(client, *phrasings)["hits"]
+    assert [h["type"] for h in hits] == ["story"] + ["fact"] * 6
+    assert {h["label"] for h in hits[1:]} == {"not yet checked"}
+
+
+def test_body_coverage_beats_one_title_word(client):
+    _add(client, _story("s1", "Walrus"), _story("s2", "Zoo", description=FOUR_WORDS))
+    _index(client)
+    assert _found(client, FOUR_WORDS) == [("story", "s2"), ("story", "s1")]
+
+
+def test_checked_facts_lead_and_replaced_and_retired_facts_are_last(client):
+    _add(client, _story("s1", "Zoo", description=FOUR_WORDS))
+    _index(client)
+    _candidate(client, "e1", "walrus pelican giraffe")
+
+    def post(fact_text, **fields):
+        res = _post(client, fact_text, **{"relation": "addition", **fields})
+        assert res.status_code == 201, res.text
+        return res.json()["id"]
+
+    old = post(f"{FOUR_WORDS} before")
+    new = post("walrus after", relation=f"replaces:{old}")
+    retired = post(f"{FOUR_WORDS} gone")
+    doubtful = post("walrus unsure")
+    assert _state(client, retired, "retire").status_code == 200
+    assert _state(client, doubtful, "doubt").status_code == 200
+    found = [key for _, key in _found(client, FOUR_WORDS)]
+    candidate = found[3]
+    assert found[:3] == [new, doubtful, "s1"] and candidate not in (old, retired)
+    assert set(found[4:]) == {old, retired}
+    # they only fill places left over
+    assert [key for _, key in _found(client, FOUR_WORDS, limit=4)] == found[:4]
+
+
+def test_landed_candidate_gives_way_to_its_story(client):
+    _add(
+        client,
+        _story("s1", "Export the invoices"),
+        _story("s2", "Other", spec="export the invoices"),
+        _story("s3", "Third"),
+    )
+    _add(client, StoryNote(story_id="s3", body="export the invoices"))
+    _index(client)
+    for story_id in ("s1", "s2", "s3"):
+        _candidate(client, story_id, "Landed: Export the invoices", story_id=story_id)
+    _candidate(client, "d", "Export declined", kind="decision", story_id="s1")
+    ((kind, key), *others) = _found(client, "export invoices")
+    assert (kind, key) == ("story", "s1")
+    assert sorted(kind for kind, _ in others) == ["note", "spec"]
+    # the story keeps its own place, below a better text
+    _add(client, _story("s4", "Export the invoices ledger"))
+    _index(client)
+    assert _found(client, "export invoices ledger")[:2] == [("story", "s4"), ("story", "s1")]
+
+
+@pytest.mark.parametrize("kind", ["lesson", "owner_rule"])
+def test_lesson_and_owner_rule_candidates_stay(client, kind):
+    _add(client, _story("s1", "Export the invoices"))
+    _add(client, StoryNote(story_id="s1", body="export the invoices"))
+    _index(client)
+    _candidate(client, "e1", "Export the invoices in batches", kind=kind, story_id="s1")
+    found = _search(client, "export invoices")["hits"]
+    assert sorted(h["type"] for h in found) == ["fact", "note", "story"]
+    assert [h["label"] for h in found if h["type"] == "fact"] == ["not yet checked"]
+
+
+def test_freed_places_are_filled_within_the_limit(client):
+    _add(client, _story("s1", "Zoo", description=FOUR_WORDS), _story("s2", "Walrus"))
+    _index(client)
+    _candidate(client, "a", f"Landed: {FOUR_WORDS}", story_id="s1")
+    _candidate(client, "b", "walrus pelican giraffe", story_id="s2")
+    # s2 is outside the answer, so its candidate stays
+    ((first, key), (second, _)) = _found(client, FOUR_WORDS, limit=2)
+    assert (first, key, second) == ("story", "s1", "fact")
+    # the freed place brings in s2, which then replaces its candidate too
+    assert _found(client, FOUR_WORDS, limit=3) == [("story", "s1"), ("story", "s2")]
+
+
+def test_search_stays_fast_over_a_large_memory(client, monkeypatch):
+    # the scheduler would delete the synthetic notes, which have no source row
+    monkeypatch.setattr(memory_index, "index_batch", lambda engine: 0)
+    monkeypatch.setattr(memory_index, "tidy", lambda engine: None)
+    _add(client, *[_story(f"s{n}", f"Story {n}") for n in range(300)])
+    with client.app.state.engine.begin() as conn:
+        # 300 words per row out of 5000; "device" in two of three rows
+        conn.execute(
+            text("""
+INSERT INTO memory_texts (source_type, source_id, story_id, project_id, title, source_at, tsv)
+SELECT 'note', CAST(n AS text), 's' || (n % 300), 'pa', 'Story', now(),
+       to_tsvector('english', body) || to_tsvector('dutch', body)
+FROM (SELECT n, (SELECT string_agg('w' || ((n * 7 + i * 13) % 5000), ' ')
+                 FROM generate_series(1, 300) i)
+             || CASE WHEN n % 3 > 0 THEN ' device' ELSE '' END
+             || CASE WHEN n % 11 = 0 THEN ' limit value sensor' ELSE '' END
+             || CASE WHEN n % 13 = 0 THEN ' apparaat grenswaarde meting' ELSE '' END AS body
+      FROM generate_series(1, 25000) n) rows
+""")
+        )
+        conn.execute(
+            text("""
+INSERT INTO memory_facts (id, scope, kind, state, doc, created_at, updated_at)
+SELECT 'm-' || n, 'general', 'fact',
+       CASE WHEN n % 100 = 0 THEN 'current' ELSE 'candidate' END,
+       jsonb_build_object(
+           'text', 'device w' || (n % 5000) || ' limit w' || (n * 3 % 5000),
+           'why', NULL, 'trust', 'pipeline', 'confirmed_at', '2026-01-01T00:00:00+00:00',
+           'source', jsonb_build_object('type', 'story', 'id', 's' || (n % 300))),
+       now(), now()
+FROM generate_series(1, 1500) n
+""")
+        )
+        conn.execute(text("ANALYZE memory_texts"))
+        conn.execute(text("ANALYZE memory_facts"))
+    assert _rows(client, "SELECT min(pg_column_size(tsv)) > 2048 FROM memory_texts") == [(True,)]
+    phrasings = (
+        "waarom start het apparaat niet bij deze grenswaarde meting",
+        "why does the device not start at limit value",
+    )
+    times = []
+    for _ in range(3):
+        started = time.monotonic()
+        hits = _search(client, *phrasings)["hits"]
+        times.append(time.monotonic() - started)
+    print(f"memory search times: {times}")
+    assert len(hits) == 10
+    assert min(times) < 1, times
+    assert memory.STATEMENT_TIMEOUT_MS == 2000

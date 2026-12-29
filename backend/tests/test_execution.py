@@ -1181,7 +1181,7 @@ def test_deleting_a_story_cleans_its_worktree(tmp_path, monkeypatch):
         assert wt.exists()
         assert cli_prompts(log, "code")
 
-        res = client.delete(f"/api/v1/stories/{story['id']}")
+        res = client.delete(f"/api/v1/stories/{story['id']}", params={"reason": "r"})
         assert res.status_code == 204
         assert not wt.exists(), "deleted story must not leave a worktree behind"
 
@@ -2217,8 +2217,8 @@ def test_cancel_during_slow_take_in_main(tmp_path, monkeypatch):
         assert cli_calls(log, "code"), "the fake CLI never ran a code round"
         res = client.post(f"/api/v1/stories/{story['id']}/cancel", json={"by": "t"})
         assert res.status_code == 200, res.text
-        assert res.json()["status"] == "failed"
-        assert res.json()["error"] == "cancelled by t"
+        assert res.json()["status"] == "human_review"
+        assert res.json()["error"] == "failed with unmerged work: cancelled by t"
 
         # the worktree is PRESERVED: whether the wip commit lands before the
         # merge thread resumes or the other way round, the checkout must
@@ -2244,7 +2244,7 @@ def test_cancel_during_slow_take_in_main(tmp_path, monkeypatch):
 def test_cancel_commits_wip_and_names_branch(tmp_path, monkeypatch):
     """Cancel executing with UNCOMMITTED coder changes: the worktree survives,
     its changes are committed as 'wip: cancelled' on fubala/<id>, the story
-    lands failed with error 'cancelled by t', and the cancel response carries
+    parks in human_review with 'cancelled by t', and the cancel response carries
     branch='fubala/<id>' so an operator can push/fetch the partial work."""
     from app.main import create_app
 
@@ -2294,8 +2294,8 @@ def test_cancel_commits_wip_and_names_branch(tmp_path, monkeypatch):
         res = client.post(f"/api/v1/stories/{story['id']}/cancel", json={"by": "t"})
         assert res.status_code == 200, res.text
         cancelled = res.json()
-        assert cancelled["status"] == "failed"
-        assert cancelled["error"] == "cancelled by t"
+        assert cancelled["status"] == "human_review"
+        assert cancelled["error"] == "failed with unmerged work: cancelled by t"
         assert cancelled["branch"] == f"fubala/{story['id']}"
         wait_pid_gone(pid)
 
@@ -2323,7 +2323,7 @@ def test_cancel_commits_wip_and_names_branch(tmp_path, monkeypatch):
 
         # /discard is now the removal path: worktree and branch are gone,
         # the story returns to backlog
-        d = client.post(f"/api/v1/stories/{story['id']}/discard")
+        d = client.post(f"/api/v1/stories/{story['id']}/discard", json={"reason": "r"})
         assert d.status_code == 200, d.text
         discarded = d.json()
         assert discarded["status"] == "backlog"
@@ -2393,7 +2393,7 @@ def test_cancel_with_unresolved_conflicts_skips_wip_and_notes(tmp_path, monkeypa
 
         res = client.post(f"/api/v1/stories/{story['id']}/cancel", json={"by": "t"})
         assert res.status_code == 200, res.text
-        assert res.json()["status"] == "failed"
+        assert res.json()["status"] == "human_review"
         wait_pid_gone(pid)
 
         # the markered file is a story-touched path carrying markers, so
@@ -2482,7 +2482,7 @@ def test_discard_from_human_review_unchanged(tmp_path, monkeypatch):
         )
 
         # discard from the human gate: exactly the pre-existing behaviour
-        d = client.post(f"/api/v1/stories/{sid}/discard")
+        d = client.post(f"/api/v1/stories/{sid}/discard", json={"reason": "r"})
         assert d.status_code == 200, d.text
         discarded = d.json()
         assert discarded["status"] == "backlog"

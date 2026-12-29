@@ -1,15 +1,19 @@
 import type { Project, ProjectLive, Story } from "@/types";
 
-type LiveState = "live" | "not_live" | "unknown";
+type LiveState = "live" | "shadow" | "off" | "not_live" | "unknown";
 
 const LABEL: Record<LiveState, string> = {
   live: "live",
+  shadow: "shadow",
+  off: "switched off",
   not_live: "not live",
   unknown: "live unknown",
 };
 
 const TONE: Record<LiveState, string> = {
   live: "bg-emerald-950/80 text-emerald-300",
+  shadow: "bg-violet-950/80 text-violet-300",
+  off: "bg-violet-950/80 text-violet-300",
   not_live: "bg-amber-950/80 text-amber-300",
   unknown: "bg-zinc-800 text-zinc-400",
 };

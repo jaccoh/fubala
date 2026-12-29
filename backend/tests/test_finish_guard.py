@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
 from sqlmodel import Session, SQLModel
 
-from app import finish, runner, train, workspaces
+from app import finish, forge_errors, runner, train, workspaces
 from app.db import session_scope
 from app.main import _add_missing_columns, create_app
 from app.models import (
@@ -823,3 +823,417 @@ def test_train_flush_waits_on_an_unknown_commit_check(client, world, monkeypatch
             TrainBatchState.FORMING, StoryStatus.LANDING,
         )
     assert git(bare, "branch", "--list", "train/*") == ""
+
+
+# ---- the refusal before the merge --------------------------------------------
+
+
+@pytest.fixture
+def quiet(monkeypatch):
+    """The app's own landing and train ticks stay out: the test drives them."""
+    monkeypatch.setattr(runner.StoryRunner, "_poll_landing_sync", lambda self: None)
+    monkeypatch.setattr(train, "train_tick", lambda db: None)
+
+
+class MergingForge(Forge):
+    """merge_pull records the call and really merges on the bare origin."""
+
+    def __init__(self, bare):
+        super().__init__()
+        self.bare, self.merges = bare, []
+
+    def combined_status(self, *a, **k):
+        return "success"
+
+    supports_land_job_off = False
+
+    def ci_paths(self):
+        return ()
+
+    def pull_files(self, *a, **k):
+        return []
+
+    def branch_head(self, *a, **k):
+        return None
+
+    def merge_pull(self, base_url, repo, token, index, head_sha):
+        self.merges.append(head_sha)
+        tree = git(self.bare, "merge-tree", "--write-tree", "main", head_sha)
+        merge = git(self.bare, "commit-tree", tree, "-p", "main", "-p", head_sha, "-m", "land")
+        git(self.bare, "update-ref", "refs/heads/main", merge)
+
+    def update_branch(self, *a, **k):
+        raise forge_errors.PullRequestUpToDateError("up to date")
+
+
+def extra_commit(root) -> str:
+    """One more commit on fubala/s1 after the approval, pushed."""
+    git(root, "checkout", "-q", "fubala/s1")
+    extra = commit_file(root, "late.txt")
+    git(root, "push", "-q", "origin", "fubala/s1")
+    git(root, "checkout", "-q", "main")
+    return extra
+
+
+def land_directly(db, story, forge, head: str, path: str) -> None:
+    """Reach one of the two places that call merge_pull."""
+    if path == "outcome":
+        project = db.get(Project, story.project_id)
+        runner._land_merge_outcome(db, story, project, "t", head, forge.pull, {}, True)
+        db.commit()
+        db.refresh(story)
+        return
+    # green, unmerged past the dwell, and nothing to update
+    story.pushed_sha = head
+    story.land_state = f"{runner._LAND_GREEN_UNMERGED}:0:2000-01-01T00:00:00Z"
+    db.add(story)
+    db.commit()
+    poll(db, story)
+
+
+@pytest.mark.parametrize("path", ["outcome", "up_to_date"])
+def test_no_merge_call_for_commits_after_the_approval(quiet, pr, world, monkeypatch, path):
+    db, story, _ = pr
+    root, bare = world
+    forge = MergingForge(bare)
+    monkeypatch.setattr("app.forge.forge_for", lambda project: forge)
+    extra = extra_commit(root)
+    main = git(bare, "rev-parse", "main")
+    land_directly(db, story, forge, extra, path)
+    assert forge.merges == []
+    assert git(bare, "rev-parse", "main") == main
+    assert story.status == StoryStatus.HUMAN_REVIEW
+    assert story.error == finish.extra_commits_error([extra])
+
+
+@pytest.mark.parametrize("path", ["outcome", "up_to_date"])
+def test_no_merge_call_while_the_commit_check_is_unknown(quiet, pr, world, monkeypatch, path):
+    db, story, _ = pr
+    root, bare = world
+    forge = MergingForge(bare)
+    monkeypatch.setattr("app.forge.forge_for", lambda project: forge)
+    extra = extra_commit(root)
+    main = git(bare, "rev-parse", "main")
+    git(root, "remote", "set-url", "origin", str(bare.with_name("away.git")))
+    git(root, "update-ref", "-d", "refs/remotes/origin/main")
+    land_directly(db, story, forge, extra, path)
+    assert forge.merges == []
+    assert git(bare, "rev-parse", "main") == main
+    assert story.status == StoryStatus.LANDING
+    assert finish._waits[story.id][1] == 1  # the check was reached
+
+
+def train_member(client, root, *, extra: bool):
+    """A landing story in a forming batch: (project_id, story_id, batch_id)."""
+    with session_scope(client.app.state.engine) as db:
+        project = Project(name="p", root=str(root), delivery=ProjectDelivery.PUSH,
+                          pr_base_branch="main")
+        db.add(project)
+        db.flush()
+        story = Story(title="s", status=StoryStatus.LANDING, project_id=project.id)
+        db.add(story)
+        db.flush()
+        branch = f"fubala/{story.id}"
+        story.approved_sha = story.pushed_sha = branch_with(root, branch)
+        if extra:
+            git(root, "checkout", "-q", branch)
+            commit_file(root, "late.txt")
+            git(root, "checkout", "-q", "main")
+        git(root, "push", "-q", "origin", branch)
+        batch = TrainBatch(project_id=project.id, state=TrainBatchState.FORMING,
+                           story_ids=json.dumps([story.id]))
+        db.add(batch)
+        db.flush()
+        story.train_batch_id = batch.id
+        return project.id, story.id, batch.id
+
+
+def test_train_flush_bounces_commits_after_the_approval(quiet, client, world):
+    root, bare = world
+    pid, sid, bid = train_member(client, root, extra=True)
+    with session_scope(client.app.state.engine) as db:
+        train._flush(db, db.get(Project, pid), db.get(TrainBatch, bid))
+        story = db.get(Story, sid)
+        assert story.status == StoryStatus.HUMAN_REVIEW
+        assert "approve again" in story.error
+    assert git(bare, "branch", "--list", "train/*") == ""
+
+
+# ---- confirm-landed ----------------------------------------------------------
+
+
+def squash(root, ref: str) -> str:
+    git(root, "merge", "-q", "--squash", ref)
+    git(root, "commit", "-qm", "squash")
+    publish(root)
+    return git(root, "rev-parse", "main")
+
+
+def test_confirm_refuses_an_unrelated_commit_after_the_work_landed(pr, world):
+    db, story, _ = pr
+    root, _ = world
+    land(root, "fubala/s1")
+    unrelated = commit_file(root, "other.txt")
+    publish(root)
+    assert finish.prove_confirm(db, story, unrelated).ok is False
+
+
+@pytest.mark.parametrize("how", [land, squash])
+def test_confirm_refuses_later_commits(pr, world, how):
+    db, story, _ = pr
+    root, _ = world
+    extra_commit(root)
+    proof = finish.prove_confirm(db, story, how(root, "fubala/s1"))
+    assert proof.ok is False and "approve again" in proof.error, proof
+
+
+def test_confirm_accepts_an_exact_squash(pr, world):
+    db, story, _ = pr
+    root, _ = world
+    merge = squash(root, "fubala/s1")
+    proof = finish.prove_confirm(db, story, merge)
+    assert (proof.ok, proof.sha) == (True, merge), proof
+
+
+def test_confirm_refusal_names_the_cause(client, pr, world):
+    db, story, _ = pr
+    root, _ = world
+    extra_commit(root)
+    merge = land(root, "fubala/s1")
+    story.status, story.error = StoryStatus.HUMAN_REVIEW, "land failed: x"
+    db.add(story)
+    runner.record_event(db, story.id, "note", {"approved_files": ["fubala/s1.txt", "s1.txt"]})
+    db.commit()
+    response = client.post(
+        f"/api/v1/stories/{story.id}/confirm-landed",
+        json={"merge_sha": merge, "by": "t"},
+    )
+    assert response.status_code == 409 and "approve again" in response.text, response.text
+
+
+# ---- a lasting unknown check, and a deleted target ---------------------------
+
+
+def test_the_third_unknown_check_writes_one_note_and_shows(quiet, pr, world):
+    db, story, forge = pr
+    root, bare = world
+    forge.pull["head_sha"] = extra_commit(root)
+    git(root, "fetch", "-q", "origin")
+    git(root, "update-ref", "-d", "refs/remotes/origin/main")
+    away = bare.with_name("away.git")
+
+    def waiting() -> list:
+        return notes(db, story, "commit_check_unknown")
+
+    bare.rename(away)
+    poll(db, story)
+    poll(db, story)
+    assert waiting() == [] and finish.land_wait(story) is None
+    away.rename(bare)
+    forge.pull["head_sha"] = story.approved_sha  # a known answer resets
+    poll(db, story)
+    forge.pull["head_sha"] = git(bare, "rev-parse", "fubala/s1")
+    git(root, "update-ref", "-d", "refs/remotes/origin/main")
+    bare.rename(away)
+    poll(db, story)
+    poll(db, story)
+    assert waiting() == []
+    for _ in range(3):
+        poll(db, story)
+    assert waiting() == ["the remote cannot be read"]
+    assert "the remote cannot be read" in runner.story_payload(story)["land_wait"]
+    finish._waits.clear()  # a restart adds no second note
+    for _ in range(3):
+        poll(db, story)
+    assert len(waiting()) == 1
+    finish.note_commit_check(db, story, True, [])
+    assert finish.land_wait(story) is None
+
+
+def test_train_counts_a_dead_remote(quiet, client, world):
+    root, bare = world
+    pid, sid, bid = train_member(client, root, extra=False)
+    bare.rename(bare.with_name("away.git"))
+    with session_scope(client.app.state.engine) as db:
+        for _ in range(4):
+            train._flush(db, db.get(Project, pid), db.get(TrainBatch, bid))
+        story = db.get(Story, sid)
+        assert len(notes(db, story, "commit_check_unknown")) == 1
+        assert finish.land_wait(story)
+    assert get(client, sid)["status"] == "landing"
+
+
+def test_a_deleted_target_branch_is_named(quiet, client, pr, world, monkeypatch):
+    db, story, _ = pr
+    root, bare = world
+    git(root, "branch", "proto/x")
+    git(root, "push", "-q", "origin", "proto/x")
+    project = db.get(Project, story.project_id)
+    project.pr_base_branch = "proto/x"
+    batch = TrainBatch(project_id=project.id, state=TrainBatchState.OPEN,
+                       story_ids=json.dumps([story.id]))
+    db.add(batch)
+    db.flush()
+    story.train_batch_id = batch.id
+    db.add(story)
+    db.commit()
+    git(bare, "update-ref", "-d", "refs/heads/proto/x")
+    assert finish.unlanded_work(db, story) == (
+        "the target branch origin/proto/x does not exist"
+    )
+    monkeypatch.setattr(train, "LAND_MISSING_MIN_DWELL", 0.0)
+    for _ in range(2):
+        train._land_batch(db, project, batch)
+    db.refresh(story)
+    assert story.status == StoryStatus.HUMAN_REVIEW
+    assert story.error == "land failed: target branch proto/x does not exist on the remote"
+
+
+# ---- git errors in ancestry checks are unknown ------------------------------
+
+
+def break_ancestry(monkeypatch, old: str, new: str) -> list:
+    """The git call that asks whether `new` holds `old` fails; returns the hits."""
+    real, hits = workspaces._git, []
+    calls = (
+        ("merge-base", "--is-ancestor", old, new),
+        ("rev-list", "--count", old, "--not", new),
+    )
+
+    def fake(root, *args, **kwargs):
+        if args in calls:
+            hits.append(args)
+            raise workspaces.WorkspaceError("git failed: timed out")
+        return real(root, *args, **kwargs)
+
+    monkeypatch.setattr(workspaces, "_git", fake)
+    return hits
+
+
+def test_is_ancestor_is_none_on_a_git_error(world, monkeypatch):
+    root, _ = world
+    old = git(root, "rev-parse", "main")
+    new = commit_file(root, "next.txt")
+    assert workspaces.is_ancestor(str(root), old, new) is True
+    assert workspaces.is_ancestor(str(root), new, old) is False
+    hits = break_ancestry(monkeypatch, old, new)
+    assert workspaces.is_ancestor(str(root), old, new) is None
+    assert hits
+
+
+@pytest.mark.parametrize("broken", ["approved", "side"])
+def test_only_target_merges_is_unknown_on_a_git_error(world, monkeypatch, broken):
+    root, _ = world
+    approved = branch_with(root, "story")
+    target = commit_file(root, "main2.txt")
+    git(root, "checkout", "-q", "story")
+    git(root, "merge", "-q", "--no-ff", "main", "-m", "take in main")
+    merged = git(root, "rev-parse", "HEAD")
+    pair = (approved, merged) if broken == "approved" else (target, target)
+    hits = break_ancestry(monkeypatch, *pair)
+    assert workspaces.only_target_merges(str(root), approved, merged, ["main"]) == (None, [])
+    assert hits
+    if broken == "side":
+        extra = commit_file(root, "late.txt")
+        hits.clear()
+        assert workspaces.only_target_merges(str(root), approved, extra, ["main"]) == (
+            False, [extra],
+        )
+        assert hits
+
+
+@pytest.mark.parametrize("how", [land, squash])
+def test_prove_pr_is_unknown_on_a_git_error(quiet, pr, world, monkeypatch, how):
+    db, story, forge = pr
+    root, _ = world
+    head = story.approved_sha
+    merge = how(root, "fubala/s1")
+    # land: (approved, second parent); squash: (approved, head)
+    hits = break_ancestry(monkeypatch, head, head)
+    proof = finish.prove_pr(db, story, merge, head)
+    assert proof.ok is None, proof
+    assert hits
+    if how is land:
+        hits.clear()
+        forge.pull = {"merged": True, "merge_commit_sha": merge, "head_sha": head}
+        poll(db, story)
+        assert hits
+        assert (story.status, story.merged) == (StoryStatus.LANDING, None)
+
+
+def train_landing(root) -> tuple[str, str]:
+    """fubala/s1 landed through a batch branch: (batch head, merge commit)."""
+    git(root, "checkout", "-q", "-b", "train/b", "main")
+    git(root, "merge", "-q", "--no-ff", "fubala/s1", "-m", "train b: story s1")
+    head = git(root, "rev-parse", "HEAD")
+    return head, land(root, "train/b")
+
+
+@pytest.mark.parametrize("check", ["merge_on_target", "pushed_in_landed", "pushed_in_base"])
+def test_prove_member_is_unknown_on_a_git_error(pr, world, monkeypatch, check):
+    db, story, _ = pr
+    root, _ = world
+    head, merge = train_landing(root)
+    pair = {
+        "merge_on_target": (merge, workspaces.tracking("main")),
+        "pushed_in_landed": (story.pushed_sha, head),
+        "pushed_in_base": (story.pushed_sha, story.base_ref),
+    }[check]
+    hits = break_ancestry(monkeypatch, *pair)
+    proof = finish.prove_member(db, story, story.base_ref, merge, head)
+    assert proof.ok is None, proof
+    assert hits
+
+
+def test_land_batch_keeps_a_member_landing_on_a_git_error(quiet, pr, world, monkeypatch):
+    db, story, _ = pr
+    root, _ = world
+    head, merge = train_landing(root)
+    project = db.get(Project, story.project_id)
+    batch = TrainBatch(project_id=project.id, state=TrainBatchState.OPEN,
+                       story_ids=json.dumps([story.id]))
+    db.add(batch)
+    db.flush()
+    story.train_batch_id = batch.id
+    db.add(story)
+    db.commit()
+    monkeypatch.setattr(train, "LAND_MISSING_MIN_DWELL", 0.0)
+    hits = break_ancestry(monkeypatch, merge, workspaces.tracking("main"))
+    for _ in range(2):
+        train._land_batch(db, project, batch, merge, head)
+    db.refresh(story)
+    assert len(hits) == 2
+    assert (story.status, story.merged) == (StoryStatus.LANDING, None)
+
+
+def test_an_unknown_old_target_tip_is_not_extra(pr, world, monkeypatch):
+    db, story, _ = pr
+    root, _ = world
+    tip = commit_file(root, "main2.txt")
+    publish(root)
+    finish.record_approval(db, story, story.approved_sha, "t")  # notes the tip
+    git(root, "checkout", "-q", "fubala/s1")
+    git(root, "merge", "-q", "--no-ff", "main", "-m", "take in main")
+    head = git(root, "rev-parse", "HEAD")
+    git(root, "push", "-q", "origin", "fubala/s1", "fubala/s1:main")
+    hits = break_ancestry(monkeypatch, story.approved_sha, tip)
+    proof = finish.prove_pr(db, story, head, head)
+    assert proof.ok is None, proof
+    assert hits
+
+
+@pytest.mark.parametrize("landed", [False, True])
+def test_check_approval_cannot_check_on_a_git_error(pr, world, monkeypatch, landed):
+    db, story, _ = pr
+    root, _ = world
+    head = story.approved_sha
+    if landed:
+        land(root, "fubala/s1")
+        hits = break_ancestry(monkeypatch, head, head)  # is_ancestor
+    else:
+        story.approved_sha = None
+        hits = break_ancestry(monkeypatch, head, workspaces.tracking("main"))  # own_work
+    with pytest.raises(workspaces.RemoteError) as refused:
+        finish.check_approval(db, story, head)
+    assert type(refused.value) is workspaces.RemoteError
+    assert hits

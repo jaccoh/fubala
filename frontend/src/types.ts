@@ -97,6 +97,20 @@ export type StoryKind = "code" | "info" | "prep" | "task";
  *  verify, waiting_slot = queued for a model slot. */
 export type SlotState = "working" | "waiting_tests" | "waiting_slot";
 
+export type MergedState = "yes" | "no" | "discarded" | "no_code" | "not_checked";
+
+/** The values of the board's merge filter; `unmerged` is all but yes and no_code. */
+export const MERGED_FILTERS = [
+  "unmerged",
+  "yes",
+  "no",
+  "discarded",
+  "no_code",
+  "not_checked",
+] as const;
+
+export type MergedFilter = (typeof MERGED_FILTERS)[number];
+
 export interface Story {
   id: string;
   title: string;
@@ -104,7 +118,19 @@ export interface Story {
   acceptance: string;
   status: StoryStatus;
   live_at?: string | null;
-  live_state?: "live" | "not_live" | "unknown" | null;
+  live_state?: "live" | "shadow" | "off" | "not_live" | "unknown" | null;
+  live_version?: string | null;
+  live_when?: string | null;
+  live_when_state?: "shadow" | "off" | "live" | null;
+  live_when_since?: string | null;
+  live_when_by?: string | null;
+  ask_dropped_at?: string | null;
+  ask_dropped_reason?: string | null;
+  merged_state?: MergedState | null;
+  merged_sha?: string | null;
+  merged_branch?: string | null;
+  no_code_reason?: string | null;
+  discard_reason?: string | null;
   project_id: string | null;
   epic_id: string | null;
   depends_on: string[];
@@ -167,6 +193,8 @@ export interface Story {
   scope_verdict_at?: string | null;
   approved_by: string | null;
   error: string | null;
+  // why a landing story waits on a lasting unknown git check
+  land_wait?: string | null;
   // "deliberate" when a session ended the run on purpose (FUBALA_FAIL block),
   // "headless_crash" when the coder CLI exited non-zero unexplained
   fail_kind: "deliberate" | "headless_crash" | null;
@@ -496,6 +524,7 @@ export interface Project {
   /** Send only the brief's Owner rules and Non-goals (plus the story's epic
    *  description) to the spec writer. Off by default. */
   brief_in_spec_prompt: boolean;
+  memory_in_prompts: boolean;
   /** code-review-graph: an MCP server for CLI sessions plus an impact report
    *  at every code review. Off by default. */
   code_graph_enabled: boolean;
@@ -736,6 +765,18 @@ export interface MyWorkItem {
   detail: string | null;
   stage: string | null;
   waiting_on: string | null;
+  /** memory_candidates items only: at most 20 of them. */
+  facts?: { id: string; kind: string; text: string; story_id: string | null }[];
+}
+
+export interface AskRow {
+  kind: "story" | "epic";
+  id: string;
+  title: string;
+  state: "building" | "merged" | "off" | "shadow" | "live" | "dropped";
+  state_since: string;
+  state_detail: string | null;
+  idle_days: number;
 }
 
 export interface MyWorkResponse {
@@ -743,6 +784,8 @@ export interface MyWorkResponse {
   view: string;
   generated_at: string;
   items: MyWorkItem[];
+  your_asks?: AskRow[];
+  finished_asks?: AskRow[];
 }
 
 export interface ProjectEpicCounts {

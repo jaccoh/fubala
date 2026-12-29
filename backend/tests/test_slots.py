@@ -25,7 +25,7 @@ from sqlmodel import Session, select
 from test_execution import init_repo, phase_of
 
 from app import headless as headless_exec
-from app import pods
+from app import pods, review_evidence
 from app import runner as runner_mod
 from app.config import Settings
 from app.db import init_db, make_engine
@@ -214,6 +214,23 @@ def test_grants_follow_the_order_of_acquire_calls():
     assert asyncio.run(scenario()) == ["d", "b", "c", "0-late"]
 
 
+def test_try_acquire_only_takes_a_free_slot_nobody_waits_for():
+    async def scenario() -> None:
+        pool = SlotPool("model", 1)
+        assert pool.try_acquire("batch")
+        assert not pool.try_acquire("other")
+        waiter = asyncio.create_task(pool.acquire("story"))
+        await asyncio.sleep(0)
+        pool.release("batch")
+        await asyncio.wait_for(waiter, WAIT)
+        assert pool.holders() == ["story"] and not pool.try_acquire("batch")
+        pool.release("story")
+        pool.paused = True
+        assert not pool.try_acquire("batch")
+
+    asyncio.run(scenario())
+
+
 def test_shrinking_never_interrupts_a_holder_and_only_blocks_new_grants():
     async def scenario() -> None:
         sig = Signal()
@@ -375,6 +392,7 @@ def test_slot_helpers_pass_project_inputs_to_acquire(tmp_path, monkeypatch, whic
         pid = project.id
     with_project = add_story(runner, "s1", StoryStatus.QUEUED, project_id=pid, priority="urgent")
     without = add_story(runner, "s2", StoryStatus.QUEUED)
+    landing = add_story(runner, "s3", StoryStatus.LANDING)
     pool = runner._model_pool if which == "_model_slot" else runner._test_pool
     seen: list[tuple[str, dict]] = []
 
@@ -384,16 +402,22 @@ def test_slot_helpers_pass_project_inputs_to_acquire(tmp_path, monkeypatch, whic
     monkeypatch.setattr(pool, "acquire", fake_acquire)
 
     async def scenario() -> None:
-        for sid in (with_project, without):
+        for sid in (with_project, without, landing):
             async with getattr(runner, which)(sid):
                 pass
 
     asyncio.run(scenario())
+    plain = {"project_id": None, "weight": 1, "max_slots": None, "urgent": False,
+             "waited_s": 0}
+
+    def flag(value: bool) -> dict:
+        return {"landing": value, "short": False} if which == "_test_slot" else {}
+
     assert seen == [
         (with_project, {"project_id": pid, "weight": 3, "max_slots": 2, "urgent": True,
-                        "waited_s": 0}),
-        (without, {"project_id": None, "weight": 1, "max_slots": None, "urgent": False,
-                   "waited_s": 0}),
+                        "waited_s": 0, **flag(False)}),
+        (without, {**plain, **flag(False)}),
+        (landing, {**plain, **flag(True)}),
     ]
 
 
@@ -750,6 +774,7 @@ def test_a_normal_waiter_goes_before_newer_urgent_ones_only_past_the_limit(waite
         pool = SlotPool("test", 1, sig.poke, clock=clock)
         await pool.acquire("holder")
         tasks = [await _queue(pool, sig, "normal", granted)]
+        clock.now = 1
         tasks.append(await _queue(pool, sig, "u0", granted, urgent=True))
         clock.now = waited
         holder = "holder"
@@ -1409,6 +1434,104 @@ def test_the_longest_start_wait_goes_first_and_is_noted_by_queue_time():
     asyncio.run(scenario())
 
 
+def test_past_the_limit_urgent_goes_first_then_the_longest_wait():
+    async def scenario() -> None:
+        sig, clock, granted = Signal(), PoolClock(), []
+        pool = SlotPool("test", 1, sig.poke, clock=clock)
+        await pool.acquire("holder")
+        tasks = [
+            await _queue(pool, sig, "normal", granted, waited_s=6000),
+            await _queue(pool, sig, "u4000", granted, urgent=True, waited_s=4000),
+            await _queue(pool, sig, "u5000", granted, urgent=True, waited_s=5000),
+        ]
+        pool.release("holder")
+        await sig.until(lambda: granted)
+        assert granted == ["u5000"]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+# ---- landing stories go first in the test pool -------------------------------
+
+
+@pytest.mark.parametrize(
+    ("which", "landing_first"), [("_test_slot", True), ("_model_slot", False)]
+)
+def test_a_landing_story_goes_before_aged_waiters_in_the_test_pool_only(
+    tmp_path, which, landing_first
+):
+    runner = make_runner(tmp_path, SlotGateway())
+    pool = runner._test_pool if which == "_test_slot" else runner._model_pool
+    clock = pool.clock = PoolClock()
+    pool.resize(1)
+    aged = [add_story(runner, f"s{i}", StoryStatus.EXECUTING) for i in range(3)]
+    landing = add_story(runner, "landing", StoryStatus.LANDING)
+
+    async def scenario() -> list[str]:
+        sig, granted = Signal(), []
+        watch(runner, sig)
+        await pool.acquire("holder")
+
+        async def take(sid: str) -> None:
+            async with getattr(runner, which)(sid):
+                granted.append(sid)
+
+        tasks = []
+        for sid in (*aged, landing):
+            if sid == landing:
+                clock.now = runner_mod.SLOT_WAIT_LIMIT_S + 1
+            tasks.append(asyncio.create_task(take(sid)))
+            await sig.until(lambda sid=sid: sid in pool.waiting())
+        pool.release("holder")
+        await asyncio.wait_for(asyncio.gather(*tasks), WAIT)
+        return granted
+
+    expected = [landing, *aged] if landing_first else [*aged, landing]
+    assert asyncio.run(scenario()) == expected
+
+
+@pytest.mark.parametrize("newer_urgent", [False, True], ids=["normal", "urgent"])
+def test_of_two_landing_waiters_the_longest_wait_goes_first(newer_urgent):
+    async def scenario() -> None:
+        sig, clock, granted = Signal(), PoolClock(), []
+        pool = SlotPool("test", 1, sig.poke, clock=clock)
+        await pool.acquire("holder")
+        older = await _queue(pool, sig, "older", granted, landing=True)
+        clock.now = 1
+        newer = await _queue(
+            pool, sig, "newer", granted, landing=True, urgent=newer_urgent
+        )
+        pool.release("holder")
+        await asyncio.wait_for(older, WAIT)
+        assert granted == ["older"]
+        newer.cancel()
+        await asyncio.gather(newer, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_a_landing_waiter_at_max_slots_is_skipped():
+    async def scenario() -> None:
+        sig, granted = Signal(), []
+        pool = SlotPool("test", 2, sig.poke)
+        await pool.acquire("p1", project_id="p")
+        await pool.acquire("holder", project_id="q")
+        capped = await _queue(
+            pool, sig, "capped", granted, project_id="p", max_slots=1, landing=True
+        )
+        later = await _queue(pool, sig, "later", granted, project_id="q")
+        pool.release("holder")
+        await asyncio.wait_for(later, WAIT)
+        assert granted == ["later"] and pool.waiting() == ["capped"]
+        capped.cancel()
+        await asyncio.gather(capped, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
 def test_a_spec_run_without_a_gate_clears_the_start_clock(tmp_path):
     runner = make_runner(tmp_path, SlotGateway())
     since = runner_mod.utcnow() - timedelta(seconds=runner_mod.SLOT_WAIT_LIMIT_S + 1)
@@ -1424,3 +1547,143 @@ def test_a_spec_run_without_a_gate_clears_the_start_clock(tmp_path):
     with Session(runner.engine) as db:
         story = db.get(Story, sid)
         assert story.status == StoryStatus.HUMAN_REVIEW and story.startable_since is None
+
+
+# ---- short reviewer runs go before full verify runs ------------------------
+
+
+def _evidence(runner: StoryRunner, sid: str, worktree: Path):
+    return runner._review_evidence(
+        sid,
+        review_evidence.Ledger(changed_tests=["tests/test_calc.py"]),
+        [],
+        worktree=worktree,
+        project_root=str(worktree),
+        test_command="pytest",
+        deny_globs=(),
+        budget=60.0,
+        settings={},
+    )
+
+
+def test_a_queued_evidence_run_starts_before_an_earlier_full_verify(tmp_path, monkeypatch):
+    runner = make_runner(tmp_path, SlotGateway(), verify_command="true")
+    full = add_story(runner, "full verify", StoryStatus.EXECUTING)
+    short = add_story(runner, "mutation run", StoryStatus.AI_REVIEW)
+
+    async def scenario() -> list[str]:
+        sig = Signal(asyncio.get_running_loop())
+        watch(runner, sig)
+        verify = FakeVerify(sig)
+        verify.gate.set()
+        monkeypatch.setattr(runner_mod, "_run_verify_command", verify)
+
+        def fake_review(story_id, *args) -> None:
+            assert runner._test_pool.holders() == [story_id]
+            verify.started.append(story_id)
+
+        monkeypatch.setattr(runner, "_review_commands", fake_review)
+        runner._test_pool.resize(1)
+        await runner._test_pool.acquire("holder")
+        tv = asyncio.create_task(
+            runner._verify_and_fix(full, str(tmp_path), tmp_path, no_round, "t", MINIMAL_SPEC)
+        )
+        await sig.until(lambda: runner._test_pool.waiting() == [full])
+        te = asyncio.create_task(_evidence(runner, short, tmp_path))
+        await sig.until(lambda: runner._test_pool.waiting() == [full, short])
+        runner._test_pool.release("holder")
+        await asyncio.wait_for(asyncio.gather(tv, te), WAIT)
+        return verify.started
+
+    assert asyncio.run(scenario()) == [short, full]
+
+
+def test_cancelling_a_waiting_short_run_frees_its_place(tmp_path):
+    runner = make_runner(tmp_path, SlotGateway())
+    short = add_story(runner, "mutation run", StoryStatus.AI_REVIEW)
+
+    async def scenario() -> None:
+        sig, granted = Signal(), []
+        watch(runner, sig)
+        pool = runner._test_pool
+        pool.resize(1)
+        await pool.acquire("holder")
+        full = await _queue(pool, sig, "full", granted)
+        task = asyncio.create_task(_evidence(runner, short, tmp_path))
+        runner._tasks[short] = task
+        await sig.until(lambda: pool.waiting() == ["full", short])
+        assert await runner.cancel(short) is True
+        assert task.cancelled() and pool.waiting() == ["full"]
+        assert pool.holders() == ["holder"]
+        pool.release("holder")
+        await asyncio.wait_for(full, WAIT)
+        assert pool.holders() == ["full"]
+        pool.release("full")
+        assert pool.holders() == [] and pool.waiting() == []
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("waited", [0.0, runner_mod.SLOT_WAIT_LIMIT_S], ids=["fresh", "aged"])
+def test_short_runs_overtake_a_full_verify_at_most_twice(waited):
+    async def scenario() -> None:
+        sig, clock, granted = Signal(), PoolClock(), []
+        pool = SlotPool("test", 1, sig.poke, clock=clock)
+        await pool.acquire("holder")
+        tasks = [await _queue(pool, sig, "full", granted)]
+        clock.now = waited
+        tasks.append(await _queue(pool, sig, "s0", granted, short=True))
+        holder = "holder"
+        for i in range(1, 4):  # the short supply never runs dry
+            tasks.append(await _queue(pool, sig, f"s{i}", granted, short=True))
+            done = len(granted)
+            pool.release(holder)
+            await sig.until(lambda done=done: len(granted) > done)
+            holder = granted[-1]
+            assert pool.holders() == [holder]
+        assert granted == ["s0", "s1", "full"]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("first", ["urgent", "landing"])
+def test_a_normal_short_run_does_not_overtake_urgent_or_landing(first):
+    async def scenario() -> None:
+        sig, granted = Signal(), []
+        pool = SlotPool("test", 1, sig.poke)
+        await pool.acquire("holder")
+        kw = {first: True}
+        tasks = [
+            await _queue(pool, sig, first, granted, **kw),
+            await _queue(pool, sig, "short", granted, short=True),
+        ]
+        pool.release("holder")
+        await sig.until(lambda: granted == [first])
+        assert pool.holders() == [first] and pool.waiting() == ["short"]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_a_short_run_at_max_slots_is_skipped():
+    async def scenario() -> None:
+        sig, granted = Signal(), []
+        pool = SlotPool("test", 2, sig.poke)
+        await pool.acquire("p1", project_id="p")
+        await pool.acquire("holder", project_id="q")
+        full = await _queue(pool, sig, "full", granted, project_id="q")
+        capped = await _queue(
+            pool, sig, "capped", granted, project_id="p", max_slots=1, short=True
+        )
+        pool.release("holder")
+        await asyncio.wait_for(full, WAIT)
+        assert pool.holders() == ["p1", "full"] and pool.waiting() == ["capped"]
+        capped.cancel()
+        await asyncio.gather(capped, return_exceptions=True)
+
+    asyncio.run(scenario())

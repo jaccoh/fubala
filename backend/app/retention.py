@@ -21,9 +21,9 @@ from typing import Any
 from sqlalchemy.engine import Engine
 from sqlmodel import Session, select
 
-from . import workspaces
+from . import discards, workspaces
 from .models import Project, Story, StoryEvent, StoryStatus
-from .workspaces import WORKTREE_DIR, WorkspaceError
+from .workspaces import WORKTREE_DIR, WorkspaceError, scrub_child_env
 
 log = logging.getLogger(__name__)
 
@@ -51,6 +51,12 @@ class Plan:
     def add(self, **candidate: Any) -> None:
         self.candidates.append(candidate)
         self.totals[candidate["area"]] += candidate["bytes"]
+
+    def drop_worktrees(self, keys: set[tuple[str, str]]) -> None:
+        for c in list(self.candidates):
+            if c["area"] == "worktrees" and (c["root"], c["story_id"]) in keys:
+                self.candidates.remove(c)
+                self.totals[c["area"]] -= c["bytes"]
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -290,6 +296,14 @@ def plan(engine: Engine, settings: dict[str, Any], running: set[str]) -> Plan:
     with Session(engine) as db:
         _plan_worktrees(db, int(settings["retention_worktree_days"]), running, now, out)
         _plan_headless(db, int(settings["retention_headless_days"]), running, now, out)
+        subjects = {
+            (c["root"], c["story_id"]): discards.load(db, c["story_id"], c["root"])
+            for c in out.candidates
+            if c["area"] == "worktrees"
+        }
+    # git runs outside the session; unmerged code without a record is kept
+    kept = [subject for subject in subjects.values() if discards.pending(subject)]
+    out.drop_worktrees({(subject.root, subject.story_id) for subject in kept})
     _plan_db_backups(int(settings["retention_db_backup_days"]), now, out)
     _plan_caches(float(settings["retention_cache_limit_gib"]), out)
     return out
@@ -307,7 +321,7 @@ def _run_cache_cmd(argv: list[str], env: dict[str, str], home: Path) -> None:
     try:
         res = subprocess.run(
             argv,
-            env={**os.environ, **env},
+            env={**(scrub_child_env(dict(os.environ)) or {}), **env},
             capture_output=True,
             text=True,
             timeout=CACHE_CMD_TIMEOUT,
@@ -355,8 +369,14 @@ def sweep(engine: Engine, settings: dict[str, Any], running: set[str]) -> dict[s
             continue
         try:
             if area == "worktrees":
-                workspaces.discard(c["root"], sid)
-                # an unregistered dir survives `git worktree remove`
+                if not discards.remove(engine, sid, c["root"]):
+                    continue
+                # an unregistered dir survives `git worktree remove`; one
+                # that still holds code is kept
+                with Session(engine) as db:
+                    subject = discards.load(db, sid, c["root"])
+                if discards.pending(subject):
+                    continue
                 root = Path(c["root"])
                 for d in (root / WORKTREE_DIR / sid, root.parent / WORKTREE_DIR / sid):
                     shutil.rmtree(d, ignore_errors=True)

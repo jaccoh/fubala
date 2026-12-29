@@ -169,7 +169,7 @@ def _stub_names() -> list[str]:
         "combined_status", "all_statuses", "status_description", "branch_head",
         "compare_merge_base", "required_contexts", "pull_files",
         "merge_pull", "update_branch", "branch_merged", "delete_branch",
-        "find_latest_workflow_run", "rerun_workflow_run",
+        "find_latest_workflow_run", "rerun_workflow_run", "workflow_run",
         "close_pull", "create_pull_comment", "list_open_pulls", "pull_diff",
     }
     protocol = {

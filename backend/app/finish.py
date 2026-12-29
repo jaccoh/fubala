@@ -29,6 +29,8 @@ from .target_branch import story_target_branch
 FINAL = (StoryStatus.DONE, StoryStatus.FAILED, StoryStatus.SUPERSEDED)
 NO_CHANGES = "land failed: the story branch has no changes"
 UNAPPROVED = "land failed: no approved commit recorded; approve again"
+# the error of a story parked at the human gate because it may not be failed
+UNMERGED_FAILED = "failed with unmerged work: "
 
 
 @dataclass(frozen=True)
@@ -52,6 +54,10 @@ class Proof:
             return extra_commits_error(self.extra)
         if self.why == "unapproved":
             return UNAPPROVED
+        if self.why == "target_absent":
+            return (
+                f"land failed: target branch {self.branch} does not exist on the remote"
+            )
         if self.why == "mismatch":
             return f"land failed: merge commit {self.sha} does not match the approved work"
         return f"land failed: merge commit {self.sha} not found on {self.branch}"
@@ -71,9 +77,11 @@ def set_final(
     *,
     proof: Proof | None = None,
     no_code: str | None = None,
+    unmerged: bool | None = None,
 ) -> bool:
-    """Set a final status; False when a code story may not be done. Neither
-    commits nor publishes."""
+    """Set a final status; False when a code story may not be done, or may not
+    be failed: a story with a base_ref needs `unmerged=False` (unmerged_work).
+    Neither commits nor publishes."""
     if status not in FINAL:
         raise ValueError(f"not a final status: {status}")
     if status == StoryStatus.DONE and (story.kind or StoryKind.CODE) == StoryKind.CODE:
@@ -89,9 +97,75 @@ def set_final(
             story.merged = True
             story.merged_sha = proof.sha
             story.merged_branch = proof.branch
+            if not story_target_branch(db, story):
+                story.landed_sha = proof.sha
+    if (
+        status == StoryStatus.FAILED
+        and (story.kind or StoryKind.CODE) == StoryKind.CODE
+        and story.base_ref
+        and unmerged is not False
+    ):
+        return False
     story.status = status
     db.add(story)
     return True
+
+
+def is_parked(story: Story) -> bool:
+    """Is the story at the human gate because it holds unmerged work?"""
+    return story.status == StoryStatus.HUMAN_REVIEW and (story.error or "").startswith(
+        UNMERGED_FAILED
+    )
+
+
+def unmerged_work(db: Session, story: Story) -> bool | None:
+    """Does the story hold own commits or changes that are not merged? None
+    when git cannot tell. Local git only: no fetch."""
+    if (story.kind or StoryKind.CODE) != StoryKind.CODE or not story.base_ref:
+        return False
+    project = db.get(Project, story.project_id) if story.project_id else None
+    root = (project.root if project else None) or load_settings(db.get_bind()).get(
+        "project_root"
+    )
+    if not root:
+        return None
+    try:
+        branch = f"fubala/{story.id}"
+        heads = [
+            workspaces.resolve_sha(root, f"refs/heads/{branch}"),
+            workspaces.resolve_sha(root, workspaces.tracking(branch)),
+            story.pushed_sha,
+        ]
+        wt = workspaces.worktree_path(root, story.id)
+        if wt.exists():
+            if workspaces.unsaved_paths(wt):
+                return True
+            heads.append(workspaces.worktree_head(wt))
+        if not workspaces.resolve_sha(root, story.base_ref):
+            return None
+        heads = {head for head in heads if head}
+        if not heads:
+            return False
+        target = story_target_branch(db, story)
+        if not target and project is not None and project.delivery == ProjectDelivery.PUSH:
+            target = project.pr_base_branch
+        target = target or workspaces.current_branch(root)
+        if not target:
+            return None
+        side = workspaces.tracking(target)
+        if not workspaces.resolve_sha(root, side):
+            side = f"refs/heads/{target}"
+        unknown = False
+        for head in heads:
+            own = [workspaces.own_work(root, head, ref) for ref in (story.base_ref, side)]
+            if False in own:
+                continue
+            if None not in own:
+                return True
+            unknown = True
+        return None if unknown else False
+    except (workspaces.WorkspaceError, OSError):
+        return None
 
 
 def clear_approval(story: Story) -> None:
@@ -104,8 +178,15 @@ def merged_state(story: Story) -> str | None:
         return None
     if story.no_code_reason:
         return "no_code"
+    if story.merged:
+        return "yes"
+    # a base_ref means the story is being coded again
+    if story.discard_reason and (
+        not story.base_ref or story.status == StoryStatus.SUPERSEDED
+    ):
+        return "discarded"
     if story.merged is not None:
-        return "yes" if story.merged else "no"
+        return "no"
     if not story.base_ref and story.status != StoryStatus.DONE:
         return "no"
     return "not_checked"
@@ -206,7 +287,10 @@ def _on_target(ctx: _Ctx, sha: str) -> bool | None:
     return workspaces.is_ancestor(ctx.root, sha, workspaces.tracking(ctx.target))
 
 
-def _unknown(cause: str = "git cannot compare the commits") -> Proof:
+_UNCOMPARABLE = "git cannot compare the commits"
+
+
+def _unknown(cause: str = _UNCOMPARABLE) -> Proof:
     return Proof(None, why=cause)
 
 
@@ -248,11 +332,16 @@ def _old_tips(db: Session, story: Story, ctx: _Ctx) -> list[str]:
         for data in _notes(db, story.id)
         if data.get("approval") is True and data.get("approved_sha") == approved
     ]
-    return [
-        str(tip)
-        for tip in tips
-        if tip and workspaces.is_ancestor(ctx.root, approved, str(tip)) is False
-    ]
+    old = []
+    for tip in tips:
+        if not tip or not workspaces.resolve_sha(ctx.root, str(tip)):
+            continue
+        holds = workspaces.is_ancestor(ctx.root, approved, str(tip))
+        if holds is None:
+            raise workspaces.WorkspaceError(_UNCOMPARABLE)
+        if not holds:
+            old.append(str(tip))
+    return old
 
 
 def _after_landing(ctx: _Ctx, sha: str) -> bool | None:
@@ -279,18 +368,23 @@ def check_approval(db: Session, story: Story, head: str) -> None:
         sides.append(local if has_local else "HEAD")
     elif not sides:
         sides.append(local if has_local else ctx.base_ref or "HEAD")
-    if head and all(workspaces.own_work(ctx.root, head, side) is True for side in sides):
+    if not head:
+        raise workspaces.NoOwnWorkError(NO_CHANGES)
+    own = [workspaces.own_work(ctx.root, head, side) for side in sides]
+    if all(answer is True for answer in own):
         return
     # the approved work may already be on the target
     approved = story.approved_sha
-    if (
-        head
-        and approved
-        and workspaces.is_ancestor(ctx.root, approved, head)
-        and (_confirmed(db, story) or _after_landing(ctx, approved) is True)
-    ):
-        return
-    raise workspaces.NoOwnWorkError(NO_CHANGES)
+    holds = landed = False
+    if approved:
+        holds = workspaces.is_ancestor(ctx.root, approved, head)
+        landed = _confirmed(db, story) or _after_landing(ctx, approved)
+        if holds and landed is True:
+            return
+    # refuse only when both checks certainly fail
+    if False in own and (holds is False or landed is False):
+        raise workspaces.NoOwnWorkError(NO_CHANGES)
+    raise workspaces.RemoteError(_UNCOMPARABLE)
 
 
 def record_approval(
@@ -317,7 +411,8 @@ def record_approval(
 
 
 def check_commits(db: Session, story: Story, head: str) -> tuple[bool | None, list[str]]:
-    """Did only target merges follow the approval up to `head`?"""
+    """Did only target merges follow the approval up to `head`? When that is
+    unknown (None), the list holds one string: the cause."""
     approved = story.approved_sha
     if not approved:
         return False, [head]
@@ -325,8 +420,8 @@ def check_commits(db: Session, story: Story, head: str) -> tuple[bool | None, li
         return True, []
     try:
         ctx = _context(db, story)
-    except (workspaces.WorkspaceError, forge_errors.PullRequestError):
-        return None, []
+    except (workspaces.WorkspaceError, forge_errors.PullRequestError) as e:
+        return None, [f"cannot tell where the story lands: {e}"]
     recorded = _recorded_merges(db, story.id)
 
     def run() -> tuple[bool | None, list[str]]:
@@ -338,14 +433,14 @@ def check_commits(db: Session, story: Story, head: str) -> tuple[bool | None, li
                 [workspaces.tracking(ctx.target)],
                 recorded,
             )
-        except workspaces.WorkspaceError:
-            return None, []
+        except workspaces.WorkspaceError as e:
+            return None, [f"git cannot compare the commits: {e}"]
 
     result = run()
     if result[0] is not True:
         fetched = _fetch(ctx)
         if fetched is None:
-            return None, []
+            return None, [_UNREADABLE]
         branch_fetched = _fetch(ctx, f"fubala/{story.id}")
         result = run()
         if (
@@ -356,7 +451,86 @@ def check_commits(db: Session, story: Story, head: str) -> tuple[bool | None, li
             and not workspaces.resolve_sha(ctx.root, approved)
         ):
             return False, [workspaces.resolve_sha(ctx.root, head)]
+        if result[0] is None:
+            if fetched is False:
+                return None, [
+                    f"the target branch {ctx.target} does not exist on the remote"
+                ]
+            return None, result[1] or [_UNCOMPARABLE]
+    elif result[0] is None:
+        return None, result[1] or [_UNCOMPARABLE]
     return result
+
+
+# ---- a lasting unknown commit check ------------------------------------------
+
+WAIT_NOTE_AFTER = 3
+# story id -> (approved_sha, unknown checks in a row, cause); in memory only
+_waits: dict[str, tuple[str | None, int, str]] = {}
+
+
+def _wait_text(cause: str) -> str:
+    return f"waiting: cannot check the commits after the approval: {cause}"
+
+
+def land_wait(story: Story) -> str | None:
+    """Why a landing story waits on its commit check, once that lasts."""
+    approved, count, cause = _waits.get(story.id, (None, 0, ""))
+    if (
+        story.status != StoryStatus.LANDING
+        or count < WAIT_NOTE_AFTER
+        or approved != story.approved_sha
+    ):
+        return None
+    return _wait_text(cause)
+
+
+def _publish(db: Session, story: Story) -> None:
+    from .events import bus
+    from .runner import story_payload
+
+    project = db.get(Project, story.project_id) if story.project_id else None
+    payload = story_payload(story, project.executor if project else None)
+    bus.publish("story", {"story": payload})
+
+
+def note_commit_check(
+    db: Session, story: Story, ok: bool | None, bad: list[str]
+) -> None:
+    """Count the unknown answers of `check_commits` in a row; the third writes
+    one note per approval and commits. A known answer resets the count."""
+    from .guardrails import redact_secrets
+    from .runner import record_event
+
+    if ok is not None:
+        if _waits.pop(story.id, (None, 0, ""))[1] >= WAIT_NOTE_AFTER:
+            _publish(db, story)
+        return
+    approved = story.approved_sha
+    seen, count, _ = _waits.get(story.id, (approved, 0, ""))
+    count = count + 1 if seen == approved else 1
+    cause = redact_secrets(bad[0] if bad else _UNCOMPARABLE)
+    _waits[story.id] = (approved, count, cause)
+    if count != WAIT_NOTE_AFTER:
+        return
+    if not any(
+        data.get("commit_check_unknown") is True and data.get("approved_sha") == approved
+        for data in _notes(db, story.id)
+    ):
+        record_event(
+            db,
+            story.id,
+            "note",
+            {
+                "commit_check_unknown": True,
+                "approved_sha": approved,
+                "cause": cause,
+                "reason": _wait_text(cause),
+                "feedback": False,
+            },
+        )
+        db.commit()
+    _publish(db, story)
 
 
 def fetched_head(db: Session, story: Story) -> str:
@@ -401,12 +575,21 @@ def _landed_head(
     if merge in (head, approved):
         return merge
     if len(sides) >= 2:
-        if workspaces.is_ancestor(ctx.root, approved, sides[1]):
+        on_second = workspaces.is_ancestor(ctx.root, approved, sides[1])
+        if on_second is None:
+            return None
+        if on_second:
             return sides[1]
-        if workspaces.is_ancestor(ctx.root, approved, sides[0]):
+        on_first = workspaces.is_ancestor(ctx.root, approved, sides[0])
+        if on_first is None:
+            return None
+        if on_first:
             return merge  # a fast-forward to a target merge
         return sides[1]
-    if workspaces.is_ancestor(ctx.root, approved, merge):
+    on_merge = workspaces.is_ancestor(ctx.root, approved, merge)
+    if on_merge is None:
+        return None
+    if on_merge:
         return merge  # fast-forward
     if head and sides:
         matches = workspaces.merged_tree_matches(ctx.root, sides[0], head, merge)
@@ -439,14 +622,17 @@ def prove_pr(
         _fetch(ctx, f"fubala/{story.id}")  # best effort: the forge may have deleted it
         merge = workspaces.resolve_sha(ctx.root, str(merge_sha))
         found = {"sha": merge, "branch": ctx.target, "approved": approved}
+        if not workspaces.resolve_sha(ctx.root, approved):
+            return _unknown("the approved commit is not in the repository")
         landed = _landed_head(ctx, merge, head_sha, approved)
         if landed is None:
             return _unknown()
         if not landed:
             return Proof(False, why="mismatch", **found)
-        if not workspaces.resolve_sha(ctx.root, approved):
-            return _unknown("the approved commit is not in the repository")
-        if not workspaces.is_ancestor(ctx.root, approved, landed):
+        holds = workspaces.is_ancestor(ctx.root, approved, landed)
+        if holds is None:
+            return _unknown()
+        if not holds:
             return Proof(False, why="older_head", head=landed, **found)
         sides = workspaces.parents(ctx.root, merge)
         # the target as it was before the landing: M^1, unless a fast-forward
@@ -483,6 +669,8 @@ def prove_member(
     try:
         ctx = _context(db, story)
         fetched = _fetch(ctx)
+        if fetched is False:
+            return Proof(False, branch=ctx.target, why="target_absent")
         if fetched is not True:
             return _unknown(_UNREADABLE)
         tip = workspaces.tracking(ctx.target)
@@ -490,7 +678,12 @@ def prove_member(
         before = [base_sha] if base_sha else []
         if merge_sha:
             merge = workspaces.resolve_sha(ctx.root, str(merge_sha))
-            if not merge or not workspaces.is_ancestor(ctx.root, merge, tip):
+            if not merge:
+                return Proof(False, why="absent")
+            on_target = workspaces.is_ancestor(ctx.root, merge, tip)
+            if on_target is None:
+                return _unknown()
+            if not on_target:
                 return Proof(False, why="absent")
             head = workspaces.resolve_sha(ctx.root, batch_head) if batch_head else ""
             sides = workspaces.parents(ctx.root, merge)
@@ -511,10 +704,17 @@ def prove_member(
                     return Proof(False, why="absent")
                 landed, sha = head, merge  # squash
                 before = before or sides[:1]
-        if not workspaces.is_ancestor(ctx.root, pushed, landed):
+        in_landed = workspaces.is_ancestor(ctx.root, pushed, landed)
+        if in_landed is None:
+            return _unknown()
+        if not in_landed:
             return Proof(False, why="absent")
-        if base_sha and workspaces.is_ancestor(ctx.root, pushed, base_sha):
-            return Proof(False, why="in_base")
+        if base_sha:
+            in_base = workspaces.is_ancestor(ctx.root, pushed, base_sha)
+            if in_base is None:
+                return _unknown()
+            if in_base:
+                return Proof(False, why="in_base")
         ok, bad = workspaces.only_target_merges(
             ctx.root,
             approved,
@@ -538,40 +738,83 @@ def prove_member(
 
 
 def prove_confirm(db: Session, story: Story, merge_sha: str) -> Proof:
-    """A named commit on the remote target carries the approved work."""
+    """A named commit on the remote target is the one that landed the approved
+    work: the proof of a merged PR whose head is the approved commit."""
     approved = story.approved_sha
     if not approved:
         return Proof(False, why="unapproved")
+    proof = prove_pr(db, story, merge_sha, approved)
+    if proof.why != "mismatch":
+        return proof
+    # a squash that took in later commits matches the branch tip, not the approval
     try:
         ctx = _context(db, story)
-        on = _on_target(ctx, merge_sha)
-        if on is None:
-            return _unknown(_UNREADABLE)
-        if not on:
-            return Proof(False, sha=merge_sha, branch=ctx.target)
-        merge = workspaces.resolve_sha(ctx.root, merge_sha)
-        found = {"sha": merge, "branch": ctx.target, "approved": approved}
-        confirmed = _confirmed(db, story)
-        _fetch(ctx, f"fubala/{story.id}")
-        if workspaces.is_ancestor(ctx.root, approved, workspaces.tracking(ctx.target)):
-            own = True if confirmed else _after_landing(ctx, approved)
-        else:
-            sides = workspaces.parents(ctx.root, merge)
-            matches = (
-                workspaces.merged_tree_matches(ctx.root, sides[0], approved, merge)
-                if sides
-                else False
-            )
-            if matches is None:
-                return _unknown()
-            if not matches:
-                return Proof(False, why="mismatch", **found)
-            own = True if confirmed else workspaces.own_work(ctx.root, approved, sides[0])
-        if own is not True:
-            return _unknown() if own is None else Proof(False, why="no_changes", **found)
-        return Proof(True, **found)
+        branch = f"fubala/{story.id}"
+        if _fetch(ctx, branch) is True:
+            tip = workspaces.resolve_sha(ctx.root, workspaces.tracking(branch))
+            if tip and tip != approved:
+                return prove_pr(db, story, merge_sha, tip)
     except (workspaces.WorkspaceError, forge_errors.PullRequestError) as e:
         return _unknown(str(e))
+    return proof
+
+
+# ---- audit of done stories (merged_audit.py) ---------------------------------
+
+
+def prove_audit(db: Session, story: Story, fetched: dict) -> Proof:
+    """approved_sha, or pushed_sha when there is none, is own work on the remote
+    target. `fetched` keeps one fetch per root and target over many stories."""
+    approved = story.approved_sha
+    sha = approved or story.pushed_sha
+    if not sha:
+        return _unknown("no approved or pushed commit recorded")
+    try:
+        ctx = _context(db, story)
+        key = (ctx.root, ctx.target)
+        if key not in fetched:
+            fetched[key] = _fetch(ctx)
+        if fetched[key] is None:
+            return _unknown(_UNREADABLE)
+        if not fetched[key]:
+            return _unknown(f"the target branch {ctx.target} does not exist on the remote")
+        kind = "approved" if approved else "pushed"
+        if not workspaces.resolve_sha(ctx.root, sha):
+            return _unknown(f"the {kind} commit {sha[:12]} is not in the repository")
+        on = workspaces.is_ancestor(ctx.root, sha, workspaces.tracking(ctx.target))
+        if on is None:
+            return _unknown()
+        if not on:
+            return Proof(False, why=f"the {kind} commit {sha[:12]} is not on {ctx.target}")
+        if not (approved and _confirmed(db, story)):
+            own = _after_landing(ctx, sha)
+            if own is not True:
+                return _unknown(
+                    _UNCOMPARABLE
+                    if own is None
+                    else f"cannot show that {sha[:12]} is the story's own work"
+                )
+        return Proof(True, sha=sha, branch=ctx.target)
+    except (workspaces.WorkspaceError, forge_errors.PullRequestError, OSError) as e:
+        return _unknown(str(e))
+
+
+def store_audit_proof(db: Session, story_id: str, proof: Proof) -> bool:
+    """Store a proof of `prove_audit` if the story still wants one. No commit."""
+    story = db.get(Story, story_id, populate_existing=True)
+    if (
+        proof.ok is not True
+        or story is None
+        or story.status != StoryStatus.DONE
+        or story.merged is not None
+        or story.no_code_reason
+    ):
+        return False
+    story.merged = True
+    story.merged_sha = proof.sha
+    story.merged_branch = proof.branch
+    db.add(story)
+    return True
 
 
 # ---- no code ----------------------------------------------------------------
@@ -594,7 +837,10 @@ def unlanded_work(db: Session, story: Story) -> str | None:
         refs = [f"refs/heads/{branch}"]
         if workspaces.has_origin(ctx.root):
             remote = _fetch(ctx, branch)
-            if _fetch(ctx) is not True or remote is None:
+            fetched = _fetch(ctx)
+            if fetched is False:
+                return f"the target branch origin/{ctx.target} does not exist"
+            if fetched is not True or remote is None:
                 return "the remote cannot be read"
             if remote:
                 refs.append(workspaces.tracking(branch))

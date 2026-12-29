@@ -11,4 +11,5 @@
 - [Postgres move](design/postgres/README.md): the design and the coordinator decisions.
 - [Postgres cutover and rollback runbook](design/postgres/cutover.md).
 - [Example: Azure DevOps project](examples/azure-devops-project.json).
+- [Example: session start hook](examples/fubala-session-start.py): prints the memory start pack in Claude Code.
 - [Board screenshot](images/board.png).

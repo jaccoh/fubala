@@ -927,3 +927,25 @@ def test_reap_script_with_nothing_to_kill_prints_nothing(tmp_path):
     script = pods.reap_script(proc=str(root), kill="/bin/false", grace=0)
     res = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=30)
     assert res.returncode == 0 and res.stdout == ""
+
+
+@pytest.mark.parametrize(
+    ("test", "verify", "expected"),
+    [
+        (
+            "uv run pytest -q",
+            "cd backend && uv run pytest -q -n auto && npm test",
+            "uv run pytest -q -n auto --maxprocesses=4",
+        ),
+        (
+            "cd backend && pytest && ruff check",
+            "pytest --numprocesses=8 --maxprocesses 2",
+            "cd backend && pytest -n 8 --maxprocesses=2 && ruff check",
+        ),
+        ("pytest -q", "pytest -q && head -n 5 log", "pytest -q"),
+        ("pytest -q -n 2", "pytest -n auto", "pytest -q -n 2"),
+        ("make test", "pytest -n auto", "make test"),
+    ],
+)
+def test_match_xdist_follows_the_verify_command(test, verify, expected):
+    assert pods.match_xdist(test, verify) == expected

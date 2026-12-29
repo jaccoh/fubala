@@ -202,9 +202,11 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     }),
-  deleteStory: async (id: string) => {
-    const res = await fetch(`${BASE}/stories/${id}`, { method: "DELETE" });
-    if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  /** `reason` is required by the server when the story holds unmerged code. */
+  deleteStory: async (id: string, reason = "") => {
+    const query = new URLSearchParams({ by: "human", reason });
+    const res = await fetch(`${BASE}/stories/${id}?${query}`, { method: "DELETE" });
+    if (!res.ok) await json(res); // throws with the server's detail
   },
   storyAction: (
     id: string,
@@ -269,11 +271,11 @@ export const api = {
     }),
   /** Retry at stage "queued" on a fresh branch from the target tip (POST
    * /retry with fresh_branch). 400/409 when the story state forbids it. */
-  retryFresh: (id: string, by: string) =>
+  retryFresh: (id: string, by: string, reason: string) =>
     req<Story>(`/stories/${id}/retry`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ stage: "queued", fresh_branch: true, by }),
+      body: JSON.stringify({ stage: "queued", fresh_branch: true, by, reason }),
     }),
 
   // ---- projects -------------------------------------------------------
@@ -337,6 +339,7 @@ export const api = {
       train_max?: number;
       brief_token_budget?: number;
       brief_in_spec_prompt?: boolean;
+      memory_in_prompts?: boolean;
       code_graph_enabled?: boolean;
       pr_api_base?: string;
     pr_web_base?: string;

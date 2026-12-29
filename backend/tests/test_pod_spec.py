@@ -341,7 +341,9 @@ def test_large_prompt_goes_through_a_file(tmp_path):
     )
     assert rc == 0 and "result" in out
     _env, argv = parse_frame(kube.frames[0])
-    assert argv[:3] == ["sh", "-c", 'f=$1; shift; exec "$@" <"$f"']
+    assert argv[:3] == [
+        "sh", "-c", 'f=$1; shift; exec <"$f" || exit 125; rm -f "$f"; exec "$@"'
+    ]  # fmt: skip
     assert big not in argv
     spill = [s for a, s in kube.execs if a[-2:-1] == ["_"] and s == f"{len(raw)}\n".encode() + raw]
     assert spill

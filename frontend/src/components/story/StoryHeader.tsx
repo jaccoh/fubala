@@ -1,3 +1,4 @@
+import { MergedBadge } from "@/components/MergedBadge";
 import type { Project, Story } from "@/types";
 
 /** Panel header: title plus the mono metadata line and the ✕ close button. */
@@ -24,6 +25,7 @@ export function StoryHeader({
           {live.spec_version > 0 && ` · spec v${live.spec_version}`}
           {live.approved_by && ` · approved by ${live.approved_by}`}
         </p>
+        <MergedBadge story={live} />
       </div>
       <button
         onClick={onClose}

@@ -1,8 +1,11 @@
+import atexit
+import contextlib
 import glob
 import logging
 import os
 import shutil
 import subprocess
+import tempfile
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -10,14 +13,97 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
+from sqlalchemy.engine import Engine, make_url
 
-from app import retention, settings_store
-from app.db import init_db, session_scope
-from app.main import create_app
-from app.models import Project, StoryStatus
-from app.providers import Delta, Usage
-from app.routers import stories as stories_router
-from app.runner import StoryRunner
+# The suite opens no database but its own. A run can inherit the server's env
+# (26 Dec: a verify inside the server pod wrote into the live database), so
+# this runs before any other app import, in the controller and in every xdist
+# worker.
+os.environ.pop("FUBALA_DATABASE_URL", None)
+_db_dir = tempfile.mkdtemp(prefix="fubala-test-db-")
+atexit.register(shutil.rmtree, _db_dir, ignore_errors=True)
+# the default is the developer's real backend/data/fubala.db
+os.environ["FUBALA_DATABASE_PATH"] = os.path.join(_db_dir, "fubala.db")
+
+from app.config import Settings  # noqa: E402
+
+Settings.model_config["env_file"] = None  # .env must not restore the URL
+
+_TMP_ROOT = Path(tempfile.gettempdir()).resolve()
+_pytest_config = None
+_foreign_engine = False
+
+
+def _pg_key(url):
+    """(host, port, database) as the driver sees it: the query overrides."""
+    url = make_url(url)
+    return (
+        url.query.get("host", url.host),
+        int(url.query.get("port", url.port or 5432)),
+        url.query.get("dbname", url.database),
+    )
+
+
+_allowed_pg = set()
+if os.environ.get("FUBALA_TEST_DATABASE_URL"):
+    _allowed_pg.add(_pg_key(os.environ["FUBALA_TEST_DATABASE_URL"]))
+
+
+def _is_test_database(url) -> bool:
+    backend = url.get_backend_name()
+    if backend == "sqlite":
+        if url.database in (None, "", ":memory:"):
+            return True
+        path = Path(url.database).resolve()
+        if path.is_relative_to(_TMP_ROOT):
+            return True
+        factory = getattr(_pytest_config, "_tmp_path_factory", None)
+        return factory is not None and path.is_relative_to(factory.getbasetemp().resolve())
+    if backend in ("postgresql", "postgres"):
+        key = _pg_key(url)
+        # .example hosts never resolve
+        return key in _allowed_pg or str(key[0]).endswith(".example")
+    return False
+
+
+_engine_init = Engine.__init__
+
+
+def _guarded_engine_init(self, *args, **kwargs):
+    global _foreign_engine
+    _engine_init(self, *args, **kwargs)
+    if _is_test_database(self.url):
+        return
+    _foreign_engine = True
+    shown = self.url.difference_update_query(["password"]).render_as_string(hide_password=True)
+    message = f"FUBALA TEST GUARD: refused an engine for a non-test database: {shown}"
+    # pytest captures fd 2 during a test: suspend that so the line is seen
+    capture = _pytest_config and _pytest_config.pluginmanager.getplugin("capturemanager")
+    with capture.global_and_fixture_disabled() if capture else contextlib.nullcontext():
+        os.write(2, (message + "\n").encode())
+    raise RuntimeError(message)
+
+
+Engine.__init__ = _guarded_engine_init
+
+
+def _exit_on_foreign_engine() -> None:
+    """App code may swallow the guard's raise, so the hooks end the session."""
+    if _foreign_engine:
+        pytest.exit("FUBALA TEST GUARD: a non-test database was opened", returncode=2)
+
+
+def pytest_collection_finish(session):
+    _exit_on_foreign_engine()
+
+
+from app import retention, settings_store  # noqa: E402
+from app.db import init_db, session_scope  # noqa: E402
+from app.main import create_app  # noqa: E402
+from app.models import Project, StoryStatus  # noqa: E402
+from app.providers import Delta, Usage  # noqa: E402
+from app.routers import stories as stories_router  # noqa: E402
+from app.runner import StoryRunner  # noqa: E402
 
 # the shipped defaults, snapshotted before any fixture touches them
 PRODUCT_DEFAULTS = dict(settings_store.DEFAULTS)
@@ -89,7 +175,8 @@ def pytest_configure(config):
     """Opt-in (FUBALA_TEST_TRACEMALLOC=1): start tracemalloc in each xdist worker
     or in a standalone run. Never in the xdist controller: it runs no tests and
     holds the TestReports, so tracing it costs memory and says nothing."""
-    global _trace
+    global _trace, _pytest_config
+    _pytest_config = config
     if os.environ.get(TRACEMALLOC_ENV) != "1":
         return
     if hasattr(config, "workerinput"):
@@ -161,6 +248,7 @@ def pytest_runtest_logfinish(nodeid, location):
     worker's RSS and the container's cgroup memory, to find tests or fixtures
     that grow memory. fd 2 is inherited by xdist workers, so the lines reach
     the job log."""
+    _exit_on_foreign_engine()
     if os.environ.get(MODULE_MEM_ENV) == "1":
         rec = _modmem.setdefault(nodeid.split("::")[0], [_rss_mb()] * 3)
         rec[1] = _rss_mb()
@@ -249,8 +337,6 @@ def _dispose_engines(monkeypatch, _pg_admin_engine):
     (Engine.__init__), so factories imported by name are covered too, and
     every engine a test made is disposed at teardown, on SQLite too (undisposed
     engines kept memory alive across the run: CI backend OOMKilled at 4Gi)."""
-    from sqlalchemy.engine import Engine
-
     made = []
     original_init = Engine.__init__
 
@@ -294,7 +380,9 @@ def _memory_pg_server():
         raise RuntimeError(f"ephemeral_pg.sh start failed: {started.stderr}")
     datadir = started.stderr.strip().splitlines()[-1]
     try:
-        yield started.stdout.strip().splitlines()[-1]
+        url = started.stdout.strip().splitlines()[-1]
+        _allowed_pg.add(_pg_key(url))
+        yield url
     finally:
         subprocess.run(["bash", str(_EPHEMERAL_PG), "stop", datadir], check=True, timeout=60)
 
@@ -638,6 +726,14 @@ def legacy_review(monkeypatch):
 
     monkeypatch.setattr(StoryRunner, "__init__", init)
     monkeypatch.setattr(StoryRunner, "_review_evidence", evidence)
+
+
+@pytest.fixture(autouse=True)
+def _no_commit_check_waits():
+    """The unknown-check counter is process memory: each test starts at zero."""
+    from app import finish
+
+    finish._waits.clear()
 
 
 @pytest.fixture

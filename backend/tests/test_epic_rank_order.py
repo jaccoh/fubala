@@ -174,6 +174,21 @@ def test_start_limit_puts_a_normal_story_before_a_newer_urgent_one(waited, order
     assert _ids(_fair([urgent, normal])) == order
 
 
+def test_past_the_start_limit_urgent_goes_first_then_the_longest_wait():
+    normal = _story("n")
+    old, new = _story("u_old", urgent=True), _story("u_new", urgent=True)
+    normal.startable_since = NOW - timedelta(seconds=SLOT_WAIT_LIMIT_S + 3)
+    old.startable_since = NOW - timedelta(seconds=SLOT_WAIT_LIMIT_S + 2)
+    new.startable_since = NOW - timedelta(seconds=SLOT_WAIT_LIMIT_S + 1)
+    assert _ids(_fair([normal, new, old])) == ["u_old", "u_new", "n"]
+
+
+def test_aged_urgent_leads_the_aged_normal_in_its_project():
+    s = [_story("n"), _story("u", urgent=True)]
+    out = epic_rank_order(s, {"n": 1, "u": 9}, {"n", "u"})
+    assert _ids(out) == ["u", "n"]
+
+
 def test_aged_stories_lead_their_project_oldest_first():
     s = [_story("u", urgent=True), _story("new"), _story("old"), _story("r1")]
     s[1].startable_since = NOW - timedelta(seconds=SLOT_WAIT_LIMIT_S + 1)

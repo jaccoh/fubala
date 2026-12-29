@@ -10,11 +10,14 @@ no real token is used here: the subprocess is mocked or a fake `claude`.
 import asyncio
 import json
 import logging
+import os
+import time
 from types import SimpleNamespace
 
 import pytest
 
 from app import headless as hx
+from app import runner
 from app.headless import HeadlessConfig
 from app.presets import PRESETS
 from app.providers import claude_code as cc
@@ -530,3 +533,81 @@ def test_a_limit_that_looks_like_a_marker_is_still_hard():
     for limit in (40100, 1302):
         error = OutputLimitError(f"answer over the output limit ({limit}, x)")
         assert classify_provider_error(error) == "hard"
+
+
+# ---- a late stdin must not reach the CLI as an empty prompt ------------------
+
+NO_PROMPT_TEXT = (
+    "Warning: no stdin data received in 3s, proceeding without it. If piping from "
+    "a slow command, redirect stdin explicitly: < /dev/null to skip, or wait longer.\n"
+    "Error: Input must be provided either through stdin or as a prompt argument "
+    "when using --print"
+)
+
+
+def install_impatient_claude(tmp_path, monkeypatch) -> None:
+    """A fake `claude` on PATH that, like the real one, waits 3s for stdin and
+    then fails with NO_PROMPT_TEXT; otherwise it echoes the prompt (an AI review
+    prompt is approved)."""
+    script = tmp_path / "claude"
+    script.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, select, sys\n"
+        "if not select.select([sys.stdin], [], [], 3)[0]:\n"
+        f"    sys.exit({NO_PROMPT_TEXT!r})\n"
+        "prompt = sys.stdin.read()\n"
+        "if prompt.startswith('=== AI REVIEW REQUEST ==='):\n"
+        "    prompt = 'looks right\\n\\nVERDICT: APPROVED'\n"
+        "print(json.dumps({'type': 'result', 'is_error': False,\n"
+        "                  'result': prompt, 'usage': {}}))\n"
+    )
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+
+
+def stall_after_spawn(monkeypatch, *, nth: int = 1, seconds: float = 4.0) -> None:
+    """Block the event loop right after the `nth` CLI child was started."""
+    real = asyncio.create_subprocess_exec
+    spawned: list[str] = []
+
+    async def stalled(*argv, **kw):
+        proc = await real(*argv, **kw)
+        if argv[0] == hx.CLAUDE_BIN:
+            spawned.append(argv[0])
+            if len(spawned) == nth:
+                time.sleep(seconds)  # deliberately blocking: the loop lag
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", stalled)
+
+
+@pytest.mark.parametrize("token_ceiling", [0, 1000], ids=["spawn", "spawn_streaming"])
+def test_a_stalled_loop_still_delivers_the_whole_prompt(tmp_path, monkeypatch, token_ceiling):
+    install_impatient_claude(tmp_path, monkeypatch)
+    stall_after_spawn(monkeypatch)
+    prompt = "x" * 200_000 + "end"  # more than a pipe buffer holds
+    text, _usage = asyncio.run(
+        cc.run_cli_agent(
+            _resolved(), TOKEN, [{"role": "user", "content": prompt}],
+            cwd=None, token_ceiling=token_ceiling,
+        )  # fmt: skip
+    )
+    assert text == prompt
+
+
+def test_the_missing_prompt_error_is_named_and_retried(monkeypatch):
+    _mock_spawn(monkeypatch, rc=1, err=NO_PROMPT_TEXT.encode())
+    with pytest.raises(GatewayError) as e:
+        _run([{"role": "user", "content": "hi"}])
+    assert "started without its prompt (stdin arrived late)" in str(e.value)
+    assert "Input must be provided" in str(e.value)
+    assert runner.classify_provider_error(e.value) == "server_error"
+
+
+def test_the_stdin_warning_alone_stays_a_hard_error(monkeypatch):
+    warning = NO_PROMPT_TEXT.split("\n")[0] + "\nError: something else"
+    _mock_spawn(monkeypatch, rc=1, err=warning.encode())
+    with pytest.raises(GatewayError) as e:
+        _run([{"role": "user", "content": "hi"}])
+    assert "started without its prompt" not in str(e.value)
+    assert runner.classify_provider_error(e.value) == "hard"

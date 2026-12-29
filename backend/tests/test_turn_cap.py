@@ -112,8 +112,8 @@ def test_turn_cap_red_verify_fails_with_todays_error(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}")
     with TestClient(create_app(gateway=gw)) as client:
         final = _run_story(client, repo, "capped red", "false")
-        assert final["status"] == "failed"
-        assert final["error"] == REASON
+        assert final["status"] == "human_review"  # holds work: never failed
+        assert final["error"] == f"failed with unmerged work: {REASON}"
         assert final["verify_result"]["passed"] is False
         assert not _turn_cap_story_notes(client.app.state.engine, final["id"])
         assert not [p for p in gw.prompts if p.startswith("=== CODE REVIEW REQUEST")]
@@ -150,8 +150,8 @@ def test_turn_cap_in_reject_retry_round_fails_as_today(tmp_path, monkeypatch):
         sid = _takein_story_to_review_gate(client, repo, "capped retry", "true")
         final, events = _reject_and_wait(client, sid)
         assert cli_calls(log, "reject_retry")
-        assert final["status"] == "failed"
-        assert final["error"] == REASON
+        assert final["status"] == "human_review"  # holds work: never failed
+        assert final["error"] == f"failed with unmerged work: {REASON}"
         assert not any(e["kind"] == "verify" for e in events)
         assert not any(
             json.loads(e["data"]).get("kind") == "coder_turn_cap"
@@ -175,8 +175,8 @@ def test_turn_cap_in_first_round_after_reject_fails_as_today(tmp_path, monkeypat
         use_script_fake(tmp_path, monkeypatch, gw)
         final, events = _reject_and_wait(client, sid)
         assert len(cli_calls(log, "code")) == 2
-        assert final["status"] == "failed"
-        assert final["error"] == REASON
+        assert final["status"] == "human_review"  # holds work: never failed
+        assert final["error"] == f"failed with unmerged work: {REASON}"
         assert not any(
             json.loads(e["data"]).get("kind") == "coder_turn_cap"
             for e in events
@@ -284,8 +284,8 @@ def test_resume_after_turn_cap_red_fails(tmp_path, monkeypatch):
     )
     assert code_rounds == 0
     assert verifies == 1
-    assert status == StoryStatus.FAILED
-    assert error == REASON
+    assert status == StoryStatus.HUMAN_REVIEW
+    assert error == f"failed with unmerged work: {REASON}"
     assert not notes
 
 

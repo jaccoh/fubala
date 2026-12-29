@@ -1,11 +1,9 @@
 """Per-PR (non-train) unland: landing -> human_review, PR left open; a merged
 PR gives 409 and the story goes done. Fake forge, no network.
 
-Race: the live runner moved or polled the forced `landing` story before
-POST /unland (409, forge calls). Fix: `_setup(stop_runner=True)` stops the runner
-before any row is forced. 30/30: cd backend && for i in $(seq 30); do uv run
-pytest -q -n 4 tests/test_headless.py tests/test_unland_per_pr.py
-tests/test_retention.py || break; done"""
+Race: the live runner moved (`_park_landing_orphans`) or polled (`_poll_landing`)
+the forced `landing` story before POST /unland (409, forge calls). Fix: `_setup`
+stops the runner before any row is forced."""
 
 import json
 
@@ -13,11 +11,13 @@ import pytest
 from db_rows import force_row
 from fastapi.testclient import TestClient
 from headless_helpers import use_script_fake
+from sqlmodel import Session
 from test_delivery_push import ScriptedGW, init_repo
 from test_land_conflict_round import NoCliRegistry
 
 from app import forge as forge_module
 from app.main import create_app
+from app.models import Story
 
 
 class FakeForge:
@@ -52,7 +52,7 @@ def _close_clients():
 _OPEN: list = []
 
 
-def _setup(tmp_path, monkeypatch, forge_name, fake, *, stop_runner: bool = False):
+def _setup(tmp_path, monkeypatch, forge_name, fake):
     repo = init_repo(tmp_path)
     token_file = tmp_path / "token.txt"
     token_file.write_text("tok\n")
@@ -62,8 +62,7 @@ def _setup(tmp_path, monkeypatch, forge_name, fake, *, stop_runner: bool = False
     monkeypatch.setattr(forge_module, "forge_for", lambda project: fake)
     client = TestClient(create_app(gateway=ScriptedGW()))
     client.__enter__()
-    if stop_runner:
-        client.portal.call(client.app.state.story_runner.stop)
+    client.portal.call(client.app.state.story_runner.stop)
     _OPEN[-1].append(client)
     pid = client.post(
         "/api/v1/projects",
@@ -105,10 +104,12 @@ def test_unland_open_pr_keeps_pr(tmp_path, monkeypatch, forge_name):
 @pytest.mark.usefixtures("stub_proof")
 def test_unland_merged_pr_409_and_done(tmp_path, monkeypatch, forge_name):
     fake = FakeForge({"merged": True, "state": "closed"})
-    client, sid = _setup(tmp_path, monkeypatch, forge_name, fake, stop_runner=True)
+    client, sid = _setup(tmp_path, monkeypatch, forge_name, fake)
     r = client.post(f"/api/v1/stories/{sid}/unland", json={"by": "human"})
     assert r.status_code == 409 and "already merged" in r.text
     assert client.get(f"/api/v1/stories/{sid}").json()["status"] == "done"
+    with Session(client.app.state.engine) as db:
+        assert db.get(Story, sid).landed_sha
 
 
 def test_unland_forge_error_502_stays_landing(tmp_path, monkeypatch):
@@ -125,10 +126,9 @@ def test_unland_without_pr_settings_409_no_forge_call(tmp_path, monkeypatch):
     client, sid = _setup(tmp_path, monkeypatch, "gitea", fake)
     pid = client.get(f"/api/v1/stories/{sid}").json()["project_id"]
     force_row(tmp_path / "unland.db", "projects", pid, pr_token_file=None)
-    before = list(fake.calls)  # the background runner may poll the forge on its own
     r = client.post(f"/api/v1/stories/{sid}/unland", json={})
     assert r.status_code == 409 and "no pull-request settings" in r.text
-    assert fake.calls == before
+    assert fake.calls == []
     assert client.get(f"/api/v1/stories/{sid}").json()["status"] == "landing"
 
 
@@ -164,14 +164,13 @@ def test_unland_without_pr_keeps_branch_and_approval(tmp_path, monkeypatch):
     db_path = tmp_path / "unland.db"
     root, wt = _make_worktree(tmp_path, sid)
     force_row(db_path, "stories", sid, pr_index=None, pr_url=None, approved_by="human")
-    before = list(fake.calls)  # the background runner may poll the forge before pr_index is cleared
     r = client.post(f"/api/v1/stories/{sid}/unland", json={"by": "op"})
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["status"] == "human_review"
     assert body["merged"] is False
     assert body["approved_by"] == "human"
-    assert fake.calls == before
+    assert fake.calls == []
     _assert_unland_note(db_path, sid)
     _assert_kept(root, sid, wt)
 
@@ -180,8 +179,7 @@ def test_unland_mid_conflict_round_then_pickup_cancels_the_task(tmp_path, monkey
     import asyncio
 
     fake = FakeForge({"merged": False, "state": "open"})
-    # race: live runner moved the forced landing story before POST /unland
-    client, sid = _setup(tmp_path, monkeypatch, "gitea", fake, stop_runner=True)
+    client, sid = _setup(tmp_path, monkeypatch, "gitea", fake)
     root, wt = _make_worktree(tmp_path, sid)
     force_row(
         tmp_path / "unland.db", "stories", sid, pr_index=None, pr_url=None,

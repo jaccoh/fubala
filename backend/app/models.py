@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from datetime import UTC, date, datetime
 from uuid import uuid4
 
-from sqlalchemy import Index, UniqueConstraint, event, text
+from sqlalchemy import Index, LargeBinary, UniqueConstraint, event, text
 from sqlalchemy import inspect as sa_inspect
 from sqlmodel import Field, SQLModel
 
@@ -173,15 +173,35 @@ class Story(SQLModel, table=True):
         default=None, description="Commit on main recorded when the merge was reported done"
     )
     live_at: datetime | None = Field(
-        default=None, description="Set once production runs landed_sha (a mark, not a status)"
+        default=None, description="Set while production runs landed_sha (a mark, not a status)"
     )
-    merged: bool | None = Field(default=None, description="Set by the git proof (finish.py) only")
+    live_version: str | None = Field(default=None, description="Running tag when live_at was set")
+    live_when: str | None = Field(
+        default=None, max_length=300, description="What must be switched before the story counts"
+    )
+    live_when_state: str | None = Field(default=None, description="shadow | off | live")
+    live_when_since: datetime | None = Field(default=None)
+    live_when_by: date | None = Field(
+        default=None, description="Date by which the coordinator decides on the switch"
+    )
+    ask_dropped_at: datetime | None = Field(default=None)
+    ask_dropped_reason: str | None = Field(default=None, max_length=300)
+    merged: bool | None = Field(
+        default=None,
+        description=(
+            "Set by finish.py only: true = git proof, false = closed as no code "
+            "or proof refused, null = not checked"
+        ),
+    )
     merged_sha: str | None = None
     merged_branch: str | None = None
     approved_sha: str | None = Field(
         default=None, description="Story branch head at the code gate approve"
     )
     no_code_reason: str | None = None
+    discard_reason: str | None = Field(
+        default=None, description="Reason of the newest discard record (discards.py)"
+    )
     project_id: str | None = Field(default=None, index=True)
     epic_id: str | None = Field(default=None, index=True)
     promote_of_epic: str | None = Field(
@@ -647,6 +667,8 @@ class Epic(SQLModel, table=True):
     done_when: str | None = Field(default=None, max_length=300)
     fulfilled_at: datetime | None = Field(default=None)
     fulfilled_note: str | None = Field(default=None, max_length=300)
+    ask_dropped_at: datetime | None = Field(default=None)
+    ask_dropped_reason: str | None = Field(default=None, max_length=300)
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)
 
@@ -879,6 +901,10 @@ class Project(SQLModel, table=True):
         ge=1,
         description="Approximate token budget for the project brief",
     )
+    memory_in_prompts: bool | None = Field(
+        default=None,
+        description="give the spec writer, coder and code reviewer memory facts; NULL = off",
+    )
     brief_in_spec_prompt: bool | None = Field(
         default=False,
         description="Send the brief's Owner rules and Non-goals to the spec writer",
@@ -1093,6 +1119,32 @@ class HumanToken(SQLModel, table=True):
     hint: str = Field(description="last 4 characters of the token")
     created_at: datetime = Field(default_factory=utcnow)
     revoked_at: datetime | None = None
+
+
+class DiscardRecord(SQLModel, table=True):
+    """Unmerged story code that was thrown away. No foreign keys, so the record
+    outlives its story and project; nothing deletes or expires rows."""
+
+    __tablename__ = "discard_records"
+
+    id: int | None = Field(default=None, primary_key=True)
+    story_id: str = Field(index=True)
+    story_title: str = ""
+    project_id: str | None = None
+    action: str
+    reason: str
+    by: str = ""
+    actor_role: str = ""
+    created_at: datetime = Field(default_factory=utcnow)
+    branch: str
+    commit: str
+    commit_count: int = 0
+    file_count: int = 0
+    lines_added: int = 0
+    lines_removed: int = 0
+    replaced_by: str | None = None
+    tree_hash: str = ""
+    diff: bytes = Field(default=b"", sa_type=LargeBinary)
 
 
 class StoryEvent(SQLModel, table=True):

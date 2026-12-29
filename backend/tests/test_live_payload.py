@@ -27,6 +27,21 @@ def test_story_live_state(status, landed, live_at, want):
     assert live.story_live_state(story) == want
 
 
+@pytest.mark.parametrize(
+    ("status", "live_at", "kwargs", "want"),
+    [
+        (StoryStatus.DONE, None, {"proven_sha": "a" * 40}, "not_live"),
+        (StoryStatus.DONE, None, {"is_live": True}, "live"),
+        (StoryStatus.DONE, datetime.now(UTC), {"is_live": False}, "unknown"),
+        (StoryStatus.DONE, datetime.now(UTC), {"is_live": None}, "live"),
+        (StoryStatus.BACKLOG, None, {"proven_sha": "a" * 40, "is_live": False}, None),
+    ],
+)
+def test_story_live_state_overrides(status, live_at, kwargs, want):
+    story = Story(title="t", description="d", acceptance="a", status=status, live_at=live_at)
+    assert live.story_live_state(story, **kwargs) == want
+
+
 @pytest.fixture
 def db():
     engine = create_engine("sqlite://")

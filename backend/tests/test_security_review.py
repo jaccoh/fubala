@@ -216,10 +216,10 @@ def _security_review(tmp_path, monkeypatch, *, semgrep: str = SEMGREP_OK, method
     stubs = tmp_path / "stubs"
     stubs.mkdir()
     for name, script in (("bandit", BANDIT_OK), ("semgrep", semgrep)):
-        (stubs / name).write_text(script)
+        # the child env is an allow list: the log path goes into the stub itself
+        (stubs / name).write_text(script.replace("$STUB_LOG", str(tmp_path / "stub.log")))
         (stubs / name).chmod(0o755)
     monkeypatch.setenv("PATH", os.pathsep.join([str(stubs), os.environ["PATH"]]))
-    monkeypatch.setenv("STUB_LOG", str(tmp_path / "stub.log"))
     if methods is None:
         methods = {"security": {"enabled": True}}
     with session_scope(r.engine) as db:

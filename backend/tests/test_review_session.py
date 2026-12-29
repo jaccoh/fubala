@@ -1043,6 +1043,43 @@ def test_all_mutations_timing_out_names_the_budget(tmp_path, monkeypatch):
     assert "timed out: budget too small (10s per run, baseline 5s)" in cause
 
 
+@pytest.mark.parametrize(
+    ("files", "codes", "status", "resolved"),
+    [
+        (["backend/tests/test_calc.py"], [4, 1], "killed", True),
+        (["backend/tests/test_calc.py"], [4, 4], "not run", True),
+        ([], [4], "not run", False),
+        (["a/tests/test_calc.py", "b/tests/test_calc.py"], [4], "not run", False),
+        (["backend/tests/test_calc.py"], [5], "not run", False),
+    ],
+    ids=["resolved", "twice", "missing", "ambiguous", "no-tests"],
+)
+def test_a_missing_test_path_is_resolved_and_run_once_more(
+    tmp_path, monkeypatch, files, codes, status, resolved
+):
+    r, _wt = _setup(tmp_path, monkeypatch, gw=ReviewGW())
+    wt = tmp_path / "tree"
+    wt.mkdir()
+    for name in files:
+        (wt / name).parent.mkdir(parents=True)
+        (wt / name).write_text("")
+    ex = _FakePodExecutor()
+    commands: list[str] = []
+
+    def run_mutation(path, data, command, timeout):
+        commands.append(command)
+        return codes[len(commands) - 1], "out"
+
+    ex.run_mutation = run_mutation
+    ledger = review_evidence.Ledger()
+    r._set_watchdog_floor = lambda sid, bound: None
+    r._review_commands("s1", ledger, _two_mutations()[:1], wt, str(wt), "pytest #", 10.0, ex)
+    assert len(commands) == len(codes)
+    (m,) = ledger.mutations
+    assert (m.status, m.rc, m.command) == (status, codes[-1], commands[-1])
+    assert ("backend/tests/test_calc.py" in m.command) is resolved
+
+
 # ---- in the cluster nothing of the review runs on the server pod ------------
 
 
@@ -1323,8 +1360,83 @@ def test_an_incomplete_code_review_fails_and_stores_no_review(tmp_path, monkeypa
         _run(r)
     r._handle_gateway_error("s1", e.value)  # what _run_coder does with it
     status, verdict, review, error, _n = _state(r)
-    assert (status, verdict, review) == (StoryStatus.FAILED, None, "")
+    assert (status, verdict, review) == (StoryStatus.HUMAN_REVIEW, None, "")
     assert error == (
-        "answer over the output limit (CLI default, "
+        "failed with unmerged work: answer over the output limit (CLI default, "
         "CLAUDE_CODE_MAX_OUTPUT_TOKENS, no Fubala setting)"
     )
+
+
+# ---- the changed tests do not fit the budget ----------------------------------
+
+
+def test_the_review_command_takes_the_verify_commands_xdist_flags(tmp_path, monkeypatch):
+    r, _ = _setup(
+        tmp_path, monkeypatch, gw=ReviewGW(), test_command="pytest -q",
+        verify_command="pytest -q -n auto",
+    )
+    seen = []
+
+    def spy(story_id, ledger, valid, worktree, project_root, test_command, *args, **kw):
+        seen.append(test_command)
+
+    r._review_commands = spy
+    _run(r)
+    assert seen == ["pytest -q -n auto --maxprocesses=4"]
+
+
+def test_a_timed_out_full_run_falls_back_to_the_named_files(tmp_path, monkeypatch):
+    # exits 124, as a timeout does, whenever the slow file is among the tests
+    command = f"{sys.executable} check.py"
+    untargeted = {**MUTATION, "line": 1, "original": "def add(a, b):",
+                  "replacement": "def add(b, a):", "tests": []}
+    gw = ReviewGW(
+        review_a=CHECKLIST
+        + "FILES OPENED: calc.py, check.py, tests/test_calc.py, tests/test_slow.py\n\n"
+        + _block(MUTATION, untargeted)
+    )
+    r, wt = _setup(tmp_path, monkeypatch, gw=gw, gate=StoryGate.HUMAN)
+    (wt / "check.py").write_text(
+        "import sys\n"
+        "if 'tests/test_slow.py' in sys.argv: sys.exit(124)\n"
+        "sys.exit(0 if 'return a + b' in open('calc.py').read() else 1)\n"
+    )
+    (wt / "tests" / "test_slow.py").write_text("def test_slow(): pass\n")
+    _run(r)
+    _status, verdict, review, _e, _n = _state(r)
+    assert verdict == "approved", review
+    assert "Only the test files the mutations name ran" in review
+    assert "not run: tests/test_slow.py" in review
+    basis = next(ln for ln in review.splitlines() if ln.startswith("Basis:"))
+    assert "timed out" in basis and "tests/test_slow.py" in basis
+    assert f"Changed tests: PASSED - `{command} tests/test_calc.py`" in review
+    # the mutation without tests of its own ran the named files, not all
+    assert f"tests: `{command} tests/test_calc.py tests/test_slow.py`" not in review
+    assert review.count(f"tests: `{command} tests/test_calc.py`") == 2
+
+
+# ---- short runs in the test pool ---------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("with_tests", "short"), [(True, True), (False, False)],
+    ids=["changed-tests", "full-suite-mutation"],
+)
+def test_the_evidence_run_asks_for_a_short_slot_only_with_named_files(
+    tmp_path, monkeypatch, with_tests, short
+):
+    mutation = {**MUTATION, "tests": []}
+    r, _ = _setup(
+        tmp_path, monkeypatch, gw=ReviewGW(review_a="ok\n\n" + _block(mutation)),
+        with_tests=with_tests, gate=StoryGate.HUMAN,
+    )
+    seen: list[bool] = []
+    orig = r._test_pool.acquire
+
+    async def spy(story_id, **kw) -> None:
+        seen.append(kw["short"])
+        await orig(story_id, **kw)
+
+    monkeypatch.setattr(r._test_pool, "acquire", spy)
+    _run(r)
+    assert seen == [short]

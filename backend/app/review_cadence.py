@@ -40,7 +40,7 @@ def run_git(checkout: str, *args: str) -> tuple[int, str]:
         capture_output=True,
         text=True,
         timeout=GIT_TIMEOUT_S,
-        env=scrub_child_env(dict(os.environ)),
+        env=scrub_child_env(dict(os.environ), git=True),
     )
     return res.returncode, res.stdout.strip()
 

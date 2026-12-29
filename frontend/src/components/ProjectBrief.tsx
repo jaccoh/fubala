@@ -144,6 +144,16 @@ export function ProjectBrief({ project }: { project: Project }) {
               <span className="text-[11px] text-zinc-300">inject into spec writer</span>
             </label>
             <label className="flex items-center gap-1.5">
+              <input
+                type="checkbox"
+                checked={!!project.memory_in_prompts}
+                onChange={(e) =>
+                  patchProject(project.id, { memory_in_prompts: e.target.checked })
+                }
+              />
+              <span className="text-[11px] text-zinc-300">memory in prompts</span>
+            </label>
+            <label className="flex items-center gap-1.5">
               <span className="text-[10px] text-zinc-500">budget</span>
               <input
                 type="number"

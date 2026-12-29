@@ -50,13 +50,27 @@ def test_create_defaults_to_maintenance_epic_and_lists(client):
     assert _asks(client, "X") == []
 
 
-def test_done_stays_until_fulfilled_then_gone(client):
+def _finished(client):
+    return client.get(MY, params={"as": "owner"}).json()["finished_asks"]
+
+
+def _mark(client, sid, **values):
+    with Session(client.app.state.engine) as db:
+        story = db.get(Story, sid)
+        for name, value in values.items():
+            setattr(story, name, value)
+        db.commit()
+
+
+def test_done_stays_until_live_then_finished(client):
     _project(client)
     sid = _ask(client)["id"]
-    with Session(client.app.state.engine) as db:
-        db.get(Story, sid).status = StoryStatus.DONE
-        db.commit()
-    assert [r["id"] for r in _asks(client)] == [sid]
+    _mark(client, sid, status=StoryStatus.DONE)
+    assert [(r["id"], r["state"]) for r in _asks(client)] == [(sid, "merged")]
+    assert client.post(f"{API}/{sid}/fulfil_ask", json={"note": "x"}).status_code == 409
+    _mark(client, sid, live_at=utcnow())
+    assert _asks(client) == []
+    assert [(r["id"], r["state"]) for r in _finished(client)] == [(sid, "live")]
     res = client.post(f"{API}/{sid}/fulfil_ask", json={"note": "live in prod"})
     assert res.status_code == 200, res.text
     assert res.json()["fulfilled_at"] and res.json()["fulfilled_note"] == "live in prod"
@@ -76,6 +90,7 @@ def test_fulfil_validation_and_superseded(client):
         db.get(Story, sid).status = StoryStatus.SUPERSEDED
         db.commit()
     assert _asks(client) == []
+    assert [(r["id"], r["state"]) for r in _finished(client)] == [(sid, "dropped")]
 
 
 def test_patch_validation_and_roundtrip(client):
@@ -107,9 +122,22 @@ def test_epic_ask_roundtrip_fulfil_and_listing(client):
     assert rows[0]["epic_rank"] is not None
     assert client.patch(f"{EPICS}/{eid}", json={"asked_words": "hi"}).json()["asked_words"] == "hi"
     res = client.post(f"{EPICS}/{eid}/fulfil_ask", json={"note": "done"})
-    assert res.status_code == 200 and res.json()["fulfilled_note"] == "done"
-    assert client.post(f"{EPICS}/{eid}/fulfil_ask", json={"note": "done"}).status_code == 409
+    assert res.status_code == 409 and "building" in res.text
+    res = client.post(f"{EPICS}/{eid}/drop_ask", json={"reason": " ", "by": "X"})
+    assert res.status_code == 400
+    res = client.post(f"{EPICS}/{eid}/drop_ask", json={"reason": "not wanted", "by": "X"})
+    assert res.status_code == 200 and res.json()["ask_dropped_reason"] == "not wanted"
     assert _asks(client) == []
+    assert [(r["id"], r["state_detail"]) for r in _finished(client)] == [(eid, "not wanted")]
+
+
+def test_ask_of_someone_else_is_still_fulfilled_by_note(client):
+    _project(client)
+    sid = _ask(client, asked_by="alice")["id"]
+    res = client.post(f"{API}/{sid}/fulfil_ask", json={"note": "ok"})
+    assert res.status_code == 200 and res.json()["fulfilled_note"] == "ok"
+    assert client.post(f"{API}/{sid}/fulfil_ask", json={"note": "ok"}).status_code == 409
+    assert _asks(client) == [] and _finished(client) == []
 
 
 def test_epic_without_ask_cannot_be_fulfilled(client):
@@ -118,7 +146,7 @@ def test_epic_without_ask_cannot_be_fulfilled(client):
     assert client.post(f"{EPICS}/{eid}/fulfil_ask", json={"note": "x"}).status_code == 400
 
 
-def test_order_by_epic_rank_then_age(client):
+def test_order_oldest_first_whatever_the_epic_rank(client):
     _project(client)
     a = _ask(client, title="old", asked_at="2026-01-01")
     b = _ask(client, title="new", asked_at="2026-02-01")
@@ -130,8 +158,8 @@ def test_order_by_epic_rank_then_age(client):
         db.get(Story, b["id"]).epic_id = e2.id
         db.commit()
     rows = _asks(client)
-    assert [r["id"] for r in rows] == [b["id"], a["id"]]
-    assert [r["epic_rank"] for r in rows] == [1, None]
+    assert [r["id"] for r in rows] == [a["id"], b["id"]]
+    assert [r["epic_rank"] for r in rows] == [None, 1]
 
 
 def test_stale_ask_for_coordinator(client):
@@ -252,10 +280,11 @@ def test_rebuild_stories_keeps_ask_columns(tmp_path, monkeypatch):
             assert col in legacy_schema.columns("stories")
         res = client.patch(f"{API}/legacy1", json={"asked_by": "owner", "done_when": "live"})
         assert res.status_code == 200, res.text
+        client.patch(f"{API}/legacy1", json={"asked_by": "alice"})
         assert client.post(f"{API}/legacy1/fulfil_ask", json={"note": "ok"}).status_code == 200
         engine = client.app.state.engine
         with engine.begin() as sql:
             row = sql.execute(text(
                 "SELECT asked_by, done_when, fulfilled_note FROM stories"
             )).one()
-        assert tuple(row) == ("owner", "live", "ok")
+        assert tuple(row) == ("alice", "live", "ok")

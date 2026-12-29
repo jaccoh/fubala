@@ -49,6 +49,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from .workspaces import scrub_child_env
+
 log = logging.getLogger(__name__)
 
 SERVER_NAME = "code-review-graph"
@@ -102,7 +104,7 @@ def argv(subcommand: str, *args: str, local: bool = True) -> list[str]:
 
 
 def _env(out_dir: Path) -> dict[str, str]:
-    env = dict(os.environ)
+    env = dict(scrub_child_env(dict(os.environ)) or {})
     env["CRG_DATA_DIR"] = str(out_dir)
     env["CRG_HOME"] = str(out_dir / "_home")
     return env

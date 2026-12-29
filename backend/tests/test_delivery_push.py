@@ -16,9 +16,11 @@ from conftest import MINIMAL_SPEC
 from fastapi.testclient import TestClient
 from headless_helpers import cli_calls, use_script_fake
 from sqlalchemy import text
+from sqlmodel import Session
 
 from app import workspaces
 from app.main import create_app
+from app.models import Story
 
 
 def init_repo(tmp_path) -> str:
@@ -396,6 +398,8 @@ def test_approve_in_push_mode_pushes_instead_of_merging(tmp_path, monkeypatch):
         ]
         assert status_events[-1].get("pushed") is True
         assert "merged" not in status_events[-1]
+        with Session(client.app.state.engine) as db:
+            assert db.get(Story, sid).landed_sha
 
         # root checkout untouched, worktree cleaned up like merge mode
         assert _git_out(repo, "rev-parse", "HEAD") == head_before
@@ -518,6 +522,9 @@ def test_approve_refuses_an_empty_push(tmp_path, monkeypatch):
         subprocess.run(["git", "-C", str(wt), "reset", "-q", "--hard", base], check=True)
         subprocess.run(["git", "-C", str(wt), "clean", "-qfd"], check=True)
 
+        # the coder round already pushed its head; the approve must not move it
+        ref = f"refs/heads/fubala/{sid}"
+        pushed_by_round = _git_out(bare, "rev-parse", ref)
         res = client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
         assert res.status_code == 409
         assert "no changes" in res.json()["detail"]
@@ -526,12 +533,7 @@ def test_approve_refuses_an_empty_push(tmp_path, monkeypatch):
         assert story["error"] == "land failed: the story branch has no changes"
         assert story["approved_sha"] is None
         # nothing reached the remote, nothing landed, the worktree is kept
-        probe = subprocess.run(
-            ["git", "-C", bare, "rev-parse", "--verify", f"refs/heads/fubala/{sid}"],
-            capture_output=True,
-            text=True,
-        )
-        assert probe.returncode != 0, probe.stdout
+        assert _git_out(bare, "rev-parse", ref) == pushed_by_round
         assert wt.exists()
 
 
@@ -1732,7 +1734,9 @@ def test_retry_at_executing_fails_without_a_coder_run_when_the_branch_is_gone(
             res = _retry_at_executing(client, sid)
             assert res.status_code == 200, res.text
             failed = wait_status(client, sid, ("failed", "human_review"), timeout=90.0)
-            assert failed["status"] == "failed", failed
+            # the story holds unmerged work: parked, never failed
+            assert failed["status"] == "human_review", failed
+            assert failed["error"].startswith("failed with unmerged work: ")
             assert pushed in failed["error"]
             assert len(cli_calls(log)) == coder_calls
             assert not _is_ancestor(str(wt), pushed, "HEAD")
@@ -3776,6 +3780,9 @@ def _merged_gate(tmp_path, monkeypatch):
                 from app.db import session_scope
                 from app.models import Story
 
+                # the forge deletes a merged branch: drop what the round pushed
+                _git_out(bare, "update-ref", "-d", f"refs/heads/fubala/{sid}")
+                _git_out(repo, "update-ref", "-d", f"refs/remotes/origin/fubala/{sid}")
                 with session_scope(client.app.state.engine) as db:
                     story = db.get(Story, sid)
                     story.pr_index = 7
@@ -3796,6 +3803,7 @@ def _assert_closed_without_push(client, sid, server, bare):
 
     with Session(client.app.state.engine) as db:
         assert db.get(Story, sid).status == StoryStatus.DONE
+        assert db.get(Story, sid).landed_sha
     creates = [
         r for r in server.requests if r["method"] == "POST" and r["path"].endswith("/pulls")
     ]
@@ -3975,5 +3983,6 @@ def test_failed_push_keeps_pushed_sha(tmp_path, monkeypatch):
         )
         with Session(client.app.state.engine) as db:
             story = db.get(Story, sid)
-            assert story.status == "failed"
+            assert story.status == "human_review"  # unmerged work is never failed
+            assert story.error == "failed with unmerged work: remote exploded"
             assert story.pushed_sha == "a" * 40

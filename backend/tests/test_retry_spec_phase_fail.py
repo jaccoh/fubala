@@ -105,7 +105,8 @@ def test_run_coder_names_the_recorded_reason(tmp_path, reason):
             return story.status, story.error, dict(runner._exec_return_reason)
 
     status, error, left = asyncio.run(scenario())
-    assert status == StoryStatus.FAILED
-    assert error.startswith("resume found no live run: ")
+    # git cannot tell what base "b" holds: parked, not failed
+    assert status == StoryStatus.HUMAN_REVIEW
+    assert error.startswith("failed with unmerged work: resume found no live run: ")
     assert (reason or "_execute_story returned without a recorded reason") in error
     assert left == {}

@@ -12,11 +12,14 @@ from pathlib import Path
 from conftest import MINIMAL_SPEC, FakeGateway
 from headless_helpers import TakeInGW, cli_calls, cli_prompts, use_script_fake
 from sqlmodel import Session, select
+from test_claude_code import NO_PROMPT_TEXT, install_impatient_claude, stall_after_spawn
 from test_execution import phase_of
 from test_slots import add_story, coder_settings, drain, make_runner
 
 from app import workspaces
-from app.models import Story, StoryEvent, StoryExecution, StoryNote, StoryStatus
+from app.models import Provider, Story, StoryEvent, StoryExecution, StoryNote, StoryStatus
+from app.providers import claude_code as cc
+from app.providers.gateway import LiteLLMGateway
 from app.runner import StoryRunner
 from app.settings_store import load_settings, save_settings
 
@@ -764,3 +767,91 @@ def test_cleanup_noop_status_events_is_idempotent(tmp_path):
     _cleanup_noop_status_events(runner.engine)
     assert _status_events(runner, sid) == keep
     assert len(cleanup_notes(sid)) == 1
+
+
+# ---- a CLI that started without its prompt ----------------------------------
+
+CLI_MODEL = "claude-max/claude-sonnet-5-5"
+
+
+def cli_review_stories(tmp_path, count: int, **settings) -> tuple[StoryRunner, list[str]]:
+    """`count` ai_review orphans (spec set, no base_ref) whose review runs on
+    the Claude Code CLI, and the second runner with the real gateway."""
+    base = make(tmp_path, FakeGateway())
+    save_settings(base.engine, {"review_model": CLI_MODEL, **settings})
+    with Session(base.engine) as db:
+        provider = db.get(Provider, "claude-max")
+        provider.api_key = "sk-ant-oat01-test-token"
+        db.add(provider)
+        db.commit()
+    ids = [
+        add_story(base, f"review {i}", StoryStatus.AI_REVIEW, spec=MINIMAL_SPEC)
+        for i in range(count)
+    ]
+    return second_runner(base, LiteLLMGateway(base.registry)), ids
+
+
+def story_events(runner, sid: str) -> list[dict]:
+    with Session(runner.engine) as db:
+        rows = db.exec(select(StoryEvent).where(StoryEvent.story_id == sid)).all()
+    return [json.loads(r.data) for r in rows]
+
+
+def run_reviews(runner) -> None:
+    async def scenario():
+        await runner.start()
+        try:
+            await runner._tick(8)
+            await drain(runner)
+        finally:
+            await runner.stop()
+
+    asyncio.run(scenario())
+
+
+def fail_every_spawn(monkeypatch, stderr: str) -> None:
+    async def fake_spawn(argv, *, env, cwd, stdin, timeout):
+        return 1, b"", stderr.encode()
+
+    monkeypatch.setattr(cc, "_spawn", fake_spawn)
+
+
+def test_missing_prompt_requeues_until_the_retry_limit(tmp_path, monkeypatch):
+    monkeypatch.setenv("FUBALA_DRAIN_SECONDS", "0")
+    fail_every_spawn(monkeypatch, NO_PROMPT_TEXT)
+    runner, [sid] = cli_review_stories(tmp_path, 1, max_provider_retries=1)
+
+    run_reviews(runner)
+    assert snapshot(runner, sid)[0] == StoryStatus.QUEUED
+    assert [e["attempt"] for e in story_events(runner, sid) if e.get("provider_requeue")] == [1]
+
+    _set_status(runner, sid, StoryStatus.AI_REVIEW)
+    asyncio.run(runner._run_story(sid))
+    with Session(runner.engine) as db:
+        story = db.get(Story, sid)
+        assert story.status == StoryStatus.FAILED
+        assert "started without its prompt" in story.error
+
+
+def test_another_cli_error_fails_at_once(tmp_path, monkeypatch):
+    monkeypatch.setenv("FUBALA_DRAIN_SECONDS", "0")
+    fail_every_spawn(monkeypatch, "Error: something else broke")
+    runner, [sid] = cli_review_stories(tmp_path, 1)
+
+    run_reviews(runner)
+    assert snapshot(runner, sid)[0] == StoryStatus.FAILED
+    assert not [e for e in story_events(runner, sid) if e.get("provider_requeue")]
+
+
+def test_eight_resumed_reviews_survive_a_loop_stall(tmp_path, monkeypatch):
+    monkeypatch.setenv("FUBALA_DRAIN_SECONDS", "0")
+    install_impatient_claude(tmp_path, monkeypatch)
+    stall_after_spawn(monkeypatch, nth=8)
+    runner, ids = cli_review_stories(tmp_path, 8, model_slots=8)
+
+    run_reviews(runner)
+    for sid in ids:
+        events = story_events(runner, sid)
+        assert not [e for e in events if e.get("provider_requeue")]
+        assert not [e for e in events if e.get("to") == StoryStatus.FAILED]
+        assert snapshot(runner, sid)[0] == StoryStatus.HUMAN_REVIEW

@@ -38,6 +38,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from sqlmodel import Session, func, or_, select
 
 from .. import (
+    discards,
     finish,
     forge_errors,
     post_merge,
@@ -62,6 +63,7 @@ from ..maintenance_epic import get_or_create_maintenance_epic
 from ..models import (
     CLOSED_EPIC_STATUSES,
     SCOPE_VERDICTS_HUMAN_ONLY,
+    DiscardRecord,
     Epic,
     EpicProject,
     Project,
@@ -81,6 +83,7 @@ from ..models import (
     planned_epic_blocks_queue,
     utcnow,
 )
+from ..my_work import may_drop_ask, unfinished_owner_ask
 from ..registry import UnknownModelError
 from ..review_guard import refuse_agent_on_cycle
 from ..runner import (
@@ -111,7 +114,11 @@ from ..schemas import (
     CompleteBody,
     ConfirmLandedBody,
     DeclineBody,
+    DiscardBody,
+    DiscardOut,
+    DropAsk,
     EvidenceOut,
+    LiveWhenBody,
     MergeIntoBody,
     ProposalDeclineBody,
     ProposalReleaseBody,
@@ -149,6 +156,10 @@ log = logging.getLogger(__name__)
 
 UNREFINED_DETAIL = "story is unrefined: the project coordinator must accept it first"
 PROPOSAL_DETAIL = "story is a proposal: only the owner can release it"
+PARKED_DETAIL = (
+    "story is parked with unmerged work: call retry_story first "
+    "(stage human_review allows a deliberate approve)"
+)
 EDITABLE_STATUSES = {
     StoryStatus.BACKLOG,
     StoryStatus.QUEUED,
@@ -724,6 +735,14 @@ def complete_story(story_id: str, payload: CompleteBody, request: Request) -> St
         )
 
 
+# the `merged` filter value -> the merged_state values it takes; "unmerged"
+# includes not_checked so that unproven code is never hidden
+MERGED_FILTERS = {
+    **{state: (state,) for state in ("yes", "no", "discarded", "no_code", "not_checked")},
+    "unmerged": ("no", "discarded", "not_checked"),
+}
+
+
 @router.get("", response_model=list[StoryOut])
 def list_stories(
     request: Request,
@@ -731,9 +750,12 @@ def list_stories(
     status: str | None = None,
     project: str | None = None,
     updated_since: str | None = None,
+    merged: str | None = None,
 ) -> list[StoryOut]:
     # `status` is an alias of `status_filter` (it used to be silently ignored)
     status_filter = status_filter if status_filter is not None else status
+    if merged is not None and merged not in MERGED_FILTERS:
+        raise HTTPException(status_code=400, detail=f"unknown merged: {merged}")
     since = None
     if updated_since is not None:
         try:
@@ -757,6 +779,9 @@ def list_stories(
         if since is not None:
             query = query.where(Story.updated_at > since)
         stories = db.exec(query).all()
+        if merged is not None:
+            wanted = MERGED_FILTERS[merged]
+            stories = [s for s in stories if finish.merged_state(s) in wanted]
         positions: dict[str, int] = {}
         busy = 0
         cycles = None
@@ -821,6 +846,7 @@ def _wait_event(db: Session, row: StoryEvent, story: Story) -> dict | None:
                 )
             ).first()
             stage = "code" if approved is not None else "spec"
+            reason = (data.get("error") or "")[:200] or None
         elif to == StoryStatus.FAILED:
             kind = "failed_deliberate" if story.fail_kind == "deliberate" else "failed"
             reason = (story.error or "")[:200] or None
@@ -898,7 +924,8 @@ async def wait_for_events(
     since_cursor: int | None = None,
     timeout_s: int = Query(default=1500, ge=0, le=1500),
 ) -> dict:
-    """Long-poll: return as soon as a story reaches a gate, fails, lands, is
+    """Long-poll: return as soon as a story reaches a gate (`reason` carries
+    the story's error, if any), fails, lands, is
     done, its train batch turns red or a post-merge check
     on the default branch turns red; an empty list at the timeout. Pass the
     returned cursor back so nothing is missed or seen twice."""
@@ -1082,6 +1109,7 @@ def _compact_story(request: Request, story_id: str) -> StoryCompactOut:
         freeze_reason = _queued_wait_reason(db, story)
         tasks = _tasks_of(db, story_id)
         lines = gate_coordinator_lines(db, story)
+        thrown = _discards_of(db, story_id)
     code_diff: str | None = None
     project_root = story_project_root(engine, payload["project_id"])
     if base_ref and project_root:
@@ -1117,12 +1145,14 @@ def _compact_story(request: Request, story_id: str) -> StoryCompactOut:
         merged_branch=payload["merged_branch"],
         approved_sha=payload["approved_sha"],
         no_code_reason=payload["no_code_reason"],
+        discard_reason=payload["discard_reason"],
         merged_state=payload["merged_state"],
         verify=_compact_verify(verify),
         ai_verdict=payload["ai_verdict"],
         ai_review=review[:1500] if review is not None else None,
         ai_review_truncated=review is not None and len(review) > 1500,
         coder_note=payload["coder_note"],
+        discards=thrown,
         diffstat=[
             StoryCompactDiffstat(path=path, added=added, removed=removed)
             for path, added, removed in workspaces.diff_file_stats(code_diff or "")
@@ -1135,6 +1165,33 @@ def _compact_story(request: Request, story_id: str) -> StoryCompactOut:
         spec_truncated=spec is not None and len(spec) > 4000,
         coordinator_lines=lines,
     )
+
+
+def _discards_of(db: Session, story_id: str) -> list[DiscardOut]:
+    # every field but the diff, which only the diff route reads
+    columns = [getattr(DiscardRecord, name) for name in DiscardOut.model_fields]
+    rows = db.exec(
+        select(*columns)
+        .where(DiscardRecord.story_id == story_id)
+        .order_by(DiscardRecord.id)
+    ).all()
+    return [DiscardOut.model_validate(r, from_attributes=True) for r in rows]
+
+
+# neither looks the story up: the records outlive it
+@router.get("/{story_id}/discards", response_model=list[DiscardOut])
+def list_discards(story_id: str, request: Request) -> list[DiscardOut]:
+    with Session(request.app.state.engine) as db:
+        return _discards_of(db, story_id)
+
+
+@router.get("/{story_id}/discards/{record_id}/diff")
+def get_discard_diff(story_id: str, record_id: int, request: Request) -> Response:
+    with Session(request.app.state.engine) as db:
+        row = db.get(DiscardRecord, record_id)
+        if row is None or row.story_id != story_id:
+            raise HTTPException(status_code=404, detail="discard record not found")
+        return Response(content=row.diff, media_type="text/plain; charset=utf-8")
 
 
 @router.get("/{story_id}", response_model=StoryDetailOut)
@@ -1180,6 +1237,7 @@ def get_story(
         out.blocking = blocking
         out.tasks = _tasks_of(db, story_id)
         out.coordinator_lines = gate_coordinator_lines(db, story)
+        out.discards = _discards_of(db, story_id)
         project_id, base_ref, evidence = story.project_id, story.base_ref, story.evidence
     out.events = [StoryEventOut.model_validate(e, from_attributes=True) for e in events]
     out.notes = [StoryNoteOut.model_validate(n, from_attributes=True) for n in notes]
@@ -1404,17 +1462,71 @@ def _set_ask(db: Session, story: Story, payload: StoryUpdate) -> StoryOut:
 
 @router.post("/{story_id}/fulfil_ask", response_model=StoryOut)
 def fulfil_story_ask(story_id: str, payload: AskFulfil, request: Request) -> StoryOut:
-    """Mark the asker's done_when as met; the pipeline status is not checked."""
+    """Mark the asker's done_when as met.
+
+    An owner ask must be live, else 409; for other asks the status is not checked."""
     with session_scope(request.app.state.engine) as db:
         story = _get_story(db, story_id)
         note = one_line_or_400("note", payload.note, 300)
         if not story.asked_by:
             raise HTTPException(status_code=400, detail="story has no ask (asked_by is empty)")
+        if state := unfinished_owner_ask(db, story):
+            raise HTTPException(status_code=409, detail=f"ask is not live: state is {state}")
         if story.fulfilled_at is not None:
             raise HTTPException(status_code=409, detail="ask is already fulfilled")
         story.fulfilled_at = utcnow()
         story.fulfilled_note = note
         return _commit_and_publish(db, story, "note", {"ask": "fulfilled", "note": note})
+
+
+@router.post("/{story_id}/drop_ask", response_model=StoryOut)
+def drop_story_ask(story_id: str, payload: DropAsk, request: Request) -> StoryOut:
+    """Deliberately not done: the coordinator or the owner drops the ask with a reason."""
+    with session_scope(request.app.state.engine) as db:
+        story = _get_story(db, story_id)
+        reason = one_line_or_400("reason", payload.reason, 300)
+        if not story.asked_by:
+            raise HTTPException(status_code=400, detail="story has no ask (asked_by is empty)")
+        if not may_drop_ask(db, payload.by, [story.project_id]):
+            raise HTTPException(
+                status_code=403,
+                detail="only the project coordinator or the owner can drop an ask",
+            )
+        story.ask_dropped_at = utcnow()
+        story.ask_dropped_reason = reason
+        return _commit_and_publish(
+            db, story, "note",
+            {"ask": "dropped", "reason": reason, "by": payload.by, "feedback": False},
+        )
+
+
+@router.post("/{story_id}/live_when", response_model=StoryOut)
+def set_live_when(story_id: str, payload: LiveWhenBody, request: Request) -> StoryOut:
+    """Coordinator says whether a story still waits on a switch (shadow, off, live)."""
+    with session_scope(request.app.state.engine) as db:
+        story = _get_story(db, story_id)
+        project = db.get(Project, story.project_id) if story.project_id else None
+        coordinator = (project.coordinator if project else "") or ""
+        if coordinator.strip() and payload.by.casefold() != coordinator.strip().casefold():
+            raise HTTPException(
+                status_code=403, detail="only the project coordinator can set live_when"
+            )
+        if story.live_when_state != payload.state:
+            story.live_when_since = utcnow()
+        story.live_when_state = payload.state
+        story.live_when = payload.live_when or story.live_when
+        story.live_when_by = payload.by_date or story.live_when_by
+        return _commit_and_publish(
+            db, story, "note",
+            {
+                "live_when": story.live_when,
+                "state": payload.state,
+                "by_date": story.live_when_by.isoformat() if story.live_when_by else None,
+                "reason": payload.reason,
+                "by": payload.by,
+                "feedback": False,
+            },
+        )
 
 
 # Planned-epic queue guard (D8). Every place in this file that sets
@@ -1640,14 +1752,33 @@ def update_story(story_id: str, payload: StoryUpdate, request: Request) -> Story
 
 
 @router.delete("/{story_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_story(story_id: str, request: Request) -> Response:
-    with session_scope(request.app.state.engine) as db:
+def delete_story(
+    story_id: str,
+    request: Request,
+    by: str | None = None,
+    reason: str | None = None,
+    replaced_by: str | None = None,
+) -> Response:
+    engine = request.app.state.engine
+
+    def check(db: Session) -> Story:
         story = _get_story(db, story_id)
         refuse_agent_on_cycle(db, story, request)
         if request.app.state.story_runner.is_running(story_id):
             raise HTTPException(status_code=409, detail="story is currently being processed")
         _refuse_live_dependents(db, story.id)
-        project_root = load_settings(request.app.state.engine).get("project_root")
+        return story
+
+    with Session(engine) as db:
+        check(db)
+    discards.record(
+        engine, story_id, action="delete", request=request,
+        by=by, reason=reason, replaced_by=replaced_by,
+    )  # fmt: skip
+    with session_scope(engine) as db:
+        story = check(db)
+        # read while the row exists: a merged done story needs its approved_sha
+        subject = discards.load(db, story_id)
         for event in db.exec(
             select(StoryEvent).where(StoryEvent.story_id == story_id)
         ).all():
@@ -1658,11 +1789,11 @@ def delete_story(story_id: str, request: Request) -> Response:
             db.delete(note)
         db.flush()  # children first: no ORM relationship orders the deletes
         db.delete(story)
-    # best-effort: a deleted story leaves no worktree behind (current or
-    # legacy location)
-    if project_root:
+    # best-effort: a deleted story leaves no merged or recorded worktree
+    # behind (current or legacy location)
+    if subject.root:
         try:
-            workspaces.discard(project_root, story_id)
+            discards.remove(engine, story_id, subject.root, subject=subject)
         except workspaces.WorkspaceError as e:
             log.debug("discarding worktree for deleted story %s failed: %s", story_id, e)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -1754,6 +1885,9 @@ def approve_story(
     execution (a coder agent in a worktree); approving reviewed code merges
     the worktree branch and finishes the story.
 
+    A story parked with "failed with unmerged work: ..." answers 409: retry it
+    first (retry_story).
+
     Story kind decides which face applies:
     code → the full worktree pipeline; info/prep → no worktree is ever
     touched, approval finishes the story (prep only once ≥1 child story
@@ -1771,6 +1905,9 @@ def approve_story(
                 status_code=409,
                 detail=f"only stories in human review can be approved (story is {story.status})",
             )
+        if finish.is_parked(story):
+            # the code may be unverified and unreviewed
+            raise HTTPException(status_code=409, detail=PARKED_DETAIL)
         if story.execution is not None and story.execution not in StoryExecution.SETTABLE:
             # a stored external row must never reach the coder pipeline
             raise HTTPException(
@@ -2283,10 +2420,11 @@ def _approve_push(
     """Push-mode approval: push `fubala/<story>` to the remote (plus an
     optional Gitea pull request) instead of merging into the root checkout.
 
-    Failure policy mirrors merge's conflict handling, plus persistence: the
-    story is marked FAILED with the git/HTTP error, a note records what was
-    attempted, the worktree is KEPT (the only evidence of the work), and the
-    operator gets a 409 naming the error."""
+    Failure policy: an unreachable remote or forge parks the story in
+    human_review for a retry; a local refusal marks it FAILED only when it
+    holds no unmerged work, otherwise it parks. A note
+    records what was attempted, the worktree is KEPT (the only evidence of the
+    work), and the operator gets a 409 naming the error."""
     story_id = story.id
 
     closed = _close_if_pr_merged(db, story, project, approved_by)
@@ -2542,9 +2680,10 @@ def _deliver_push_inner(
                         )
                     except forge_errors.PullRequestConflictError:
                         # 409 "already exists": find the open PR for this head
-                        # and adopt it instead of failing the story. No open PR
-                        # found (or the lookup itself failed) falls into the
-                        # failure path below — FAILED + 409 response, unchanged.
+                        # and adopt it. No open PR found (or the lookup itself
+                        # failed) falls into the path below: an unreachable
+                        # remote or forge parks in human_review, only local
+                        # refusals fail the story; 409 response either way.
                         found: tuple[str, int] | None = None
                         try:
                             found = forge_for(project).find_open_pull(
@@ -2611,8 +2750,13 @@ def _deliver_push_inner(
             story.status = StoryStatus.HUMAN_REVIEW
             story.error = f"land failed: push failed: {message}"
         else:
-            finish.set_final(db, story, StoryStatus.FAILED)
-            story.error = message
+            if finish.set_final(
+                db, story, StoryStatus.FAILED, unmerged=finish.unmerged_work(db, story)
+            ):
+                story.error = message
+            else:
+                story.status = StoryStatus.HUMAN_REVIEW
+                story.error = f"{finish.UNMERGED_FAILED}{message}"
         # persist the head now that it is known: the reconcile sweep needs
         # proof the story produced a commit, and the note alone is a weak
         # (and unindexed) place to keep it
@@ -2798,9 +2942,16 @@ def _close_discarded_pr(forge, api_base: str, repo: str, token_file: str, pr_ind
 
 
 @router.post("/{story_id}/discard", response_model=StoryOut)
-def discard_story(story_id: str, request: Request) -> StoryOut:
+def discard_story(
+    story_id: str, request: Request, payload: DiscardBody | None = None
+) -> StoryOut:
     """Throw away the executed changes: drop the worktree/branch, story returns
     to backlog for reconsideration.
+
+    Unmerged code is thrown away only with a `reason` (422), by a human or the
+    project coordinator (403), and stays readable in a discard record
+    (GET /stories/{id}/discards). A diff that cannot be saved gives 409 and
+    nothing is removed.
 
     Works from human_review (with a pinned base_ref — the executed-work gate)
     and from failed (a cancelled story carries its wip commit on
@@ -2811,6 +2962,7 @@ def discard_story(story_id: str, request: Request) -> StoryOut:
     """
     from ..forge import forge_for
 
+    payload = payload or DiscardBody()
     pr_index: int | None = None
     pr_closed = False
     with session_scope(request.app.state.engine) as db:
@@ -2830,9 +2982,23 @@ def discard_story(story_id: str, request: Request) -> StoryOut:
             pr_index = int(story.pr_index)
             forge = forge_for(project)
             api_base, repo, token_file = project.pr_api_base, project.pr_repo, project.pr_token_file
+        project_id = story.project_id
+    engine = request.app.state.engine
+    discards.record(
+        engine, story_id, action="discard", request=request,
+        by=payload.by, reason=payload.reason, replaced_by=payload.replaced_by,
+    )  # fmt: skip
     if pr_index is not None:
         # forge calls run outside the DB session (pool rule)
         pr_closed = _close_discarded_pr(forge, api_base, repo, token_file, pr_index)
+    project_root = story_project_root(engine, project_id)
+    if project_root:
+        try:
+            removed = discards.remove(engine, story_id, project_root)
+        except workspaces.WorkspaceError as e:
+            raise HTTPException(status_code=409, detail=str(e)) from e
+        if not removed:
+            raise HTTPException(status_code=409, detail=CODE_CHANGED_DETAIL)
     with session_scope(request.app.state.engine) as db:
         story = _get_story(db, story_id)
         if story.status not in {StoryStatus.HUMAN_REVIEW, StoryStatus.FAILED} or not story.base_ref:
@@ -2840,11 +3006,6 @@ def discard_story(story_id: str, request: Request) -> StoryOut:
                 status_code=409,
                 detail="only executed stories in human review or failed can be discarded",
             )
-        project_root = story_project_root(request.app.state.engine, story.project_id)
-        try:
-            workspaces.discard(project_root, story_id)
-        except workspaces.WorkspaceError as e:
-            raise HTTPException(status_code=409, detail=str(e)) from e
         prev = story.status
         story.status = StoryStatus.BACKLOG
         story.base_ref = None
@@ -3003,6 +3164,7 @@ RETRY_STAGES = {
     "landing": StoryStatus.LANDING,
 }
 
+CODE_CHANGED_DETAIL = "the story's code changed during this action, nothing was removed: retry"
 RETRYABLE_STATUSES = {
     StoryStatus.FAILED,
     StoryStatus.BLOCKED,
@@ -3129,7 +3291,9 @@ def _refuse_retry(db: Session, story: Story, stage: str, fresh_branch: bool) -> 
     _refuse_task(story)
     if not fresh_branch and story.status == StoryStatus.PROPOSED:
         raise HTTPException(status_code=409, detail=PROPOSAL_DETAIL)
-    if story.status not in RETRYABLE_STATUSES or story.status == StoryStatus.PROPOSED:
+    if not finish.is_parked(story) and (
+        story.status not in RETRYABLE_STATUSES or story.status == StoryStatus.PROPOSED
+    ):
         raise HTTPException(
             status_code=409,
             detail=(
@@ -3218,8 +3382,23 @@ def _fresh_branch_reset(story_id: str, payload: RetryBody, request: Request) -> 
         raise HTTPException(
             status_code=502, detail=f"could not resolve the target tip: {redact_secrets(str(e))}"
         ) from e
+    if delivery == ProjectDelivery.PUSH:
+        # commits only the remote has must be in the recorded diff
+        branch = f"fubala/{story_id}"
+        if workspaces.fetch_branch(project_root, branch, repo_row, sync_env) is None:
+            raise HTTPException(
+                status_code=502, detail=f"could not read {branch} on the remote"
+            )
+    discards.record(
+        engine, story_id, action="retry_fresh_branch", request=request,
+        by=payload.by, reason=payload.reason, replaced_by=payload.replaced_by,
+    )  # fmt: skip
     if pr is not None:
         _close_discarded_pr(*pr)
+    with Session(engine) as db:
+        subject = discards.load(db, story_id, project_root)
+    if discards.pending(subject):
+        raise HTTPException(status_code=409, detail=CODE_CHANGED_DETAIL)
     try:
         workspaces.reset_story_branch(
             project_root, story_id, delivery=delivery, repo_row=repo_row, extra_env=sync_env
@@ -3289,8 +3468,10 @@ def retry_story(story_id: str, payload: RetryBody, request: Request) -> StoryOut
     retrying to `executing`/`ai_review` reuses it on purpose, preserving
     partial work. Call /re-spec (or /discard) first to start clean.
 
-    Guarded to failed/backlog/queued: in-flight statuses belong to the
-    runner's own task set, and done is terminal."""
+    Guarded to failed/backlog/queued, and a human_review story parked with
+    "failed with unmerged work: ..." (it may not be failed; any stage, and
+    `human_review` clears the error so it can be approved): in-flight statuses
+    belong to the runner's own task set, and done is terminal."""
     stage = payload.stage.strip().lower()
     if stage not in RETRY_STAGES:
         raise HTTPException(
@@ -3382,10 +3563,15 @@ def retry_land(story_id: str, request: Request, payload: RetryLandBody | None = 
     retry, and a story without a PR was never on the landing path. Approving
     again at the gate is the other half of the same recovery (idempotent
     re-land), but this endpoint exists so an operator (or MCP agent) can retry
-    WITHOUT re-pushing a branch that already carries the work."""
+    WITHOUT re-pushing a branch that already carries the work.
+
+    A story parked with "failed with unmerged work: ..." answers 409: retry it
+    first (retry_story)."""
     payload = payload or RetryLandBody()
     with session_scope(request.app.state.engine) as db:
         story = _get_story(db, story_id)
+        if finish.is_parked(story):
+            raise HTTPException(status_code=409, detail=PARKED_DETAIL)
         if story.pr_index is None:
             raise HTTPException(
                 status_code=409,
@@ -3986,11 +4172,12 @@ def confirm_landed(story_id: str, payload: ConfirmLandedBody, request: Request) 
         prev = story.status
         proof = finish.prove_confirm(db, story, sha)
         if not finish.set_final(db, story, StoryStatus.DONE, proof=proof):
+            cause = proof.error if proof.ok is False else proof.why
             raise HTTPException(
                 status_code=409,
                 detail=(
                     f"{sha} does not prove the approved commit "
-                    f"{story.approved_sha or 'none'} is on {target}"
+                    f"{story.approved_sha or 'none'} is on {target}: {cause}"
                 ),
             )
         sha = proof.sha
@@ -4029,11 +4216,22 @@ def decline_story(story_id: str, payload: DeclineBody, request: Request) -> Stor
             status_code=400,
             detail="reason exceeds 8192 bytes (counted after secret redaction)",
         )
-    with session_scope(request.app.state.engine) as db:
+    engine = request.app.state.engine
+
+    def check(db: Session) -> Story:
         story = _get_story(db, story_id)
         refuse_agent_on_cycle(db, story, request)
         _triage_guard(db, story, payload.by)
         _refuse_live_dependents(db, story.id)
+        return story
+
+    with Session(engine) as db:
+        project_id = check(db).project_id
+    holds_code = discards.record(
+        engine, story_id, action="decline", request=request, by=payload.by, reason=reason
+    )
+    with session_scope(engine) as db:
+        story = check(db)
         db.add(StoryNote(story_id=story.id, body=body, author=payload.by))
         finish.set_final(db, story, StoryStatus.SUPERSEDED)
         if story.tier == 2:
@@ -4054,7 +4252,9 @@ def decline_story(story_id: str, payload: DeclineBody, request: Request) -> Stor
             "note",
             {"declined": True, "reason": reason, "by": payload.by, "feedback": False},
         )
-        return out
+    if holds_code:
+        discard_superseded_worktree(engine, story_project_root(engine, project_id), story_id)
+    return out
 
 
 @router.post(
@@ -4192,11 +4392,12 @@ def cancel_superseded_pickup(story_runner, story_id: str) -> None:
         log.debug("cancelling pickup of superseded story %s failed: %s", story_id, e)
 
 
-def discard_superseded_worktree(project_root: str | None, story_id: str) -> None:
+def discard_superseded_worktree(engine, project_root: str | None, story_id: str) -> None:
+    """Best-effort; unmerged code without a discard record is kept."""
     if not project_root:
         return
     try:
-        workspaces.discard(project_root, story_id)
+        discards.remove(engine, story_id, project_root)
     except workspaces.WorkspaceError as e:
         log.debug("discarding worktree for superseded story %s failed: %s", story_id, e)
 
@@ -4255,10 +4456,12 @@ def supersede_story(story_id: str, request: Request, payload: SupersedeBody) -> 
     `depends_on` is refused with 409 naming them: re-point their depends_on
     or supersede them first. Nothing is written then.
 
-    Superseding at the human gate also tears the delivery down best-effort:
-    the worktree/branch are discarded (same as re-spec) and an open pull
-    request is commented and closed — a failure there is recorded in the
-    note event, never fatal. Superseding a queued story also cancels a pickup
+    In every allowed status the worktree and branch are removed. Unmerged code
+    goes into a discard record first, and only a human or the project
+    coordinator may do that (403; 409 when the diff cannot be saved).
+    Superseding at the human gate also comments and closes an open pull
+    request best-effort: a failure there is recorded in the note event, never
+    fatal. Superseding a queued story also cancels a pickup
     still in flight. Still-running stories (in_progress, ai_review,
     executing, landing) are refused with 409: cancel/kill them first, they
     belong to the runner or the land poller. done and superseded are already
@@ -4274,7 +4477,9 @@ def supersede_story(story_id: str, request: Request, payload: SupersedeBody) -> 
             status_code=400,
             detail="reason exceeds 8192 bytes (counted after secret redaction)",
         )
-    with session_scope(request.app.state.engine) as db:
+    engine = request.app.state.engine
+
+    def check(db: Session) -> Story:
         story = _get_story(db, story_id)
         refuse_agent_on_cycle(db, story, request)
         open_cycle = db.exec(
@@ -4329,6 +4534,17 @@ def supersede_story(story_id: str, request: Request, payload: SupersedeBody) -> 
                     f"re-point their depends_on or supersede them first"
                 ),
             )
+        return story
+
+    with Session(engine) as db:
+        check(db)
+    discards.record(
+        engine, story_id, action="supersede", request=request,
+        by=payload.by, reason=reason, replaced_by=payload.superseded_by,
+    )  # fmt: skip
+    with session_scope(engine) as db:
+        story = check(db)
+        project_id = story.project_id
         at_gate = story.status == StoryStatus.HUMAN_REVIEW
         row = db.get(Project, story.project_id) if story.project_id else None
         project = pr_config_snapshot(row)
@@ -4370,15 +4586,13 @@ def supersede_story(story_id: str, request: Request, payload: SupersedeBody) -> 
     if prev == StoryStatus.QUEUED:
         cancel_superseded_pickup(request.app.state.story_runner, story_id)
 
-    if not at_gate:
-        # failed stories were already torn down by the pipeline that failed
-        # them; only the gate holds live work (worktree, branch, open PR)
-        return out
-
     # best-effort teardown outside the story transaction (same deal as
     # re-spec): a failure here must not roll back the transition
-    project_root = load_settings(request.app.state.engine).get("project_root")
-    discard_superseded_worktree(project_root, story_id)
+    discard_superseded_worktree(engine, story_project_root(engine, project_id), story_id)
+
+    if not at_gate:
+        # only the gate holds an open PR
+        return out
 
     pr_error: str | None = None
     if pr_index is not None and project and all(
@@ -4429,7 +4643,8 @@ def respec_story(story_id: str, request: Request, payload: ReSpecBody | None = N
     already-merged work as this run's diff. Old spec events stay in the
     history (the event log is append-only); only the current spec is dropped.
 
-    Same status guard as /retry (failed/backlog/queued)."""
+    Accepts failed, blocked, backlog or queued. Unlike /retry, it refuses a
+    parked story ("failed with unmerged work: ...") with 409."""
     payload = payload or ReSpecBody()
     with session_scope(request.app.state.engine) as db:
         story = _get_story(db, story_id)
@@ -4445,15 +4660,20 @@ def respec_story(story_id: str, request: Request, payload: ReSpecBody | None = N
             )
         prev = story.status
         execution = story.execution or StoryExecution.INTERNAL
-        db.add(story)
+        project_id = story.project_id
 
     # best-effort worktree teardown outside the story transaction: a failure
-    # here must not roll back the transition, and the discard itself needs no
-    # story row at all — only the path convention
-    project_root = load_settings(request.app.state.engine).get("project_root")
+    # here must not roll back the transition
+    engine = request.app.state.engine
+    project_root = story_project_root(engine, project_id)
     if execution == StoryExecution.INTERNAL and project_root:
+        discards.record(
+            engine, story_id, action="re-spec", request=request,
+            by=payload.by, reason=payload.reason, replaced_by=payload.replaced_by,
+        )  # fmt: skip
         try:
-            workspaces.discard(project_root, story_id)
+            if not discards.remove(engine, story_id, project_root):
+                raise HTTPException(status_code=409, detail=CODE_CHANGED_DETAIL)
         except workspaces.WorkspaceError as e:
             # recorded, never fatal: the re-pinned base_ref guard in
             # _execute_story already handles a missing/rebuilt worktree
@@ -4545,8 +4765,10 @@ async def cancel_story(
 ) -> StoryOut:
     """Abort an in-flight run: the runner's asyncio task is cancelled, the
     partial worktree is PRESERVED — uncommitted changes are committed as
-    "wip: cancelled" onto fubala/<story_id> — and the story lands in failed
-    with error "cancelled by <by>". /discard (or /re-spec, or delete) remains
+    "wip: cancelled" onto fubala/<story_id> and pushed — and the story lands in
+    failed with error "cancelled by <by>". A story with unmerged work is never
+    failed: it parks in human_review with "failed with unmerged work: cancelled
+    by <by>". /discard (or delete) remains
     the only removal path. Unresolved conflicts skip the wip commit (recorded
     as a note) so markers are never committed as a resolution.
 
@@ -4648,6 +4870,7 @@ async def cancel_inflight_story(
                         {"worktree": "wip commit failed after cancel", "error": str(e)},
                     )
                 log.warning("wip commit after cancel failed for %s: %s", story_id, e)
+    await request.app.state.story_runner._push_round(story_id)
 
 
 def _fetch_story_out(request: Request, story_id: str) -> StoryOut:

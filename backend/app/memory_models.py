@@ -6,6 +6,7 @@ tools/sqlite_to_pg.py truncates with CASCADE and would wipe the memory.
 """
 
 from sqlalchemy import (
+    Boolean,
     Column,
     Computed,
     DateTime,
@@ -67,4 +68,62 @@ memory_log = Table(
     Column("role", String, nullable=False),
     Column("reason", String),
     Column("at", DateTime(timezone=True), nullable=False),
+)
+
+# given, cited and wrong per story stage; the unique index keeps a rerun from
+# counting twice
+memory_uses = Table(
+    "memory_uses",
+    memory_metadata,
+    Column("id", Integer, Identity(), primary_key=True),
+    Column("event", String, nullable=False),
+    Column("fact_id", String),
+    Column("story_id", String, nullable=False),
+    Column("role", String, nullable=False),
+    Column("query", String),
+    Column("at", DateTime(timezone=True), nullable=False),
+    Index("ux_memory_uses", "story_id", "role", "event", "fact_id", unique=True),
+)
+
+# derived from stories, notes and briefs (memory_index.py); can always be rebuilt
+memory_texts = Table(
+    "memory_texts",
+    memory_metadata,
+    Column("source_type", String, primary_key=True),  # story | spec | note | brief
+    Column("source_id", String, primary_key=True),
+    Column("story_id", String, index=True),  # NULL for briefs
+    Column("project_id", String),
+    Column("epic_id", String),
+    Column("title", String, nullable=False),
+    Column("source_at", DateTime(timezone=True), nullable=False),
+    Column("tsv", TSVECTOR, nullable=False),
+    Index("ix_memory_texts_tsv", "tsv", postgresql_using="gin"),
+)
+
+# one row per event the capture sweep turned into a fact or skipped
+memory_captures = Table(
+    "memory_captures",
+    memory_metadata,
+    Column("event_key", String, primary_key=True),  # story_event:<id> | epic_event:<id>
+    Column("moment", String, nullable=False),
+    Column("fact_id", String, index=True),
+    Column("skipped", String),  # secret | duplicate
+    Column("at", DateTime(timezone=True), nullable=False),
+)
+
+# one row per session of the daily batch (memory_batch.py)
+memory_runs = Table(
+    "memory_runs",
+    memory_metadata,
+    Column("id", Integer, Identity(), primary_key=True),
+    Column("started_at", DateTime(timezone=True), nullable=False),
+    Column("finished_at", DateTime(timezone=True)),
+    Column("state", String, nullable=False),  # running | done | failed | interrupted
+    Column("model", String, nullable=False),
+    Column("tokens_in", Integer, nullable=False),
+    Column("tokens_out", Integer, nullable=False),
+    Column("estimated", Boolean, nullable=False),  # no usage came back
+    Column("counts", JSONB, nullable=False),
+    Column("refused", JSONB, nullable=False),  # candidate ids
+    Column("error", String),
 )

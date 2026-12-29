@@ -255,6 +255,8 @@ def done_cycle(engine, repo):
 
 
 def test_review_status_lists_the_open_cycle_holders(client, repo):
+    # race: the live runner's orphan pickup ran the forced `executing` story and failed it
+    client.portal.call(client.app.state.story_runner.stop)
     engine = client.app.state.engine
     base = git(repo, "rev-parse", "HEAD")
     pid = make_project(engine, repo, base)

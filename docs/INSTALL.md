@@ -45,6 +45,10 @@ make lint      # ruff
 make build     # frontend type-check + production build
 ```
 
+The test suite may never inherit the server environment. Never run it in the
+server pod's shell with that environment. To run it on Postgres, use only
+`FUBALA_TEST_DATABASE_URL`, pointed at a throwaway server.
+
 Backend layout: `app/providers/` (the only code that knows
 how models are reached), `app/routers/` (HTTP adapters), `app/models.py`
 (persistence), `backend/tests/`.
@@ -88,11 +92,57 @@ client needs the Bearer token. Generate or rotate the token on the same page
 (or `POST /api/v1/auth/token` from loopback). The full token is shown exactly
 once; afterwards only its last four characters are visible.
 
+### New machine
+
+One command is enough. A new session then gets the server's instructions,
+which tell it to load and search the memory:
+
+```sh
+claude mcp add --scope user --transport http fubala https://fubala.example.com/mcp --header "Authorization: Bearer <token>"
+```
+
+**Optional session start hook.** It prints a 2,000-token start pack for the
+project named after the git folder, and the last saved copy (with its date)
+when Fubala cannot be reached. It needs Python 3.9 or newer.
+
+1. Copy [`docs/examples/fubala-session-start.py`](examples/fubala-session-start.py)
+   to `~/.claude/hooks/`.
+2. Export both variables outside any repo, for example in your shell profile:
+
+   ```sh
+   export FUBALA_API_URL="https://fubala.example.com/api/v1"
+   export FUBALA_API_TOKEN="<token>"
+   ```
+
+3. Add the hook to `~/.claude/settings.json`:
+
+   ```json
+   {
+     "hooks": {
+       "SessionStart": [
+         {
+           "matcher": "startup|clear|compact",
+           "hooks": [
+             {
+               "type": "command",
+               "command": "python3 ~/.claude/hooks/fubala-session-start.py",
+               "timeout": 10
+             }
+           ]
+         }
+       ]
+     }
+   }
+   ```
+
+`resume` is left out of the matcher: a resumed session already has its context.
+Saved copies are in `${XDG_CACHE_HOME:-~/.cache}/fubala/`.
+
 **What an agent gets.**
 
 - On connect, the server sends its working rules as MCP instructions
-  ([`docs/mcp-instructions.md`](mcp-instructions.md)): read the brief
-  first, file every finding as a story, decisions go into the spec, how the
+  ([`docs/mcp-instructions.md`](mcp-instructions.md)): read the memory
+  first (start pack, then search; the brief when memory is off or empty), file every finding as a story, decisions go into the spec, how the
   gates and landing work. `get_fubala_instructions` returns them again,
   optionally with a project's "How we work" section.
 - Every REST capability as a tool. `tools/list` gives the full set with
@@ -184,39 +234,28 @@ not the Gitea `owner/name`. An unknown repo gives 404. Re-posting the same repo
 and tag with the same commit returns 200 and changes nothing; a different commit
 for an existing tag gives 409 (tags are immutable). A new row gives 201.
 
+### Run-id tags need no report
+
+On Gitea and GitHub a tag of the form `YYYYMMDD-<run_id>` (the UTC date and the
+id of the Actions run that built the image) needs no report. The live sweep asks
+the forge for that run, with the project's `pr_api_base`, `pr_repo` and
+`pr_token_file` (the token must be able to read Actions runs), and stores the
+answer as a build row of the primary repo. The run is accepted only when its
+`head_sha` is a full sha and the tag date is the run's UTC start date or the day
+after. A `pull_request` run counts only when its path names a PR
+(`refs/pull/<n>/head`) and that PR is merged; the build row then gets the merge
+commit, not the `head_sha`. This assumes that the run builds the image after the
+merge. `POST /api/v1/builds` stays for other
+forges and for tags without a run id.
+
 ## Live tracking (read-only RBAC)
 
 A project's `live_namespaces` (PATCH `/api/v1/projects/{id}`, MCP
 `update_project`) lists the namespaces whose running images Fubala reads
 (`app/live.py`). It uses the in-cluster ServiceAccount, makes only `get` and
 `list` calls on deployments, and maps each image tag to a build commit through
-the `Build` rows. Any failure (no namespaces, no in-cluster token, RBAC 403, a
+the `Build` rows (or the run-id tag, above). Any failure (no namespaces, no in-cluster token, RBAC 403, a
 tag without a build row) gives `unknown` with a reason and never raises.
-
-On top of that, a periodic live sweep records these marks and states:
-
-- `landed_sha` (on a story): the commit on main, recorded when a merge is
-  reported done (from the PR merge sha, or from the head of the local merge).
-  Epic-branch stories never get one; a missing sha stays empty.
-- `live_at` (on a story): a mark, not a status. The sweep sets it on done
-  stories that have a `landed_sha` and no `live_at`, only when every running
-  commit of the project's primary repo has `landed_sha` as a git ancestor. Only
-  the primary repo is checked, and the code never clears the mark. If the
-  ancestry check fails, the repo state becomes `unknown`.
-- `live_grace_h` (on a project): hours after done before a story that is not
-  live is reported. Integer, default 24, >= 0. Settable by PATCH
-  `/api/v1/projects/{id}` and by MCP `create_project` and `update_project`.
-- `live_check` (on a project): the sweep's per-repo state, stored as JSON
-  `{checked_at, repos: {<repo>: {status, reason, running_commits,
-  running_image}}}`. `status` is `ok` or `unknown`.
-- `not_live` (my_work item kind): at most one item per repo. For the primary
-  repo it lists done stories without `live_at` whose done time is more than
-  `live_grace_h` ago; those with a `landed_sha` count as not live, the rest as
-  unknown. Any repo whose state is not `ok`, or that has not been checked yet,
-  gets one item "live state unknown (reason)".
-- UI: done story cards show a live / not live / unknown badge, and project
-  cards show one row per repo with the newest build tag next to the running
-  tag.
 
 The coordinator applies this in homelab2, in each live namespace:
 
@@ -246,6 +285,71 @@ roleRef:
 
 The real 403 path is only checked once these are applied; the tests use a fake
 reader.
+
+On top of that, a periodic live sweep records these marks and states:
+
+- `landed_sha` (on a story): the commit on the default branch, recorded with
+  every proven landing (and refined to the PR merge sha where one is reported).
+  Epic-branch stories never get one; their `merged_sha` is compared instead.
+- `live_at` and `live_version` (on a story): a mark, not a status. It follows
+  what production runs: the sweep sets it when every running commit of the
+  project's primary repo contains the story's commit, and clears both again
+  (with a note on the story) when one no longer does, for example after a
+  rollback. `live_at` is the time of measurement, not of the deploy. Only the
+  primary repo is checked. A missing commit is fetched once; if it is still
+  missing, the clone is shallow, an image known from this repo has an
+  unresolved tag, the forge cannot be read or a namespace cannot be read, the
+  repo state becomes `unknown` and no mark changes.
+- `live_when`, `live_when_state`, `live_when_by` (on a story): the switch it
+  waits on, set by the coordinator with a reason (`POST
+  /api/v1/stories/{id}/live_when`, MCP `set_live_when`). With `shadow` or `off`
+  a deployed story shows as such, not as live. Past `live_when_by` it is a
+  `live_decision` item in the coordinator's my_work.
+- `live_grace_h` (on a project): hours after done before a story that is not
+  live is reported. Integer, default 24, >= 0. Settable by PATCH
+  `/api/v1/projects/{id}` and by MCP `create_project` and `update_project`.
+- `live_check` (on a project): the sweep's per-repo state, stored as JSON
+  `{checked_at, repos: {<repo>: {status, reason, running_commits,
+  running_image}}}`. `status` is `ok` or `unknown`.
+- `not_live` (my_work item kind): at most one item per repo. For the primary
+  repo it lists done stories without `live_at` whose done time is more than
+  `live_grace_h` ago; those with a `landed_sha` count as not live, the rest as
+  unknown. Any repo whose state is not `ok`, or that has not been checked yet,
+  gets one item "live state unknown (reason)".
+- UI: done story cards show a live / shadow / switched off / not live / unknown
+  badge, and project
+  cards show one row per repo with the newest build tag next to the running
+  tag.
+
+### Asks
+
+`my_work` of the owner lists `your_asks` (oldest first) and `finished_asks`
+(newest first, at most 50). Each has a state: `building`, `merged` (not in
+production, or delivered without code and not confirmed in use), `shadow`,
+`off`, `live` or `dropped`. An ask of the owner is finished only when it is
+`live` or `dropped` (`drop_ask`, with a reason); `fulfil_ask` answers 409
+before that, and also for a dropped owner ask. Without `live_namespaces` a code
+ask never reaches `live`; an ask without code does once the coordinator sets
+`live_when` to `live`. An owner
+ask with no movement for more than 7 days is overdue for the coordinator.
+
+### Backfill
+
+`python -m app.live_backfill` (from `backend/`) shows what git and the running
+version prove for existing stories, and writes nothing. With `--apply` it writes
+`landed_sha`, `live_at`, `live_version` and build rows only. It prints the
+counts per state per project and each repo's `live_check` reason.
+
+### Merged audit
+
+`python -m app.merged_audit` (from `backend/`) checks the existing done code
+stories against git and writes no database row (it does fetch, which updates
+`origin/*` refs). It prints, per project, how many are merged (stored), proven
+now, no code, not merged and not checked, and lists each proven, not merged and
+not checked story. Lines marked "hint (not proof)" say where to look. With
+`--apply` it stores `merged`, `merged_sha` and `merged_branch` of the proven
+stories only; reload the board to see them. Run `live_backfill --apply`
+afterwards to fill `landed_sha`.
 
 ## Security
 

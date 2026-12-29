@@ -3,7 +3,11 @@
 import os
 import subprocess
 
-from app import procs, runner, workspaces
+from sqlmodel import Session, select
+from test_land_conflict_round import Env
+
+from app import procs, review_evidence, runner, workspaces
+from app.models import Project
 
 
 def _git(cwd, *args):
@@ -67,3 +71,91 @@ def test_verify_env_has_no_git_identity(tmp_path, monkeypatch):
     for env in (*seen, workspaces.scrub_child_env({**os.environ})):
         assert isinstance(env, dict)
         assert _banned(env) == []
+
+
+SENTINELS = {
+    "FUBALA_DATABASE_URL": "postgresql://fubala:pw@db.example:5432/live",
+    "FUBALA_DATABASE_PATH": "/nonexistent/live.db",
+    "FUBALA_API_TOKEN": "sentinel-token",
+    "ZAI_API_KEY": "sentinel-key",
+}
+
+
+def _set_sentinels(monkeypatch):
+    for key, value in SENTINELS.items():
+        monkeypatch.setenv(key, value)
+
+
+def _child_env_names(out):
+    names = {line.partition("=")[0] for line in out.read_text().splitlines()}
+    assert "PATH" in names
+    return names
+
+
+def test_verify_child_has_no_server_env(tmp_path, monkeypatch):
+    _set_sentinels(monkeypatch)
+    out = tmp_path / "env.txt"
+    work = tmp_path / "work"
+    work.mkdir()
+
+    rc, output = runner._run_verify_command(work, f"env > '{out}'", 30)
+
+    assert rc == 0, output
+    assert not _child_env_names(out) & SENTINELS.keys()
+
+
+def test_conflict_round_verify_child_has_no_server_env(tmp_path, monkeypatch, land_calls):
+    env = Env(tmp_path)
+    out = tmp_path / "env.txt"
+    with Session(env.engine) as db:
+        project = db.exec(select(Project)).one()
+        project.verify_command = f"env > '{out}'"
+        db.add(project)
+        db.commit()
+    env.main_commit("b.txt", "b changed on main\n")
+    assert env.conflict(["a.txt"])
+    _set_sentinels(monkeypatch)
+
+    env.run()
+
+    assert len(land_calls) == 1
+    assert not _child_env_names(out) & SENTINELS.keys()
+
+
+def test_review_evidence_child_has_no_server_env(tmp_path, monkeypatch):
+    env = Env(tmp_path)
+    out = tmp_path / "env.txt"
+    ledger = review_evidence.Ledger(changed_tests=["a.txt"])
+    _set_sentinels(monkeypatch)
+
+    env.runner._review_commands(
+        env.sid, ledger, [], env.wt, str(env.repo), f"env > '{out}'; true", 60.0, None
+    )
+
+    assert not _child_env_names(out) & SENTINELS.keys()
+
+
+def test_git_child_gets_the_overlay_and_no_server_env(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    out = tmp_path / "env.txt"
+    _set_sentinels(monkeypatch)
+
+    workspaces._git(
+        repo,
+        "dumpenv",
+        git_config=(f"alias.dumpenv=!env > '{out}'",),
+        env={"GIT_ASKPASS": "/bin/askpass-overlay"},
+    )
+
+    assert not _child_env_names(out) & SENTINELS.keys()
+    assert "GIT_ASKPASS=/bin/askpass-overlay" in out.read_text().splitlines()
+
+
+def test_ssh_agent_names_pass_only_with_git():
+    agent = {"SSH_AUTH_SOCK": "/tmp/agent.sock", "SSH_AGENT_PID": "42"}
+    ambient = {**agent, "GIT_AUTH_TOKEN": "sentinel"}
+
+    assert workspaces.scrub_child_env(ambient, git=True) == agent
+    assert workspaces.scrub_child_env(ambient) == {}

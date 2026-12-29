@@ -786,6 +786,8 @@ def test_execute_story_writes_the_worktree_note_on_change_only(tmp_path, monkeyp
     bindir = install_fake_claude(tmp_path, "script")
     monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}")
     with client:
+        # race: the live runner's orphan pickup took the forced `executing` story between calls
+        client.portal.call(client.app.state.story_runner.stop)
         apply_settings(client, tmp_path, verify_command="false")
         client.patch("/api/v1/settings", json={"default_model": "echo/dev"})
         story_id = client.post(
@@ -893,6 +895,20 @@ def test_older_of_two_aged_stories_goes_first(tmp_path, monkeypatch):
     assert r._aged_waiter_ahead("new") == ("old", True)
     assert r._aged_waiter_ahead("old") == (None, True)
     assert r._aged_waiter_ahead("s3") == ("old", False)
+
+
+def test_an_aged_urgent_story_goes_before_an_older_aged_normal_one(tmp_path, monkeypatch):
+    r = _setup(tmp_path, monkeypatch, FakeKube(node="dev1"))
+    r.registry.seed_if_empty()
+    _add_story(r, "old", StoryPriority.NORMAL)
+    _add_story(r, "u", StoryPriority.URGENT)
+    _clock(r, "old", SLOT_WAIT_LIMIT_S + 100)
+    _clock(r, "u", SLOT_WAIT_LIMIT_S + 10)
+    assert r._aged_waiter_ahead("old") == ("u", True)
+    assert r._aged_waiter_ahead("u") == (None, True)
+    _clock(r, "s3", SLOT_WAIT_LIMIT_S + 100)  # an aged normal caller
+    assert _gate(r) is False
+    assert _state(r)[1] == ["waiting behind story u, past the start wait limit"]
 
 
 @pytest.mark.parametrize("how", ["dependency", "disabled project", "freeze", "project cap"])

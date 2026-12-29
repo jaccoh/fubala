@@ -18,6 +18,7 @@ Under test here:
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -218,6 +219,17 @@ def test_deleting_a_base_tracked_artefact_is_refused(tmp_path):
         workspaces.commit(str(repo), "keep3", "coder output", base_ref=base)
     assert f"git checkout {base} --" in str(exc.value)
     assert _git(repo, "rev-parse", "fubala/keep3").stdout.strip() == before
+
+
+def test_undecodable_names_refuse_the_commit(tmp_path):
+    repo, wt, _base = _repo_tracking_venv(tmp_path, "keep4")
+    (wt / os.fsdecode(b"caf\xe9.txt")).write_text("x\n")
+    _commit_main(wt, "latin-1 name")
+    before = _git(repo, "rev-parse", "fubala/keep4").stdout.strip()
+    (wt / ".venv" / "x.py").write_text("vendored = False\n")
+    with pytest.raises(workspaces.WorkspaceError):
+        workspaces.commit(str(repo), "keep4", "coder output", base_ref=before)
+    assert _git(repo, "rev-parse", "fubala/keep4").stdout.strip() == before
 
 
 # --- pure helpers -----------------------------------------------------------

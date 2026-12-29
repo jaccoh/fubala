@@ -4,6 +4,7 @@ import json
 from datetime import timedelta
 
 import anyio
+import pytest
 from mcp.client import Client
 from sqlmodel import Session
 
@@ -544,3 +545,12 @@ def test_render_coordinator_task_overdue():
     )
     assert "coordinator_task" in out and "OVERDUE" in out
     assert "due 2026-01-01" in out and "for X" in out
+
+
+def test_no_memory_candidates_item_without_postgres(client):
+    if client.app.state.engine.dialect.name == "postgresql":
+        pytest.skip("the memory is there")
+    _seed(client, [])
+    res = _get(client, "X")
+    assert res.status_code == 200
+    assert [i for i in res.json()["items"] if i["kind"] == "memory_candidates"] == []

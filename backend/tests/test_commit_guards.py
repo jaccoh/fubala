@@ -247,3 +247,83 @@ def test_rerun_after_a_refused_merge_abort_takes_main_in_and_reaches_the_coder(
         assert len(rounds) >= 2
         assert (wt / "other.txt").read_text() == "from main\n"  # main taken in
         assert not workspaces.merge_in_progress(wt)
+
+
+# -- abort_merge never destroys uncommitted work ---------------------------------
+
+
+def _pending_merge(tmp_path, *, conflict: bool = True) -> Path:
+    """A story worktree with a pending merge of the project's main."""
+    root = tmp_path / "proj"
+    root.mkdir()
+    ident = ("-c", "user.name=t", "-c", "user.email=t@t")
+
+    def git(cwd, *args):
+        return subprocess.run(
+            ["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True
+        ).stdout.strip()
+
+    def commit(cwd, name, content):
+        (cwd / name).write_text(content)
+        git(cwd, "add", "-A")
+        git(cwd, *ident, "commit", "-qm", name)
+
+    git(root, "init", "-q")
+    commit(root, "keep.txt", "base\n")
+    wt, _base, _new = workspaces.create(str(root), "s1")
+    commit(wt, "a.txt", "story\n")
+    commit(root, "a.txt" if conflict else "b.txt", "main\n")
+    main = git(root, "rev-parse", "HEAD")
+    merge = ["git", "-C", str(wt), *ident, "merge", "--no-ff", "--no-commit", main]
+    subprocess.run(merge, capture_output=True)
+    assert workspaces.merge_head_sha(wt) == main
+    return wt
+
+
+def _fail_git(monkeypatch, *commands: tuple[str, ...]) -> None:
+    real = workspaces._git
+
+    def git(root, *args, **kw):
+        if args[: len(commands[0])] in commands:
+            raise workspaces.WorkspaceError(f"forced {args[0]} failure")
+        return real(root, *args, **kw)
+
+    monkeypatch.setattr(workspaces, "_git", git)
+
+
+def test_abort_merge_saves_uncommitted_work_before_a_hard_reset(tmp_path, monkeypatch):
+    wt = _pending_merge(tmp_path)
+    (wt / "keep.txt").write_text("edited\n")
+    (wt / "new.txt").write_text("untracked\n")
+    head = workspaces.worktree_head(wt)
+    _fail_git(monkeypatch, ("merge", "--abort"), ("reset", "--merge"))
+    saved: list[str] = []
+    assert workspaces.abort_merge(wt, on_saved=saved.append) is True
+    (ref,) = saved
+    assert ref.startswith("refs/fubala-saved/s1/")
+    assert workspaces._git(wt, "show", f"{ref}:keep.txt") == "edited\n"
+    assert workspaces._git(wt, "show", f"{ref}:new.txt") == "untracked\n"
+    assert workspaces.worktree_head(wt) == head
+
+
+@pytest.mark.parametrize("conflict", [True, False])
+def test_abort_merge_of_pure_merge_content_saves_nothing(tmp_path, conflict):
+    wt = _pending_merge(tmp_path, conflict=conflict)
+    saved: list[str] = []
+    assert workspaces.abort_merge(wt, on_saved=saved.append) is True
+    assert saved == []
+    assert workspaces._git(wt, "for-each-ref", "refs/fubala-saved") == ""
+
+
+def test_abort_merge_resets_nothing_when_the_save_fails(tmp_path, monkeypatch):
+    wt = _pending_merge(tmp_path)
+    (wt / "keep.txt").write_text("edited\n")
+    head, merging = workspaces.worktree_head(wt), workspaces.merge_head_sha(wt)
+    conflicted = (wt / "a.txt").read_text()
+    _fail_git(monkeypatch, ("commit-tree",))
+    with pytest.raises(workspaces.WorkSaveFailed, match="could not be saved: forced"):
+        workspaces.abort_merge(wt)
+    assert (wt / "keep.txt").read_text() == "edited\n"
+    assert (wt / "a.txt").read_text() == conflicted
+    assert workspaces.worktree_head(wt) == head
+    assert workspaces.merge_head_sha(wt) == merging

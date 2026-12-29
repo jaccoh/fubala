@@ -243,6 +243,11 @@ class ProjectCreate(BaseModel):
         ge=1,
         description="Approximate token budget for the project brief (default 8000)",
     )
+    memory_in_prompts: bool | None = Field(
+        default=None,
+        description="Give the spec writer, coder and code reviewer the memory "
+        "facts that fit their story (default off)",
+    )
     brief_in_spec_prompt: bool | None = Field(
         default=None,
         description="Send the brief's Owner rules and Non-goals sections (plus "
@@ -435,6 +440,11 @@ class ProjectUpdate(BaseModel):
         "(plus the story's epic description) to the spec writer; "
         "None = leave unchanged",
     )
+    memory_in_prompts: bool | None = Field(
+        default=None,
+        description="Memory facts in the spec, coder and code review prompts; "
+        "None = leave unchanged",
+    )
     code_graph_enabled: bool | None = Field(
         default=None,
         description="code-review-graph on or off for this project; "
@@ -570,6 +580,7 @@ def _project_out(db: Session, project: Project) -> dict:
         ),
         "brief_token_budget": brief_module.brief_budget(project),
         "brief_in_spec_prompt": bool(project.brief_in_spec_prompt),
+        "memory_in_prompts": bool(project.memory_in_prompts),
         "code_graph_enabled": bool(project.code_graph_enabled),
         "extra_repo_ids": json.loads(project.extra_repo_ids or "[]"),
         "coordinator": project.coordinator,
@@ -934,6 +945,7 @@ def create_project(payload: ProjectCreate, request: Request) -> dict:
                 else brief_module.DEFAULT_BRIEF_TOKEN_BUDGET
             ),
             brief_in_spec_prompt=bool(payload.brief_in_spec_prompt),
+            memory_in_prompts=payload.memory_in_prompts,
             code_graph_enabled=bool(payload.code_graph_enabled),
             extra_repo_ids=json.dumps(_checked_repo_ids(db, payload.extra_repo_ids)),
             primary_repo_id=repo.id if repo is not None else None,
@@ -1124,6 +1136,8 @@ def update_project(project_id: str, payload: ProjectUpdate, request: Request) ->
             project.brief_token_budget = int(payload.brief_token_budget)
         if payload.brief_in_spec_prompt is not None:
             project.brief_in_spec_prompt = payload.brief_in_spec_prompt
+        if payload.memory_in_prompts is not None:
+            project.memory_in_prompts = payload.memory_in_prompts
         if payload.code_graph_enabled is not None:
             project.code_graph_enabled = payload.code_graph_enabled
         if "extra_repo_ids" in payload.model_fields_set:
@@ -1302,8 +1316,11 @@ def abandon_review_cycle(
     from ..guardrails import redact_secrets
     from ..review_guard import dependent_tree
     from ..runner import record_event, story_payload
-    from ..settings_store import load_settings
-    from .stories import cancel_superseded_pickup, discard_superseded_worktree
+    from .stories import (
+        cancel_superseded_pickup,
+        discard_superseded_worktree,
+        story_project_root,
+    )
 
     reason = redact_secrets(payload.reason).strip()
     if not reason:
@@ -1373,12 +1390,12 @@ def abandon_review_cycle(
     for story_out, _, _ in story_outs:
         bus.publish("story", {"story": story_out})
     # best-effort, as supersede_story does: a failure here must not undo the abandon
-    project_root = load_settings(request.app.state.engine).get("project_root")
+    project_root = story_project_root(request.app.state.engine, project_id)
     for _, story_id, prev in story_outs:
         if prev == StoryStatus.QUEUED:
             cancel_superseded_pickup(request.app.state.story_runner, story_id)
         if prev == StoryStatus.HUMAN_REVIEW:
-            discard_superseded_worktree(project_root, story_id)
+            discard_superseded_worktree(request.app.state.engine, project_root, story_id)
     return out
 
 

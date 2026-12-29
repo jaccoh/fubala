@@ -95,7 +95,9 @@ export function StoryDetail() {
           rejecting={rejecting}
           onReject={() => setRejecting(true)}
           run={run}
-          onDelete={deleteStory}
+          onDelete={(id, reason) =>
+            deleteStory(id, reason).catch((e: Error) => alert(e.message))
+          }
           onSupersede={supersede}
           onRetryLanding={retryLanding}
         />

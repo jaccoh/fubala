@@ -144,6 +144,15 @@ class Forge(Protocol):
         timeout: float | None = None
     ) -> int | None: ...
 
+    def workflow_run(
+        self,
+        base_url: str,
+        repo: str,
+        token: str,
+        run_id: int,
+        timeout: float | None = None
+    ) -> dict | None: ...
+
     def rerun_workflow_run(
         self,
         base_url: str,
@@ -340,6 +349,9 @@ class GiteaForge:
 
     def find_latest_workflow_run(self, *args: Any, **kwargs: Any) -> Any:
         return pr.find_latest_workflow_run(*args, **kwargs)
+
+    def workflow_run(self, *args: Any, **kwargs: Any) -> Any:
+        return pr.workflow_run(*args, **kwargs)
 
     def rerun_workflow_run(self, *args: Any, **kwargs: Any) -> Any:
         return pr.rerun_workflow_run(*args, **kwargs)

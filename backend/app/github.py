@@ -529,6 +529,18 @@ class GitHubForge:
                 best = run_id
         return best
 
+    def workflow_run(
+        self, base_url: str, repo: str, token: str, run_id: int, timeout: float | None = None
+    ) -> dict | None:
+        url = f"{base_url.rstrip('/')}/repos/{repo}/actions/runs/{int(run_id)}"
+        try:
+            parsed = _call(url, token, "GET", None, timeout)
+        except pr.PullRequestError as e:
+            if getattr(e, "http_status", None) == 404:
+                return None
+            raise
+        return pr.run_facts(parsed)
+
     def rerun_workflow_run(
         self, base_url: str, repo: str, token: str, run_id: int, timeout: float | None = None
     ) -> None:

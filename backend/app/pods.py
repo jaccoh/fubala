@@ -248,6 +248,10 @@ class PodRunLost(Exception):
     story as infrastructure and never reruns the round locally."""
 
 
+class PodCommitFailed(PodRunLost):
+    """The pod is there, but the round's commit or pull-back failed."""
+
+
 class PodWorkLost(Exception):
     """The pod's main tree did not reach the story branch, also after a second
     copy. Deliberately not a PodRunLost: that would requeue the story."""
@@ -749,7 +753,8 @@ _SPILL_SCRIPT = (
 # stdin: "<N>\n" then N bytes of git bundle; $1 = snapshot ref, $2 = sha,
 # $3 (optional, headless) = the snapshot's parent: `reset -q` to it so the
 # pod's HEAD equals the local HEAD and uncommitted work stays uncommitted;
-# $4 (optional) = the target ref (refs/remotes/origin/<t>) a full bundle carries
+# $4 (optional) = the target ref (refs/remotes/origin/<t>) a full bundle carries,
+# $5 (optional) = the default branch's ref, when the target is another branch
 SYNC_SCRIPT = (
     "set -e; mkdir -p /work/.exec; touch " + HEARTBEAT + "; "
     'read -r n; head -c "$n" > /work/.bundle; '
@@ -757,7 +762,8 @@ SYNC_SCRIPT = (
     "cd " + REPO_DIR + "; "
     'if [ "$n" -gt 0 ]; then '
     'git fetch -q --no-tags /work/.bundle "+$1:refs/fubala/snap"; '
-    'if [ -n "${4:-}" ]; then git fetch -q --no-tags /work/.bundle "+$4:$4" || true; fi; fi; '
+    'if [ -n "${4:-}" ]; then git fetch -q --no-tags /work/.bundle "+$4:$4" || true; fi; '
+    'if [ -n "${5:-}" ]; then git fetch -q --no-tags /work/.bundle "+$5:$5" || true; fi; fi; '
     'git checkout -q --force --detach "$2"; git clean -fdq; rm -f /work/.bundle; '
     'if [ -n "${3:-}" ]; then git reset -q "$3"; fi'
 )
@@ -1012,6 +1018,34 @@ def add_maxprocesses(command: str) -> str:
             continue
         stripped = seg.rstrip()
         parts[i] = f"{stripped} --maxprocesses={MAX_PROCESSES}{seg[len(stripped) :]}"
+    return "".join(parts)
+
+
+_MAXPROCESSES_RE = re.compile(r"(?<!\S)--maxprocesses(?:=|\s+)(\d+)")
+
+
+def match_xdist(test_command: str, verify_command: str) -> str:
+    """The test command with the verify command's -n and --maxprocesses on its
+    pytest segments. Unchanged when the verify pytest has no -n: the project
+    may lack xdist."""
+
+    def is_pytest(seg: str) -> bool:
+        return any(t.rsplit("/", 1)[-1] == "pytest" for t in seg.split())
+
+    for seg in _SEGMENT_SPLIT_RE.split(verify_command)[::2]:
+        flag = _XDIST_FLAG_RE.search(seg)
+        if flag and is_pytest(seg):
+            break
+    else:
+        return test_command
+    cap = _MAXPROCESSES_RE.search(seg)
+    add = f" -n {flag[3]} --maxprocesses={cap[1] if cap else MAX_PROCESSES}"
+    parts = _SEGMENT_SPLIT_RE.split(test_command)
+    for i in range(0, len(parts), 2):
+        seg = parts[i]
+        if is_pytest(seg) and not _XDIST_FLAG_RE.search(seg):
+            stripped = seg.rstrip()
+            parts[i] = f"{stripped}{add}{seg[len(stripped) :]}"
     return "".join(parts)
 
 
@@ -1458,6 +1492,11 @@ class PodExecutor:
                 if self._synced_sha is None
                 else None
             )
+            default_ref = (
+                workspaces.pod_default_ref(workspace, self.story_id)
+                if self._synced_sha is None
+                else None
+            )
             try:
                 bundle, sha = workspaces.snapshot_bundle(
                     workspace,
@@ -1465,6 +1504,7 @@ class PodExecutor:
                     since=self._synced_sha,
                     extra_parent=merge_head,
                     target_ref=target_ref,
+                    default_ref=default_ref,
                 )
             except workspaces.WorkspaceError as e:
                 raise self.fallback("bundle", f"snapshot bundle failed: {e}") from e
@@ -1473,10 +1513,12 @@ class PodExecutor:
                 "sh", "-c", SYNC_SCRIPT, "_",
                 f"{workspaces.SNAPSHOT_REF_PREFIX}{self.story_id}", sha,
             ]  # fmt: skip
-            if reset_to or target_ref:
+            if reset_to or target_ref or default_ref:
                 argv.append(reset_to or "")
-            if target_ref:
-                argv.append(target_ref)
+            if target_ref or default_ref:
+                argv.append(target_ref or "")
+            if default_ref:
+                argv.append(default_ref)
             try:
                 rc, _out, err = self._exec(argv, payload, 120.0 + len(bundle) / 1e6)
             except ExecTimeout as e:
@@ -1689,8 +1731,24 @@ class PodExecutor:
             raise PodWorkLost(missing, self._main_patch(start, manifest, protected))
         except workspaces.ArtefactDeletionRefused:
             raise  # a requeue would only repeat the same failure
+        except (workspaces.ConflictMarkersRefused, workspaces.WorkSaveFailed):
+            # the scan first: it replaces the pod's side-work entry
+            self._scan_side_work(start, protected)
+            self._keep_pod_tree(start, protected, literals, "refused commit/pull-back")
+            raise
         except workspaces.WorkspaceError as e:
-            raise PodRunLost(headless._redact(f"commit/pull-back: {e}", literals)) from None
+            raise PodCommitFailed(headless._redact(str(e), literals)) from None
+
+    def _keep_pod_tree(
+        self, start: str, protected: set[str], literals: tuple[str, ...], source: str
+    ) -> None:
+        """Add the pod tree's patch against `start` to side_work. Best effort."""
+        try:
+            manifest = self._manifest(start, literals)
+            item = SideWork(source, sorted(manifest), self._main_patch(start, manifest, protected))
+            self.side_work.setdefault(self.pod_name or "", []).append(item)
+        except Exception:  # noqa: BLE001 - never replaces the round's own result
+            log.warning("saving the pod tree of %s failed", self.story_id, exc_info=True)
 
     def _manifest(self, start: str, literals: tuple[str, ...]) -> dict[str, Version]:
         """Every main tree path that differs from `start`; one retry on a
@@ -1735,7 +1793,10 @@ class PodExecutor:
         if abort_local_merge:
             # the pod concluded the merge; the fast-forward lands on a
             # worktree without MERGE_HEAD
-            workspaces.abort_merge(workspace)
+            workspaces.abort_merge(
+                workspace,
+                on_saved=lambda ref: self._pod_event("work_saved", {"ref": ref}),
+            )
         workspaces.pull_bundle(workspace, self.story_id, bundle, start, new)
 
     def _tree_of(self, directory: str) -> str:
@@ -1972,6 +2033,12 @@ class PodExecutor:
             protected = workspaces._base_tracked(
                 project_root, self.story_id, base_ref, Path(workspace)
             )
+            if merge_head and outcome.outcome == "transient":
+                # limited: the merge is not concluded, so nothing is committed
+                self._scan_side_work(start, protected)
+                if outcome.edited_files:
+                    self._keep_pod_tree(start, protected, literals, "limited conflict round")
+                return outcome
             try:
                 self._commit_and_pull(
                     project_root,
@@ -2049,8 +2116,8 @@ class PodExecutor:
     def _cli_argv(self, argv: list[str], prompt: str, n: int) -> list[str]:
         """The CLI argv for a pod session: the prompt goes after -p (the
         HEADLESS_SCRIPT child has stdin </dev/null). A prompt or system prompt
-        over SPILL_BYTES goes through a file instead (stdin redirect /
-        --system-prompt-file) because one argv entry is capped at 128 KiB."""
+        over SPILL_BYTES goes through a file instead (stdin redirect, the file
+        removed once open / --system-prompt-file) because one argv entry is capped at 128 KiB."""
         argv = list(argv)
         if "--system-prompt" in argv:
             i = argv.index("--system-prompt") + 1
@@ -2065,7 +2132,9 @@ class PodExecutor:
             return argv
         path = f"/work/.exec/{n}.prompt"
         self._spill(path, raw)
-        return ["sh", "-c", 'f=$1; shift; exec "$@" <"$f"', "_", path, *argv]
+        # opened as stdin, then unlinked, then the CLI: a failed open ends the shell
+        script = 'f=$1; shift; exec <"$f" || exit 125; rm -f "$f"; exec "$@"'
+        return ["sh", "-c", script, "_", path, *argv]
 
     def run_cli_session(
         self,

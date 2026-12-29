@@ -710,12 +710,17 @@ def _flush(db: Session, project: Project, batch: TrainBatch, red_runs: int = 0) 
         _fetch_origin(project_root)
     except workspaces.WorkspaceError as e:
         log.warning("batch %s: fetch before the flush failed: %s", batch.id, e)
+        for sid in members:
+            story = db.get(Story, sid)
+            if story is not None and story.status == StoryStatus.LANDING:
+                finish.note_commit_check(db, story, None, ["the remote cannot be read"])
         return  # nothing changed: the next tick retries
     # check every member before anything changes: an unknown verdict makes the
     # whole flush wait. A missing branch cannot be merged, so it goes on below.
     # each member ref is resolved once: the sha checked is the sha merged
     checks: dict[str, tuple[bool | None, list[str]]] = {}
     pins: dict[str, str] = {}
+    waiting = False
     for sid in members:
         story = db.get(Story, sid)
         if story is None or story.status != StoryStatus.LANDING:
@@ -724,9 +729,14 @@ def _flush(db: Session, project: Project, batch: TrainBatch, red_runs: int = 0) 
         pin = workspaces.resolve_sha(project_root, ref)
         pins[sid] = pin or ref  # a missing branch fails the merge below
         checks[sid] = finish.check_commits(db, story, pins[sid])
-        if checks[sid][0] is None and pin:
+        if checks[sid][0] is None and not pin:
+            continue
+        finish.note_commit_check(db, story, *checks[sid])
+        if checks[sid][0] is None:
             log.warning("batch %s: cannot check the commits of story %s", batch.id, sid)
-            return  # the next tick retries
+            waiting = True
+    if waiting:
+        return  # the next tick retries
     base_ref = workspaces.tracking(base)
     # pin the flush-time base from the SAME base_ref every flush: the done
     # gate later tells "the member's own commit is in main" from "the branch

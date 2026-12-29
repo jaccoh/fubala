@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 
 import { api } from "@/api";
-import type { MyWorkItem, MyWorkResponse } from "@/types";
+import type { AskRow, MyWorkItem, MyWorkResponse } from "@/types";
 
 const STORAGE_KEY = "fubala.myWorkAs";
 const REFRESH_MS = 60_000;
@@ -9,6 +9,7 @@ const REFRESH_MS = 60_000;
 /** Known kinds; any other kind renders its raw string. */
 const KIND_LABELS: Record<string, string> = {
   owner_wait: "Question",
+  doubtful_facts: "Doubtful facts",
 };
 
 export function formatAge(ageH: number | null): string {
@@ -33,10 +34,46 @@ export function MyWorkRow({ item }: { item: MyWorkItem }) {
       {item.action && <span className="mr-2 text-zinc-400">{item.action}</span>}
       {item.age_h !== null && <span className="mr-2 text-zinc-500">{formatAge(item.age_h)}</span>}
       {item.stale && <span className="text-amber-300">stale</span>}
-      {item.kind === "owner_wait" && item.detail && (
-        <p className="mt-0.5 text-zinc-400">{item.detail}</p>
+      {(item.kind === "owner_wait" || item.kind === "doubtful_facts") && item.detail && (
+        <p className="mt-0.5 whitespace-pre-line text-zinc-400">{item.detail}</p>
+      )}
+      {item.facts && (
+        <ul className="mt-0.5 ml-3 text-zinc-400">
+          {item.facts.map((f) => (
+            <li key={f.id}>
+              <span className="mr-2 text-zinc-500">{f.kind}</span>
+              <span className="mr-2">{f.text}</span>
+              {f.story_id && (
+                <a href={`/board?story=${f.story_id}`} className="text-sky-400 hover:underline">
+                  source story
+                </a>
+              )}
+            </li>
+          ))}
+        </ul>
       )}
     </li>
+  );
+}
+
+function AskList({ title, rows }: { title: string; rows: AskRow[] }) {
+  if (rows.length === 0) return null;
+  return (
+    <div className="mt-2">
+      <h3 className="text-sm font-medium text-zinc-200">{title}</h3>
+      <ul>
+        {rows.map((r) => (
+          <li key={r.id} className="py-1 text-xs text-zinc-300">
+            <span className="mr-2 rounded bg-zinc-800 px-1.5 py-0.5 text-zinc-400">{r.state}</span>
+            <a href={`/board?${r.kind}=${r.id}`} className="mr-2 text-sky-400 hover:underline">
+              {r.title}
+            </a>
+            {r.state_detail && <span className="mr-2 text-zinc-400">{r.state_detail}</span>}
+            <span className="text-zinc-500">idle {r.idle_days}d</span>
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
 
@@ -64,6 +101,8 @@ export function MyWorkView({
               ))}
             </ul>
           )}
+          <AskList title="Your asks" rows={data.your_asks ?? []} />
+          <AskList title="Finished asks" rows={data.finished_asks ?? []} />
         </div>
       )}
     </div>

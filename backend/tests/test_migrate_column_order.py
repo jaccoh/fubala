@@ -193,6 +193,22 @@ NOT_MIGRATED: dict[tuple[str, str], tuple[str, str]] = {
     ("train_batches", "story_ids"): NOT_NULL,
     ("train_batches", "red_runs"): NOT_NULL,
     ("train_batches", "created_at"): NOT_NULL,
+    ("discard_records", "id"): ("cannot_drop", "primary key"),
+    ("discard_records", "story_id"): ("cannot_drop", "indexed"),
+    ("discard_records", "story_title"): NOT_NULL,
+    ("discard_records", "action"): NOT_NULL,
+    ("discard_records", "reason"): NOT_NULL,
+    ("discard_records", "by"): NOT_NULL,
+    ("discard_records", "actor_role"): NOT_NULL,
+    ("discard_records", "created_at"): NOT_NULL,
+    ("discard_records", "branch"): NOT_NULL,
+    ("discard_records", "commit"): NOT_NULL,
+    ("discard_records", "commit_count"): NOT_NULL,
+    ("discard_records", "file_count"): NOT_NULL,
+    ("discard_records", "lines_added"): NOT_NULL,
+    ("discard_records", "lines_removed"): NOT_NULL,
+    ("discard_records", "tree_hash"): NOT_NULL,
+    ("discard_records", "diff"): NOT_NULL,
 }
 
 ALL_COLUMNS = [

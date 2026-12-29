@@ -32,6 +32,7 @@ OUTPUT_TAIL = 1500
 SURVIVED = "survived"
 KILLED = "killed"
 TIMEOUT = "timeout"
+NOT_RUN = "not run"
 
 _TEST_DIRS = {"tests"}
 _TEST_GLOBS = ("test_*.py", "*_test.py", "*.test.ts", "*.test.tsx", "*.spec.ts", "*.spec.tsx")
@@ -226,6 +227,43 @@ def select_tests(command: str, files: list[str], worktree: Path) -> list[str]:
     return list(dict.fromkeys([*direct, *extra]))
 
 
+def short_review_run(
+    command: str,
+    changed_tests: list[str],
+    mutations: list[Mutation],
+    worktree: Path,
+    frontend: bool,
+) -> bool:
+    """False when a mutation would run the whole suite: a test command, no
+    changed tests and a backend mutation without collectable tests."""
+    if not command or changed_tests:
+        return True
+    return all(
+        select_tests(command, m.tests, worktree)
+        for m in mutations
+        if not (frontend and is_frontend_source(m.path))
+    )
+
+
+def resolve_test_paths(tests: list[str], worktree: Path) -> list[str]:
+    """`tests` with every missing path replaced by the only file under
+    `worktree` that ends in it; empty when one has none or several."""
+    root = Path(worktree)
+    missing = [t for t in tests if not (root / t).exists()]
+    found: dict[str, list[str]] = {t: [] for t in missing}
+    if missing:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in _SCAN_SKIP]
+            for fn in filenames:
+                rel = (Path(dirpath) / fn).relative_to(root).as_posix()
+                for t in missing:
+                    if rel.endswith(f"/{t}"):
+                        found[t].append(rel)
+    if any(len(matches) != 1 for matches in found.values()):
+        return []
+    return [found[t][0] if t in found else t for t in tests]
+
+
 def scope_command(command: str, tests: list[str]) -> str:
     """The test command scoped to `tests` (shlex-quoted argv appended)."""
     return " ".join([command, *(shlex.quote(t) for t in tests)]) if tests else command
@@ -249,23 +287,30 @@ class DiffCoverage:
     note: str = ""
 
 
+_XDIST_ARGS_RE = re.compile(
+    r"(?<!\S)(?:-n|--numprocesses|--maxprocesses)(?:=|\s+)?(?:auto|logical|\d+)(?!\S)"
+)
+
+
 def coverage_commands(command: str) -> tuple[str, str, str] | None:
     """(probe, wrapped, report) for a test command with a `pytest` token:
     `coverage --version`, the command run under `coverage run`, and the JSON
-    report on stdout. None when the command has no `pytest` token."""
+    report on stdout. None when the command has no `pytest` token. The wrapped
+    run loses the xdist flags: `coverage run` does not measure the workers."""
     tokens = command.split()
     if "pytest" not in tokens:
         return None
     at = tokens.index("pytest")
     prefix = tokens[:at]
     run = f"coverage run --source=. --data-file={_COVERAGE_DATA} -m pytest"
+    args = _XDIST_ARGS_RE.sub("", " ".join(tokens[at + 1 :])).split()
     report = (
         f"coverage json --data-file={_COVERAGE_DATA} -o {_COVERAGE_DATA}.json -q "
         f"&& cat {_COVERAGE_DATA}.json"
     )
     return (
         " ".join([*prefix, "coverage --version"]),
-        " ".join([*prefix, run, *tokens[at + 1 :]]),
+        " ".join([*prefix, run, *args]),
         " ".join([*prefix, report]),
     )
 
@@ -630,7 +675,7 @@ class TestRun:
 @dataclass
 class MutationRun:
     mutation: Mutation
-    status: str  # survived | killed | timeout
+    status: str  # survived | killed | timeout | not run
     rc: int
     command: str = ""
     output: str = ""
@@ -658,6 +703,9 @@ class Ledger:
     changed_tests: list[str] = field(default_factory=list)
     raw_changed_tests: list[str] = field(default_factory=list)
     baseline_from_mutations: bool = False
+    # the full changed-test run timed out and `test_run` holds the files the
+    # mutations name: (the timed-out command, the changed test files not run)
+    full_timeout: tuple[str, list[str]] | None = None
     frontend_tests: list[str] = field(default_factory=list)
     frontend_test_run: TestRun | None = None
     frontend_lock_changed: bool = False
@@ -707,8 +755,8 @@ class Ledger:
     @property
     def all_mutations_killed(self) -> bool:
         """At least one mutation (generated or hand-picked) ran and every one
-        that ran was killed; a timeout counts as not killed."""
-        ran = [m for m in self.mutations if m.status in (SURVIVED, KILLED, TIMEOUT)]
+        that ran was killed; a timeout or "not run" counts as not killed."""
+        ran = [m for m in self.mutations if m.status in (SURVIVED, KILLED, TIMEOUT, NOT_RUN)]
         return bool(ran) and all(m.status == KILLED for m in ran)
 
     @property
@@ -741,7 +789,17 @@ def is_doc_file(path: str) -> bool:
 
 
 def mutation_status(rc: int) -> str:
-    return SURVIVED if rc == 0 else TIMEOUT if rc == 124 else KILLED
+    """Only pytest's exit code 1 (tests failed) proves a kill."""
+    return {0: SURVIVED, 1: KILLED, 124: TIMEOUT}.get(rc, NOT_RUN)
+
+
+def not_run_reason(rc: int) -> str:
+    return {
+        2: "interrupted or collection error",
+        3: "internal error",
+        4: "usage error, such as a missing test path",
+        5: "no tests collected",
+    }.get(rc, f"exit code {rc} is not a test failure")
 
 
 # ---- static findings (ruff, mypy) ---------------------------------------------
@@ -1040,6 +1098,9 @@ def decide(
         if ledger.skipped:
             return "incomplete", f"mutations skipped: {ledger.skipped[0][1]}"
         return "incomplete", "every mutation entry was refused"
+    not_run = [m for m in ledger.mutations if not m.generated and m.status == NOT_RUN]
+    if not_run and not ledger.has_mutation_result:
+        return "incomplete", f"no mutation ran: {not_run_reason(not_run[0].rc)}"
     if ledger.generated_target > 0 and not any(
         m.generated and m.status in (SURVIVED, KILLED) for m in ledger.mutations
     ):
@@ -1086,12 +1147,28 @@ def _tool_summary(tool: str, status: str, cause: str, count: int) -> str:
     return f"{tool}: {count} findings" if status == "ok" else f"{tool}: incomplete ({cause})"
 
 
+def _full_timeout_note(ledger: Ledger) -> str:
+    if ledger.full_timeout is None:
+        return ""
+    command, not_run = ledger.full_timeout
+    return (
+        f"the full changed-test run timed out (`{command}`); not run: "
+        + (", ".join(not_run) or "none")
+    )
+
+
 def verdict_basis(decision: str, cause: str | None, ledger: Ledger) -> str:
     """One line on why the verdict is what it is."""
+    basis = _basis(decision, cause, ledger)
+    note = _full_timeout_note(ledger)
+    return f"{basis}; {note}" if note else basis
+
+
+def _basis(decision: str, cause: str | None, ledger: Ledger) -> str:
     if decision != "approved":
         return f"{decision}: {cause or 'reviewer rejected'}"
     runs = [run for run in (ledger.test_run, ledger.frontend_test_run) if run is not None]
-    ran = [m for m in ledger.mutations if m.status in (SURVIVED, KILLED, TIMEOUT)]
+    ran = [m for m in ledger.mutations if m.status in (SURVIVED, KILLED, TIMEOUT, NOT_RUN)]
     killed = sum(m.status == KILLED for m in ran)
     if not runs and ledger.docs_only:
         return "approved: documentation only"
@@ -1126,6 +1203,10 @@ def render_section(ledger: Ledger, cause: str | None = None, basis: str | None =
         )
         if run.output.strip():
             lines += ["", "```", _tail(run.output), "```", ""]
+    if ledger.full_timeout is not None:
+        lines.append(
+            "- Only the test files the mutations name ran: " + _full_timeout_note(ledger)
+        )
     run = ledger.frontend_test_run
     if run is not None:
         state = _run_state(run)
@@ -1141,11 +1222,13 @@ def render_section(ledger: Ledger, cause: str | None = None, basis: str | None =
         )
     for i, m in enumerate(ledger.mutations, 1):
         mu = m.mutation
-        status = (
-            f"**timeout - budget too small ({ledger.budget_note})**"
-            if m.status == TIMEOUT
-            else f"**{m.status}**" + (f" ({m.reason})" if m.reason else "")
-        )
+        reason = m.reason
+        if m.status == TIMEOUT:
+            reason = f"timeout - budget too small ({ledger.budget_note})"
+        elif m.status == NOT_RUN:
+            reason = not_run_reason(m.rc)
+        label = NOT_RUN if m.status == TIMEOUT else m.status
+        status = f"**{label}**" + (f" ({reason})" if reason else "")
         lines.append(
             f"- Mutation {i}: {status} (rc {m.rc}) `{mu.path}:{mu.line}` "
             f"`{mu.original.strip()}` -> `{mu.replacement.strip()}`"

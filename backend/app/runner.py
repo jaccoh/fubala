@@ -41,6 +41,12 @@ from . import (
     complexity_review,
     finish,
     forge_errors,
+    memory,
+    memory_batch,
+    memory_capture,
+    memory_index,
+    memory_pack,
+    memory_sources,
     move_check,
     pods,
     post_merge,
@@ -101,7 +107,13 @@ from .providers import (
 from .providers.claude_code import READ_ONLY_CLI_TOOLS, is_cli_provider
 from .registry import ProviderRegistry, UnknownModelError, limit_reset_zone
 from .schemas import as_utc_iso
-from .settings_store import DEFAULTS, effective_prompt, load_settings
+from .settings_store import (
+    DEFAULTS,
+    effective_prompt,
+    get_provider_holds,
+    load_settings,
+    set_provider_holds,
+)
 from .target_branch import epic_targets, story_target_branch
 from .verify_counts import (
     count_mismatch,
@@ -131,6 +143,11 @@ class _HeadlessRequeued(Exception):
     """Internal control flow: the headless child hit a rate limit and the
     story was already requeued with backoff. The CODE stage must stop here
     without taking any failure path — the retry will start a fresh round."""
+
+
+class _LimitRequeued(_HeadlessRequeued):
+    """Internal control flow: requeued because the provider is limited. The
+    code stage also undoes its own branch moves of this attempt."""
 
 
 class _ConflictRoundHeld(Exception):
@@ -249,6 +266,8 @@ REVIEW_POD_REQUEUE_CAP = 1
 FALLBACK_WAIT_SECONDS = 60
 # a slot waiter older than this goes before every urgent/weight rule
 SLOT_WAIT_LIMIT_S = 3600.0
+# how often short runs may take a slot ahead of one waiting full run
+SHORT_OVERTAKES_MAX = 2
 
 BILLING_MARKERS = (
     "credit balance",
@@ -277,8 +296,14 @@ LAND_POLL_MIN_INTERVAL = float(
 # tick can never trip /health/live. A capped sweep is retried on a later tick.
 LAND_SWEEP_CAP = 90.0
 RECONCILE_SWEEP_CAP = 90.0
+PUSH_SWEEP_INTERVAL = 120.0
 TRAIN_SWEEP_CAP = 300.0
 REVIEW_SWEEP_CAP = 90.0
+MEMORY_SWEEP_CAP = 30.0
+# pause after the memory index has caught up
+MEMORY_IDLE_WAIT = 30.0
+# how often every fact is compared with its source, git included
+MEMORY_SOURCES_INTERVAL = 3600.0
 
 # land_state marker for "mergeable was False, first seen at <timestamp>" —
 # a conflict is only declared after TWO consecutive False observations that
@@ -752,6 +777,7 @@ def _may_merge(db: Session, story: Story, head_sha: str) -> bool:
     """The check before Fubala's own merge call; parks on commits after the
     approval, waits when git cannot tell."""
     ok, bad = finish.check_commits(db, story, str(head_sha))
+    finish.note_commit_check(db, story, ok, bad)
     if ok is False:
         error = (
             finish.extra_commits_error(bad) if story.approved_sha else finish.UNAPPROVED
@@ -1770,6 +1796,8 @@ TRANSIENT_MARKERS = (
     "service unavailable",
     "internal network failure",
     "try again later",
+    # the CLI's "Input must be provided" error (providers/claude_code._fail)
+    "started without its prompt",
 )
 
 
@@ -1814,22 +1842,25 @@ def fair_order_key(story: Story, now: datetime) -> tuple[int, int, int, float, s
     """Sort key for queued stories: `_tick` launches the smallest key first.
 
     The first element is the priority rank. Stories past the start wait limit
-    (-1, `past_start_limit`) go ahead of everything, longest `startable_since`
-    wait first. Then urgent stories (0) go ahead of every normal one (1; NULL
+    (-1, `past_start_limit`) go ahead of everything: urgent ones first, then
+    longest `startable_since` wait. Then urgent stories (0) go ahead of every normal one (1; NULL
     counts as normal), first-in first-out by wait then id, with the skill tier
-    ignored. Urgent deliberately outranks the starvation bound; the start wait
-    limit is what bounds how long it can hold normal work back. Among normal
+    ignored. Urgent deliberately outranks the starvation bound; past the start
+    wait limit a normal story goes before every urgent one below it, but urgent
+    ones past the limit can still hold it back, with no bound. Among normal
     stories: rank 0 = starved (waited >= STARVATION_S),
     rank 1 = fresh; within a rank the cheaper skill tier goes first, then the
     longer wait, then story id so the order is deterministic. Pure: no DB, no
     clock reads — callers pass `now`, which makes the key directly unit-testable and lets the API
     annotate positions with exactly the launch order `_tick` uses.
     Launched stories then wait in `SlotPool`, whose fair-share grant
-    (held/weight per project, `max_slots` cap) decides who runs first.
+    (held/weight per project, `max_slots` cap) decides who runs first;
+    in the test pool landing stories go first (see `SlotPool`).
     Legacy rows with NULL queued_at fall back to updated_at."""
     if past_start_limit(story, now):
         startable_s = (now - _as_utc(story.startable_since)).total_seconds()
-        return (-1, 0, 0, -startable_s, story.id)
+        urgency = 0 if story.priority == StoryPriority.URGENT else 1
+        return (-1, urgency, 0, -startable_s, story.id)
     entered = _as_utc(story.queued_at or story.updated_at) or story.updated_at
     wait_s = max((now - entered).total_seconds(), 0.0)
     if story.priority == StoryPriority.URGENT:
@@ -1893,7 +1924,8 @@ def epic_rank_order(
 
     A project keeps the list positions it holds; its stories are reassigned
     to them by (urgent first, epic rank, existing position); the `aged` ids
-    (past the start wait limit) go before all of those, in existing order. Stories of
+    (past the start wait limit) go before all of those, by (urgent first,
+    existing position), epic rank ignored. Stories of
     different projects are never compared, so the cross-project sequence is
     unchanged. Pure: returns a new list."""
     slots: dict[str | None, list[int]] = {}
@@ -1904,7 +1936,7 @@ def epic_rank_order(
     for indices in slots.values():
         members = sorted(
             indices,
-            key=lambda i: (0, False, 0, i)
+            key=lambda i: (0, ordered[i].priority != StoryPriority.URGENT, 0, i)
             if ordered[i].id in aged
             else (
                 1,
@@ -1964,7 +1996,8 @@ def queued_pickup_order(db: Session, *, now: datetime | None = None) -> list[Sto
     `order_queued`) and the stories API (queue_position): `fair_order_key`
     across projects, then urgent first and epic rank inside each project's
     slots. `_tick` launches in this order, and the actual run order comes from the `SlotPool`
-    fair-share grant.
+    fair-share grant; in the test pool landing stories go first (see
+    `SlotPool`).
 
     Known imprecision: the runner's in-memory `_backoff` map and `_running`
     set are invisible here, so a story under rate-limit backoff (or one whose
@@ -2270,6 +2303,7 @@ def _cwd_in_repo(workspace_path: Path) -> str:
         capture_output=True,
         text=True,
         timeout=30,
+        env=workspaces.git_env(),
     )
     return res.stdout.strip().strip("/") if res.returncode == 0 else ""
 
@@ -2563,12 +2597,23 @@ def story_payload(story: Story, project_executor: str | None = None) -> dict[str
         "status": story.status,
         "live_at": as_utc_iso(story.live_at) if story.live_at else None,
         "live_state": story_live_state(story),
+        "live_version": story.live_version,
+        "live_when": story.live_when,
+        "live_when_state": story.live_when_state,
+        "live_when_since": (
+            as_utc_iso(story.live_when_since) if story.live_when_since else None
+        ),
+        "live_when_by": story.live_when_by.isoformat() if story.live_when_by else None,
+        "ask_dropped_at": as_utc_iso(story.ask_dropped_at) if story.ask_dropped_at else None,
+        "ask_dropped_reason": story.ask_dropped_reason,
         "merged": story.merged,
         "merged_sha": story.merged_sha,
         "merged_branch": story.merged_branch,
         "approved_sha": story.approved_sha,
         "no_code_reason": story.no_code_reason,
+        "discard_reason": story.discard_reason,
         "merged_state": finish.merged_state(story),
+        "land_wait": finish.land_wait(story),
         "project_id": story.project_id,
         "epic_id": story.epic_id,
         "promote_of_epic": story.promote_of_epic,
@@ -2721,6 +2766,35 @@ def is_noop_status(data: dict[str, Any]) -> bool:
         and data.get("from") == data.get("to")
         and set(data) <= {"from", "to", "actor_role"}
     )
+
+
+# the most a stage waits for the memory, per read or write
+MEMORY_PROMPT_CAP_S = 5.0
+
+_MEMORY_ID_RE = re.compile(r"\bm-[0-9a-f]{12}\b")
+# bullets, quotes and brackets before the keyword; backticks are dropped first
+_MEMORY_LINE_RE = re.compile(
+    r"^[\s>*+\-\u2022\[(]*(?:\d+[.)]\s*)?memory(\s+wrong)?\s*:\s*(.*)$", re.IGNORECASE
+)
+_MEMORY_WRONG_RE = re.compile(
+    r"^[\[(<]*(m-[0-9a-f]{12})\b[\])>]*[\s:,;.\u2013\u2014-]*(.*)$"
+)
+
+
+def parse_memory_lines(text: str | None) -> tuple[list[str], dict[str, str]]:
+    """(cited ids, {wrong id: why}) from the `memory:` and `memory wrong:` lines."""
+    cited: dict[str, None] = {}
+    wrong: dict[str, str] = {}
+    for line in (text or "").splitlines():
+        found = _MEMORY_LINE_RE.match(line.replace("`", ""))
+        if not found:
+            continue
+        is_wrong, rest = found.groups()
+        if not is_wrong:
+            cited.update(dict.fromkeys(_MEMORY_ID_RE.findall(rest)))
+        elif named := _MEMORY_WRONG_RE.match(rest.strip()):
+            wrong.setdefault(named[1], named[2].strip(" ])"))
+    return list(cited), wrong
 
 
 def record_event(db: Session, story_id: str, kind: str, data: dict[str, Any]) -> None:
@@ -4257,11 +4331,14 @@ def _watch_one_landing(db: Session, story: Story) -> None:
     pr_head = info.get("head_sha")
     if pr_head and story.approved_sha and pr_head != story.approved_sha:
         ok, bad = finish.check_commits(db, story, str(pr_head))
+        finish.note_commit_check(db, story, ok, bad)
         if ok is None:
             return
         if not ok:
             _park_landing(db, story, finish.extra_commits_error(bad))
             return
+    elif pr_head and pr_head == story.approved_sha:
+        finish.note_commit_check(db, story, True, [])
 
     if status == "failure":
         # A merge race (main moved between the green suite and the merge)
@@ -5387,7 +5464,10 @@ class _SlotWaiter:
     future: asyncio.Future[None]
     enqueued_at: float
     aged_from: float  # enqueued_at minus the start wait brought along
+    landing: bool = False  # its story is in `landing`; only the test pool
     reported: bool = False  # its long wait was handed out for a note
+    short: bool = False  # runs named test files only; only the test pool
+    overtaken: int = 0  # grants lost to short waiters
 
 
 class SlotPool:
@@ -5398,15 +5478,32 @@ class SlotPool:
     1. candidates are live waiters whose project holds fewer than its
        `max_slots` slots in THIS pool (capped waiters are skipped, urgent or
        not, and the scan continues past them);
-    2. if any candidate has waited SLOT_WAIT_LIMIT_S or longer (the start wait
-       it brought along, `waited_s`, counts), the one of those that has waited
-       longest wins (tie: lowest sequence number); rules 3-5 are skipped;
-    3. if any candidate is urgent, only urgent candidates compete;
-    4. the lowest held/weight ratio wins (cross-multiplied, no floats);
-    5. a tie goes to the lowest sequence number, i.e. the longest wait.
-    Within one project that is plain FIFO. The pool records which story (and
-    project) holds each slot. `resize()` (called every tick) never interrupts
-    a holder; a smaller size only blocks new grants."""
+    2. if any candidate is landing (its story is in status `landing`), the one
+       of those that has waited longest wins (`waited_s` counts; tie: lowest
+       sequence number), ahead of aged ones too; rules 3-6 are skipped;
+    3. if any candidate has waited SLOT_WAIT_LIMIT_S or longer (the start wait
+       it brought along, `waited_s`, counts), urgent ones of those go first,
+       then the one that has waited longest wins (tie: lowest sequence
+       number); rules 4-6 are skipped;
+    4. if any candidate is urgent, only urgent candidates compete;
+    5. the lowest held/weight ratio wins (cross-multiplied, no floats);
+    6. a tie goes to the lowest sequence number, i.e. the longest wait;
+    7. if the winner is neither landing nor short and was overtaken fewer
+       than SHORT_OVERTAKES_MAX times, the short candidate (urgent only, if
+       the winner is urgent) that has waited longest takes the slot instead,
+       and the winner counts one more overtake. This holds for an aged winner
+       too.
+    Within one project that is plain FIFO, landing stories and short runs
+    aside.
+    Only the test pool receives landing waiters; the model pool never does.
+    Landing first cannot starve the others for ever: each story has at most
+    MAX_CONFLICT_ROUNDS counted conflict rounds, each with a finite number of
+    slot uses; a round repeated after a restart, provider hold or landing
+    pause is not counted, but each repeat needs a new such event; and new
+    landing stories only come from code approvals, so their supply is finite.
+    The pool records which story (and project) holds each slot. `resize()`
+    (called every tick) never interrupts a holder; a smaller size only blocks
+    new grants."""
 
     def __init__(
         self,
@@ -5451,6 +5548,8 @@ class SlotPool:
         max_slots: int | None = None,
         urgent: bool = False,
         waited_s: float = 0.0,
+        landing: bool = False,
+        short: bool = False,
     ) -> None:
         if (
             not self.paused
@@ -5475,6 +5574,8 @@ class SlotPool:
                 fut,
                 enqueued_at=now,
                 aged_from=now - waited_s,
+                landing=landing,
+                short=short,
             )
         )
         # a new waiter can be eligible even when every earlier one is capped
@@ -5490,6 +5591,14 @@ class SlotPool:
                 self._waiters = [w for w in self._waiters if w.future is not fut]
                 self._grant()
             raise
+
+    def try_acquire(self, story_id: str) -> bool:
+        """A slot only when one is free and nobody waits; never queues."""
+        if self.paused or self.waiting() or len(self._holders) >= self.size:
+            return False
+        self._holders.append((story_id, None))
+        self._changed()
+        return True
 
     def release(self, story_id: str) -> None:
         for i, (sid, _) in enumerate(self._holders):
@@ -5511,10 +5620,14 @@ class SlotPool:
             ]
             if not cands:
                 break
+            eligible = cands
             now = self.clock()
+            landing = [w for w in cands if w.landing]
             aged = [w for w in cands if now - w.aged_from >= SLOT_WAIT_LIMIT_S]
-            if aged:
-                cands = [min(aged, key=lambda w: (w.aged_from, w.seq))]
+            if landing:
+                cands = [min(landing, key=lambda w: (w.aged_from, w.seq))]
+            elif aged:
+                cands = [min(aged, key=lambda w: (not w.urgent, w.aged_from, w.seq))]
             elif any(w.urgent for w in cands):
                 cands = [w for w in cands if w.urgent]
             best = cands[0]
@@ -5524,6 +5637,11 @@ class SlotPool:
                 rhs = held.get(best.project_id, 0) * w.weight
                 if lhs < rhs or (lhs == rhs and w.seq < best.seq):
                     best = w
+            if not (best.landing or best.short) and best.overtaken < SHORT_OVERTAKES_MAX:
+                shorts = [w for w in eligible if w.short and (w.urgent or not best.urgent)]
+                if shorts:
+                    best.overtaken += 1
+                    best = min(shorts, key=lambda w: (w.aged_from, w.seq))
             self._waiters.remove(best)
             self._holders.append((best.story_id, best.project_id))
             best.future.set_result(None)
@@ -5610,9 +5728,9 @@ class StoryRunner:
         # forever, the one failure mode this mechanism must not have.
         self._watchdog_floor: dict[str, float] = {}
         # provider usage-limit holds: provider id -> (until_utc, reason).
-        # In-memory like `_backoff`: a restart forgets them, and the next
-        # run into the same wall re-detects and re-holds (self-healing).
+        # Stored in their own AppSetting row, so a restart keeps them.
         self._provider_holds: dict[str, tuple[datetime, str]] = {}
+        self._load_provider_holds()
         # "stays queued" log dedupe: story id -> (hold key, until) last logged
         self._hold_logged: dict[str, tuple[str, datetime]] = {}
         self._watchdog_q: asyncio.Queue[str] | None = None
@@ -5625,10 +5743,25 @@ class StoryRunner:
         # other for the life of the process
         self._next_reconcile_sweep: float = 0.0
         self._next_live_check: float = 0.0
+        self._next_push_sweep: float = 0.0
+        # per story, the head of a merge a limit would still take back: not
+        # pushed while it is the branch head
+        self._undoable: dict[str, str] = {}
         # next time.monotonic() the review trigger runs without a dirty project
         self._next_review_check: float = 0.0
         # next time.monotonic() the schedules are checked for a due firing
         self._next_schedule_check: float = 0.0
+        # next time.monotonic() the memory search index is brought up to date
+        self._next_memory_index: float = 0.0
+        # next time.monotonic() the full memory source sweep is due (0 = at boot)
+        self._next_memory_sources: float = 0.0
+        # next time.monotonic() events are read for memory candidates
+        self._next_memory_capture: float = 0.0
+        # the daily memory batch: its task, the next due check, and the week
+        # whose cap was logged
+        self._memory_batch_task: asyncio.Task | None = None
+        self._next_memory_batch: float = 0.0
+        self._memory_cap_logged: datetime | None = None
         # dedicated threads for the blocking Gitea/git sweeps: a stuck call
         # must never starve the default executor that verify and git use
         self._gitea_pool = ThreadPoolExecutor(
@@ -5705,7 +5838,8 @@ class StoryRunner:
             if not sid.startswith("postmerge:"):  # not a story
                 states[sid] = SLOT_WAITING_TESTS
         for sid in self._model_pool.holders():
-            states[sid] = SLOT_WORKING
+            if sid != memory_batch.HOLDER:  # not a story
+                states[sid] = SLOT_WORKING
         changed = [
             sid
             for sid in set(self._slot_states) | set(states)
@@ -5720,14 +5854,22 @@ class StoryRunner:
         for sid in changed:
             bus.publish("story_slot", {"story_id": sid, "slot_state": states.get(sid)})
 
-    def _slot_inputs(self, story_id: str) -> dict[str, Any]:
-        """The grant inputs of one story, from one short DB read."""
+    def _slot_inputs(
+        self, story_id: str, *, with_landing: bool = False
+    ) -> dict[str, Any]:
+        """The grant inputs of one story, from one short DB read. `with_landing`
+        adds the `landing` flag, which only the test pool takes."""
         with Session(self.engine) as db:
             story = db.get(Story, story_id)
+            extra = (
+                {"landing": story is not None and story.status == StoryStatus.LANDING}
+                if with_landing
+                else {}
+            )
             if story is None:
                 return {
                     "project_id": None, "weight": 1, "max_slots": None, "urgent": False,
-                    "waited_s": 0,
+                    "waited_s": 0, **extra,
                 }
             urgent = story.priority == StoryPriority.URGENT
             since = _as_utc(story.startable_since)
@@ -5736,7 +5878,7 @@ class StoryRunner:
             if project is None:
                 return {
                     "project_id": None, "weight": 1, "max_slots": None, "urgent": urgent,
-                    "waited_s": waited_s,
+                    "waited_s": waited_s, **extra,
                 }
             return {
                 "project_id": project.id,
@@ -5744,6 +5886,7 @@ class StoryRunner:
                 "max_slots": project.max_slots,
                 "urgent": urgent,
                 "waited_s": waited_s,
+                **extra,
             }
 
     def _start_post_merge_runs(self) -> None:
@@ -6086,12 +6229,14 @@ class StoryRunner:
             self._model_pool.release(story_id)
 
     @contextlib.asynccontextmanager
-    async def _test_slot(self, story_id: str) -> AsyncIterator[None]:
+    async def _test_slot(self, story_id: str, *, short: bool = False) -> AsyncIterator[None]:
         """Held for one whole verify run (in-process or in the worker pod).
         Never taken while the story holds a model slot."""
         queued_at = self._test_pool.clock()
         with self._pod_wait(story_id, "test_slot"):
-            await self._test_pool.acquire(story_id, **self._slot_inputs(story_id))
+            await self._test_pool.acquire(
+                story_id, short=short, **self._slot_inputs(story_id, with_landing=True)
+            )
         try:
             waited = self._test_pool.clock() - queued_at
             if story_id in self._running:
@@ -6111,15 +6256,28 @@ class StoryRunner:
         """The model slot of one coder round. The run's worker pod (or its
         backend-node fallback claim) is set up inside the run's FIRST granted
         slot, never at pickup: a story queued for a slot holds no pod, and
-        queue time never counts against the pod's deadline. A full fallback
+        queue time never counts against the pod's deadline. That first slot
+        may precede a merge with main (_gate_before_merge). A full fallback
         cap requeues the story (the slot is released on the way out)."""
         async with self._model_slot(story_id):
             if story_id not in self._gated:
-                if not await self._fallback_gate(story_id):
-                    raise _HeadlessRequeued()
-                self._gated.add(story_id)
+                self._stop_if_held(story_id)
+            await self._gate_run(story_id)
             with self._pod_wait(story_id, "coder_round"):
                 yield
+
+    async def _gate_run(self, story_id: str) -> None:
+        """Pass the run's fallback gate once; the caller holds a model slot."""
+        if story_id not in self._gated:
+            if not await self._fallback_gate(story_id):
+                raise _HeadlessRequeued()
+            self._gated.add(story_id)
+
+    async def _gate_before_merge(self, story_id: str) -> None:
+        """Make the run's pod before anything touches its branch. The slot is
+        left again at once: the merge's conflict round takes its own."""
+        async with self._model_slot(story_id):
+            await self._gate_run(story_id)
 
     async def _drop_ended_pod(self, story_id: str, needed_s: float | None) -> bool:
         """After a slot grant: delete the run's worker pod when it ended (or
@@ -6342,6 +6500,9 @@ class StoryRunner:
         self._draining = True
         self._model_pool.paused = True
         self._test_pool.paused = True
+        # the memory batch is not worth waiting for: its run ends interrupted
+        if self._memory_batch_task is not None:
+            self._memory_batch_task.cancel()
         # a post-merge run is restartable: kill it now rather than hold the
         # drain (and its test slot) for the whole deadline
         for pid, task in list(self._postmerge_tasks.items()):
@@ -6352,7 +6513,7 @@ class StoryRunner:
 
         def _busy() -> bool:
             return bool(
-                self._model_pool.holders()
+                [s for s in self._model_pool.holders() if s != memory_batch.HOLDER]
                 or self._test_pool.holders()
                 or any(not f.done() for f, _ in self._sweeps_inflight.values())
             )
@@ -6403,6 +6564,9 @@ class StoryRunner:
             except asyncio.CancelledError:
                 # cancellation is the expected exit path for the runner loop
                 log.debug("runner loop cancelled during shutdown")
+        if self._memory_batch_task is not None and not self._memory_batch_task.done():
+            self._memory_batch_task.cancel()
+            await asyncio.wait([self._memory_batch_task], timeout=2.0)
         # a sweep stuck in a Gitea call must not hold shutdown
         self._gitea_pool.shutdown(wait=False, cancel_futures=True)
         # in-flight pipelines should not outlive the server either
@@ -6587,7 +6751,8 @@ class StoryRunner:
     async def _live_check(self) -> None:
         """Mark landed stories live and record each repo's live state (sweep).
 
-        Spaced like the reconcile sweep; reads k8s and local git only."""
+        Spaced like the reconcile sweep; reads k8s and local git, and asks the forge
+        about unreported run-id tags."""
         now = time.monotonic()
         if self._next_live_check and now < self._next_live_check:
             return
@@ -6600,6 +6765,181 @@ class StoryRunner:
         with session_scope(self.engine) as db:
             for project in db.exec(select(Project)).all():
                 live.check_live(db, project)
+
+    async def _push_round(self, story_id: str) -> None:
+        """Put the story's head on the remote. Never raises, never changes the
+        status."""
+        await asyncio.to_thread(self._push_round_sync, story_id)
+
+    def _push_round_sync(self, story_id: str) -> None:
+        try:
+            self._push_round_once(story_id)
+        except Exception:  # noqa: BLE001 - a push must never break a run
+            log.exception("round push of story %s failed", story_id)
+
+    def _push_round_once(self, story_id: str) -> None:
+        from .forge import project_push_env
+
+        with session_scope(self.engine) as db:
+            story = db.get(Story, story_id)
+            if story is None or (story.kind or StoryKind.CODE) != StoryKind.CODE:
+                return
+            project = db.get(Project, story.project_id) if story.project_id else None
+            root = (project.root if project else None) or load_settings(self.engine).get(
+                "project_root"
+            )
+            if not root:
+                return
+            repo = (
+                db.get(Repo, project.primary_repo_id)
+                if project and project.primary_repo_id
+                else None
+            )
+            if repo is not None:
+                db.expunge(repo)
+            env: dict[str, str] | None = None
+            env_error = ""
+            try:
+                env = project_push_env(project) if project is not None else None
+            except forge_errors.PullRequestError as e:
+                env_error = str(e)
+            # unreviewed code never goes onto a branch with a PR
+            on_pr = (
+                story.pr_index is not None
+                or story.train_batch_id
+                or story.status == StoryStatus.LANDING
+            )
+            ref = f"fubala{'-wip' if on_pr else ''}/{story_id}"
+            known = {story.pushed_sha} if story.pushed_sha else set()
+            events = [
+                json.loads(row or "{}")
+                for row in db.exec(
+                    select(StoryEvent.data)
+                    .where(StoryEvent.story_id == story_id, StoryEvent.kind == "branch_push")
+                    .order_by(StoryEvent.id)
+                ).all()
+            ]
+        head = ""
+        try:
+            wt = workspaces.worktree_path(root, story_id)
+            if wt.exists():
+                if workspaces.merge_in_progress(wt):
+                    return
+                head = workspaces.worktree_head(wt)
+            else:
+                head = workspaces.branch_head(root, story_id)
+            if not head or head == self._undoable.get(story_id):
+                return
+            if not workspaces.has_origin(root):
+                log.info("story %s: no origin remote, round not pushed", story_id)
+                return
+        except workspaces.WorkspaceError as e:
+            log.info("story %s: round not pushed: %s", story_id, e)
+            return
+        same_ref = [e for e in events if e.get("ref") == ref]
+        last = same_ref[-1] if same_ref else {}
+        if last.get("ok") and last.get("head") == head:
+            return
+        known.update(e.get("head") for e in events if e.get("ok"))
+        error = env_error
+        if repo is not None and not repo.write_allowed:
+            if last.get("head") == head:
+                return
+            error = f"push refused: repo {repo.name} is read-only (write_allowed=false)"
+        if not error:
+            try:
+                workspaces.push_round(root, story_id, ref, head, known, repo, env)
+            except workspaces.WorkspaceError as e:
+                error = str(e)
+        error = redact_secrets(error)
+        if error:
+            # a push that keeps failing is one event per ref, head and error;
+            # only since the last success: the sweep reads the newest event
+            for event in reversed(events):
+                if event.get("ok"):
+                    break
+                if (event.get("ref"), event.get("head"), event.get("error")) == (ref, head, error):
+                    return
+        with session_scope(self.engine) as db:
+            record_event(
+                db,
+                story_id,
+                "branch_push",
+                {"ok": not error, "ref": ref, "head": head, "error": error or None},
+            )
+            if error and (not events or events[-1].get("ok")):
+                db.add(
+                    StoryNote(
+                        story_id=story_id,
+                        body=f"push of {head} to {ref} failed: {error}",
+                        author="fubala",
+                    )
+                )
+
+    async def _retry_round_pushes(self) -> None:
+        """Deliver heads whose newest push failed (sweep)."""
+        now = time.monotonic()
+        if self._next_push_sweep and now < self._next_push_sweep:
+            return
+        self._next_push_sweep = now + PUSH_SWEEP_INTERVAL
+        await self._sweep_off_loop("push", self._retry_round_pushes_sync, RECONCILE_SWEEP_CAP)
+
+    def _retry_round_pushes_sync(self) -> None:
+        with session_scope(self.engine) as db:
+            rows = db.exec(
+                select(StoryEvent.story_id, StoryEvent.data)
+                .join(Story, Story.id == StoryEvent.story_id)
+                .where(StoryEvent.kind == "branch_push", Story.status.not_in(finish.FINAL))
+                .order_by(StoryEvent.id)
+            ).all()
+        newest = {story_id: data for story_id, data in rows}
+        for story_id, data in newest.items():
+            if not json.loads(data or "{}").get("ok"):
+                self._push_round_sync(story_id)
+
+    def _index_memory_sync(self) -> None:
+        if memory_index.index_batch(self.engine) < memory_index.BATCH:
+            memory_index.tidy(self.engine)
+            self._next_memory_index = time.monotonic() + MEMORY_IDLE_WAIT
+
+    def _start_memory_batch(self) -> None:
+        """Its own task, which the tick never awaits."""
+        task = self._memory_batch_task
+        if (
+            self.engine.dialect.name == "postgresql"
+            and not self._draining
+            and (task is None or task.done())
+            and time.monotonic() >= self._next_memory_batch
+        ):
+            self._memory_batch_task = asyncio.create_task(self._memory_batch())
+
+    async def _memory_batch(self) -> None:
+        self._next_memory_batch = time.monotonic() + memory_batch.CHECK_INTERVAL
+        try:
+            settings = await asyncio.to_thread(load_settings, self.engine)
+            per_day = int(settings["memory_batch_runs_per_day"])
+            due = await asyncio.to_thread(memory_batch.due, self.engine, per_day)
+            model = settings["memory_model"]
+            if not due or not model or self._hold_for(model):
+                return
+            _, unusable = await asyncio.to_thread(self.registry.resolve_usable, model)
+            target = None if unusable else self._claude_code_target(model)
+            if target is None or not target[1]:
+                return
+            if not self._model_pool.try_acquire(memory_batch.HOLDER):
+                self._next_memory_batch = 0.0  # still due: the next tick tries again
+                return
+            try:
+                cap = int(settings["memory_weekly_token_cap"])
+                await memory_batch.run(self.engine, target, model, cap)
+            except memory_batch.CapReached as e:
+                if self._memory_cap_logged != e.week:
+                    self._memory_cap_logged = e.week
+                    log.warning("memory batch stopped: %s", e)
+            finally:
+                self._model_pool.release(memory_batch.HOLDER)
+        except Exception:  # noqa: BLE001 - the batch must never hurt the scheduler
+            log.exception("memory batch failed")
 
     async def _sweep_off_loop(
         self, name: str, fn: Callable[[], None], cap: float
@@ -6949,6 +7289,11 @@ class StoryRunner:
         except Exception:  # noqa: BLE001 - the sweep must never kill the tick
             log.exception("live check sweep failed")
 
+        try:
+            await self._retry_round_pushes()
+        except Exception:  # noqa: BLE001 - the sweep must never kill the tick
+            log.exception("push retry sweep failed")
+
         # Merge trains: flush forming batches past their window and judge the
         # open batch PRs. Like the poller, this runs before pickup — a batch
         # PR merging must still land its members.
@@ -6998,6 +7343,51 @@ class StoryRunner:
                 )
         except Exception:  # noqa: BLE001 - the check must never kill the tick
             log.exception("schedule firing check failed")
+
+        # Memory search index: one batch per tick until it has caught up.
+        try:
+            if (
+                self.engine.dialect.name == "postgresql"
+                and time.monotonic() >= self._next_memory_index
+            ):
+                await self._sweep_off_loop(
+                    "memory", self._index_memory_sync, MEMORY_SWEEP_CAP
+                )
+        except Exception:  # noqa: BLE001 - the index must never kill the tick
+            log.exception("memory index sweep failed")
+
+        # Memory sources: all facts hourly; without git right after a change.
+        try:
+            prev = self._sweeps_inflight.get("memory_sources")
+            if self.engine.dialect.name == "postgresql" and (prev is None or prev[0].done()):
+                full = time.monotonic() >= self._next_memory_sources
+                if full:
+                    self._next_memory_sources = time.monotonic() + MEMORY_SOURCES_INTERVAL
+                if full or memory_sources.pending():
+                    await self._sweep_off_loop(
+                        "memory_sources",
+                        lambda: memory_sources.sweep(self.engine, git=full),
+                        MEMORY_SWEEP_CAP,
+                    )
+        except Exception:  # noqa: BLE001 - the sweep must never kill the tick
+            log.exception("memory source sweep failed")
+
+        # Memory candidates from the recorded events.
+        try:
+            if (
+                self.engine.dialect.name == "postgresql"
+                and time.monotonic() >= self._next_memory_capture
+            ):
+                self._next_memory_capture = time.monotonic() + memory_capture.INTERVAL
+                await self._sweep_off_loop(
+                    "memory_capture",
+                    lambda: memory_capture.sweep(self.engine),
+                    MEMORY_SWEEP_CAP,
+                )
+        except Exception:  # noqa: BLE001 - the capture must never kill the tick
+            log.exception("memory capture sweep failed")
+
+        self._start_memory_batch()
 
         # Waiting queue: move stories whose end date passed back to wait_then.
         try:
@@ -7125,6 +7515,7 @@ class StoryRunner:
             # asks, so this order is also the first-slot order)
             launches: list[tuple[dict[str, Any], bool]] = []
             pickup_settings = load_settings(self.engine)
+            held_executing: list[tuple[str, str]] = []
             for story in ordered:
                 self._backoff.pop(story.id, None)
                 prev = story.status
@@ -7204,6 +7595,11 @@ class StoryRunner:
                     ) + f" limited until {hold_until.strftime('%Y-%m-%d %H:%M UTC')}"
                     story.status = prev
                     self._stop_start_clock(db, story)
+                    # a story that would go back to spec keeps its status
+                    if prev == StoryStatus.EXECUTING and _routes_to_coder(
+                        story, StoryStatus.QUEUED
+                    ):
+                        held_executing.append((story.id, hold[2]))
                     if story.error != message:
                         story.error = message
                         story.updated_at = utcnow()
@@ -7250,8 +7646,14 @@ class StoryRunner:
                 record_event(db, story.id, "status", {"from": prev, "to": story.status})
                 launches.append((story_payload(story), is_coder))
             self._note_long_start_waits(db, all_candidates)
-            if not launches:
-                return
+        for story_id, reason in held_executing:
+            # a finished round would be discarded by a requeue
+            if not (
+                self._resumed_coder_round_done(story_id) or self._resumed_turn_cap(story_id)
+            ):
+                self._requeue_for_rate_limit(story_id, reason, classification="rate_limit")
+        if not launches:
+            return
         for payload, is_coder_run in launches:
             self._launch(payload, is_coder_run)
 
@@ -7667,15 +8069,16 @@ class StoryRunner:
         return False
 
     def _aged_waiter_ahead(self, story_id: str) -> tuple[str | None, bool]:
-        """(the id of the oldest queued story past the start wait limit that
+        """(the id of the first queued story past the start wait limit that
         goes before the caller, whether the caller is past it). Such a story
         could be picked up now and its project is below `max_slots`; it goes
-        before a caller below the limit or with a newer clock."""
+        before a caller below the limit, or one past it with a greater
+        `fair_order_key` (urgent first, then the longest wait)."""
         now = utcnow()
         with session_scope(self.engine) as db:
             me = db.get(Story, story_id)
             caller_aged = me is not None and past_start_limit(me, now)
-            mine = (_as_utc(me.startable_since), story_id) if caller_aged else None
+            mine = fair_order_key(me, now) if caller_aged else None
             others = db.exec(
                 select(Story)
                 .where(
@@ -7683,13 +8086,15 @@ class StoryRunner:
                     Story.startable_since.is_not(None),
                     Story.id != story_id,
                 )
-                .order_by(Story.startable_since, Story.id)
             ).all()
-            for other in others:
-                if not past_start_limit(other, now):
-                    break
+            # keys up front: _could_be_picked_up expunges the story
+            aged = sorted(
+                ((fair_order_key(s, now), s) for s in others if past_start_limit(s, now)),
+                key=lambda pair: pair[0],
+            )
+            for key, other in aged:
                 other_id, project_id = other.id, other.project_id
-                if mine is not None and (_as_utc(other.startable_since), other_id) > mine:
+                if mine is not None and key > mine:
                     break
                 project = db.get(Project, project_id) if project_id else None
                 if (
@@ -7874,10 +8279,13 @@ class StoryRunner:
         self._exec_return_reason[story_id] = reason
 
     async def _run_coder(self, story_id: str) -> None:
+        cancelled = limited = False
         try:
             # the fallback gate (worker pod / backend-node claim) runs inside
             # the first coder round's model slot: see _coder_slot
             await self._execute_story(story_id)
+            if self._undoable.pop(story_id, None):
+                await self._push_round(story_id)
             await self._run_code_review(story_id)
             with Session(self.engine) as db:
                 left = db.get(Story, story_id)
@@ -7894,6 +8302,13 @@ class StoryRunner:
                 )
                 log.warning("story %s: _execute_story returned without a run: %s", story_id, reason)
                 self._fail(story_id, f"resume found no live run: {reason}")
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        except _LimitRequeued:
+            # the branch moves were undone: a push now could replace the
+            # remote branch with the older head. Coder work is already pushed.
+            limited = True
         except _HeadlessRequeued:
             # already requeued with backoff by the headless path; nothing
             # further may run for this attempt
@@ -7906,6 +8321,9 @@ class StoryRunner:
             log.exception("story %s crashed the coder", story_id)
             self._fail(story_id, f"{type(e).__name__}: {e}")
         finally:
+            self._undoable.pop(story_id, None)
+            if not cancelled and not limited:
+                await self._push_round(story_id)
             self._exec_return_reason.pop(story_id, None)
             self._discard_run(story_id)
 
@@ -8102,7 +8520,12 @@ class StoryRunner:
         return count
 
     def _requeue_pod_lost(
-        self, story_id: str, cause: str, executor: pods.PodExecutor
+        self,
+        story_id: str,
+        cause: str,
+        executor: pods.PodExecutor,
+        *,
+        what: str = "worker pod lost mid-run",
     ) -> bool:
         """Put a story whose worker pod was lost mid-run back in `queued`,
         once (POD_LOST_REQUEUE_CAP). False, with nothing changed, when the
@@ -8119,7 +8542,7 @@ class StoryRunner:
         if attempt > POD_LOST_REQUEUE_CAP:
             return False
         note = redact_secrets(
-            f"worker pod lost mid-run: {cause}; requeued {attempt}/{POD_LOST_REQUEUE_CAP}"
+            f"{what}: {cause}; requeued {attempt}/{POD_LOST_REQUEUE_CAP}"
         )
         with session_scope(self.engine) as db:
             story = db.get(Story, story_id)
@@ -8156,6 +8579,84 @@ class StoryRunner:
         for pid, (until, _reason) in list(self._provider_holds.items()):
             if until <= now:
                 del self._provider_holds[pid]
+
+    def _load_provider_holds(self) -> None:
+        try:
+            stored = json.loads(get_provider_holds(self.engine) or "{}")
+            for key, (until, reason) in stored.items():
+                self._provider_holds[key] = (datetime.fromisoformat(until), reason)
+            self._prune_provider_holds()
+        except Exception:  # noqa: BLE001 - a hold is re-detected by the next run
+            log.warning("loading the provider holds failed", exc_info=True)
+
+    def _save_provider_holds(self) -> None:
+        try:
+            holds = {
+                key: [until.isoformat(), reason]
+                for key, (until, reason) in list(self._provider_holds.items())
+            }
+            set_provider_holds(self.engine, json.dumps(holds))
+        except Exception:  # noqa: BLE001 - the hold still works in memory
+            log.warning("storing the provider holds failed", exc_info=True)
+
+    def _stop_if_held(self, story_id: str) -> None:
+        """Recheck of a launched code run: when a hold gates it now, requeue
+        the story and raise _LimitRequeued."""
+        with session_scope(self.engine) as db:
+            story = db.get(Story, story_id)
+            if story is None:
+                return
+            hold = self._hold_for(story.model)
+            queued = story.status == StoryStatus.QUEUED
+        if hold is None:
+            return
+        if queued and story_id in self._silent_pickup:
+            # the story never left queued: nothing to write
+            self._silent_pickup.discard(story_id)
+        else:
+            self._requeue_for_rate_limit(story_id, hold[2], classification="rate_limit")
+        raise _LimitRequeued()
+
+    def _abort_merge(self, story_id: str, wt: Path) -> bool:
+        """`workspaces.abort_merge` with its fallback and saved ref noted."""
+
+        def note(data: dict[str, Any]) -> None:
+            with session_scope(self.engine) as db:
+                record_event(db, story_id, "note", {**data, "by": "fubala"})
+
+        return workspaces.abort_merge(
+            wt,
+            on_fallback=lambda used, error: note(
+                {"abort_merge_fallback": used, "error": redact_secrets(error)[:200]}
+            ),
+            on_saved=lambda ref: note({"saved_work_ref": ref}),
+        )
+
+    def _undo_branch_moves(
+        self, story_id: str, wt: Path, moved: dict[str, str | None]
+    ) -> None:
+        """After a limit: abort a pending merge and take back the attempt's own
+        branch moves. A branch or tree the coder changed is left alone."""
+        try:
+            self._abort_merge(story_id, wt)
+            if (
+                not moved
+                or workspaces.worktree_head(wt) != moved["after"]
+                or workspaces._git(wt, "status", "--porcelain").strip()
+            ):
+                return
+            workspaces._git(wt, "reset", "-q", "--keep", str(moved["before"]))
+        except workspaces.WorkspaceError as e:
+            body = redact_secrets(f"the merge was not undone: {e}")[:8192]
+            with session_scope(self.engine) as db:
+                db.add(StoryNote(story_id=story_id, body=body, author="fubala"))
+                record_event(db, story_id, "note", {"note": body, "feedback": False})
+            return
+        with session_scope(self.engine) as db:
+            story = db.get(Story, story_id)
+            if story is not None and moved["old_base"]:
+                story.base_ref = moved["old_base"]
+                db.add(story)
 
     def _limit_hold_provider_ids(self, story_id: str, e: GatewayError) -> list[str]:
         """The provider ids a usage-limit hold for this error lands on, never
@@ -8245,6 +8746,7 @@ class StoryRunner:
             log.warning("provider hold without a provider id dropped: %s", reason)
             return until
         self._provider_holds[provider_id] = (until, reason)
+        self._save_provider_holds()
         return until
 
     def provider_holds(self) -> list[dict[str, Any]]:
@@ -8273,6 +8775,7 @@ class StoryRunner:
             del self._provider_holds[key]
             cleared = True
         legacy = self._provider_holds.pop("", None) is not None
+        self._save_provider_holds()
         return cleared or legacy
 
     def _unrecognized_model_streak(self, story_id: str) -> int:
@@ -8528,7 +9031,7 @@ class StoryRunner:
     ) -> None:
         """Failure can strike in any stage, so accept any in-flight status."""
         self._devnode_wait_drop(story_id)
-        self._finish(
+        final = self._finish(
             story_id,
             StoryStatus.FAILED,
             (
@@ -8540,6 +9043,8 @@ class StoryRunner:
             provider=facts,
             fail_kind=fail_kind,
         )
+        if final != StoryStatus.FAILED:
+            return
         self._cascade_failure(
             story_id, error, kind="cancelled" if error.startswith("cancelled by ") else "failed"
         )
@@ -8562,7 +9067,7 @@ class StoryRunner:
             parked, wait_ignored = self._park_deliberate(story_id, fail)
             if parked:
                 return
-        self._finish(
+        final = self._finish(
             story_id,
             StoryStatus.FAILED,
             (
@@ -8574,10 +9079,9 @@ class StoryRunner:
             fail_kind="deliberate",
             fail_tokens=tokens,
         )
+        if final is None:
+            return  # the run was cancelled or taken over meanwhile
         with session_scope(self.engine) as db:
-            story = db.get(Story, story_id)
-            if story is None or story.fail_kind != "deliberate":
-                return  # the run was cancelled or taken over meanwhile
             db.add(StoryNote(story_id=story_id, body=error, author="fubala"))
             if wait_ignored:
                 db.add(
@@ -8606,7 +9110,8 @@ class StoryRunner:
             "story_log",
             {"story_id": story_id, "text": f"[{phase}] deliberate fail: {fail.reason}\n"},
         )
-        self._cascade_failure(story_id, error)
+        if final == StoryStatus.FAILED:
+            self._cascade_failure(story_id, error)
 
     def _park_deliberate(
         self, story_id: str, fail: DeliberateFail
@@ -8672,7 +9177,7 @@ class StoryRunner:
                 return
             model = story.model
         prefixed = f"infrastructure: {error}"
-        self._finish(
+        final = self._finish(
             story_id,
             StoryStatus.FAILED,
             (
@@ -8700,7 +9205,8 @@ class StoryRunner:
                 )
                 payload = story_payload(story)
                 bus.publish("story", {"story": payload})
-        self._cascade_failure(story_id, prefixed)
+        if final == StoryStatus.FAILED:
+            self._cascade_failure(story_id, prefixed)
         log.warning(
             "story %s failed on infrastructure error (model %s): %s",
             story_id,
@@ -8796,10 +9302,135 @@ class StoryRunner:
         except Exception as exc:  # best effort: the next run clears leftovers
             log.debug("spec checkout removal failed for %s: %s", story_id, exc)
 
+    # ---- memory facts in the stage prompts ---------------------------------
+
+    async def _memory_call(self, story_id: str, role: str, fn: Callable, *args):
+        """`fn(story_id, role, *args)` in a thread under the cap. The memory
+        never fails a story: any problem is one log line and None."""
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(fn, story_id, role, *args), MEMORY_PROMPT_CAP_S
+            )
+        except TimeoutError:
+            reason = "timeout"
+        except Exception as e:  # noqa: BLE001
+            reason = type(e).__name__  # SQL error messages carry story text
+        log.warning("story %s: memory for %s failed: %s", story_id, role, reason)
+        return None
+
+    async def _memory_block(self, story_id: str, role: str) -> tuple[str, list[str]]:
+        """(prompt block, ids in it); ("", []) leaves the prompt as it was."""
+        story = self._memory_story(story_id, role)
+        if story is None:
+            return "", []
+        built = await self._memory_call(story_id, role, self._memory_block_sync, story)
+        return built or ("", [])
+
+    def _memory_story(self, story_id: str, role: str) -> Story | None:
+        """The story, when it gets memory; else one log line says why not.
+        Runs on the loop: with the memory off a stage must not yield here, or it
+        could lose its place for a model slot to a less urgent story."""
+        try:
+            with Session(self.engine) as db:
+                story = db.get(Story, story_id)
+                project = db.get(Project, story.project_id) if story and story.project_id else None
+                on = bool(project and project.memory_in_prompts)
+        except Exception as e:  # noqa: BLE001
+            log.warning(
+                "story %s: memory for %s failed: %s", story_id, role, type(e).__name__
+            )
+            return None
+        if on and self.engine.dialect.name == "postgresql":
+            return story
+        log.info(
+            "story %s: no memory for %s: %s", story_id, role, "sqlite" if on else "off"
+        )
+        return None
+
+    def _memory_block_sync(
+        self, story_id: str, role: str, story: Story
+    ) -> tuple[str, list[str]]:
+        cited = [] if role == "spec_writer" else parse_memory_lines(story.spec)[0]
+        with memory.transaction(self.engine) as conn:
+            block, ids, omitted = memory_pack.prompt_block(
+                conn,
+                role=role,
+                project_id=story.project_id,
+                epic_id=story.epic_id,
+                story_text=f"{story.title} {story.description} {story.acceptance}",
+                cited=set(cited),
+            )
+        if not block:
+            log.info("story %s: no memory for %s: empty", story_id, role)
+        if omitted:
+            log.warning(
+                "story %s: owner rules left out of the %s memory: %s",
+                story_id, role, ", ".join(omitted),
+            )
+        return block, ids
+
+    async def _memory_given(self, story_id: str, role: str, ids: list[str]) -> None:
+        if ids:
+            await self._memory_call(story_id, role, self._memory_given_sync, ids)
+
+    def _memory_given_sync(self, story_id: str, role: str, ids: list[str]) -> None:
+        with memory.transaction(self.engine) as conn:
+            for fact_id in ids:
+                memory.record_use(conn, "given", fact_id, story_id, role)
+
+    async def _memory_cited(self, story_id: str, role: str, text: str | None) -> None:
+        """Record what a stage's own output cites and calls wrong."""
+        cited, wrong = parse_memory_lines(text)
+        if not (cited or wrong):
+            return
+        story = self._memory_story(story_id, role)
+        if story is not None:
+            await self._memory_call(
+                story_id, role, self._memory_cited_sync, story, cited, wrong
+            )
+
+    def _memory_cited_sync(
+        self,
+        story_id: str,
+        role: str,
+        story: Story,
+        cited: list[str],
+        wrong: dict[str, str],
+    ) -> None:
+        with memory.transaction(self.engine) as conn:
+            facts = memory.facts_in_scope(
+                conn, [*cited, *wrong], story.project_id, story.epic_id
+            )
+            for fact_id in cited:
+                if fact_id in facts:
+                    memory.record_use(conn, "cited", fact_id, story_id, role)
+            for fact_id, why in wrong.items():
+                fact = facts.get(fact_id)
+                if fact is None or not memory.record_use(conn, "wrong", fact_id, story_id, role):
+                    continue
+                why = redact_secrets(why) or "no reason given"
+                if fact["kind"] == "owner_rule":
+                    # only a human or coordinator changes a rule: tell them
+                    with Session(bind=conn) as db:
+                        record_event(
+                            db,
+                            story_id,
+                            "note",
+                            {
+                                "reason": f"{role} says owner rule {fact_id} is wrong: {why}",
+                                "by": "fubala",
+                                "feedback": False,
+                            },
+                        )
+                        db.commit()
+                elif fact["state"] == "current":
+                    memory.mark_wrong(conn, fact, why, role)
+
     async def _generate_spec_body(
         self, story_id, settings, proj_id, spec_root, context_root, checkout_line
     ) -> None:
         spec_writer_prompt = effective_prompt(self.engine, "spec_writer_prompt")
+        memory_block, memory_ids = await self._memory_block(story_id, "spec_writer")
         with session_scope(self.engine) as db:
             story = db.get(Story, story_id)
             if story is None:
@@ -8824,6 +9455,7 @@ class StoryRunner:
                     brief_block,
                     scope_block,
                     epic_scope_block,
+                    memory_block,
                     tier_block,
                     _BUDGET_PROPOSAL_BLOCK,
                 )
@@ -8859,6 +9491,8 @@ class StoryRunner:
         bus.publish(
             "story_log", {"story_id": story_id, "text": f"[spec] using model {model}\n"}
         )
+
+        await self._memory_given(story_id, "spec_writer", memory_ids)
 
         # the spec writer is a grounded agent: it may inspect the STORY'S
         # project and the board (read-only tools) before writing the spec —
@@ -8934,6 +9568,7 @@ class StoryRunner:
             spec_text = _stamp_brief_version(spec_text, brief_version)
             target, spec_text = self._apply_tier_assessment(story_id, spec_text)
             spec_text = self._apply_budget_proposal(story_id, spec_text)
+            await self._memory_cited(story_id, "spec_writer", spec_text)
             self._finish(
                 story_id,
                 target,
@@ -9006,6 +9641,7 @@ class StoryRunner:
                 ),
             )
             spec_text = self._apply_budget_proposal(story_id, spec_text)
+            await self._memory_cited(story_id, "spec_writer", spec_text)
             self._finish(
                 story_id,
                 target,
@@ -9716,12 +10352,28 @@ class StoryRunner:
         message = workspaces.ensure_target_remote_ref(
             project_root, target, repo_row=primary, extra_env=sync_env
         )
+        if message:
+            message = f"target-ref: {message}"
+            with session_scope(self.engine) as db:
+                record_event(db, story_id, "note", {"warning": message, "by": "fubala"})
+            bus.publish(
+                "story_log", {"story_id": story_id, "text": f"[target-ref] {message}\n"}
+            )
+        if not target:
+            return
+        # a prototype story may merge the default branch: its pod gets that ref
+        message = workspaces.ensure_target_remote_ref(
+            project_root, None, repo_row=primary, extra_env=sync_env
+        )
         if not message:
             return
-        message = f"target-ref: {message}"
+        message = (
+            f"default-ref: {message}; the story continues, origin/<default> in the pod "
+            "is the last known tip or missing"
+        )
         with session_scope(self.engine) as db:
             record_event(db, story_id, "note", {"warning": message, "by": "fubala"})
-        bus.publish("story_log", {"story_id": story_id, "text": f"[target-ref] {message}\n"})
+        bus.publish("story_log", {"story_id": story_id, "text": f"[default-ref] {message}\n"})
 
     async def _sync_push_root_async(
         self, project_id: str | None, story_id: str, project_root: str
@@ -10075,21 +10727,7 @@ class StoryRunner:
         wt = await asyncio.to_thread(workspaces.restore_worktree, project_root, story_id)
         # a merge a restart cut off mid-coder: the coder starts again
         if await asyncio.to_thread(workspaces.merge_in_progress, wt):
-
-            def note_fallback(used: str, error: str) -> None:
-                with session_scope(self.engine) as db:
-                    record_event(
-                        db,
-                        story_id,
-                        "note",
-                        {
-                            "abort_merge_fallback": used,
-                            "error": redact_secrets(error)[:200],
-                            "by": "fubala",
-                        },
-                    )
-
-            await asyncio.to_thread(workspaces.abort_merge, wt, on_fallback=note_fallback)
+            await asyncio.to_thread(self._abort_merge, story_id, wt)
         try:
             start_head = await asyncio.to_thread(
                 workspaces.conflict_start_head, wt, story_id, pushed_sha
@@ -10193,6 +10831,7 @@ class StoryRunner:
                 story_id,
                 _take_in_subject(story_id, target),
             )
+            await self._push_round(story_id)
             if await asyncio.to_thread(workspaces.merge_in_progress, wt):
                 park("land failed: conflict resolution could not be committed")
                 return
@@ -10523,8 +11162,8 @@ class StoryRunner:
         )
 
     async def _execute_story(self, story_id: str) -> None:
-        self._side_work_reports.pop(story_id, None)
         """The coder agent: spec in, working tree changes out (in a worktree)."""
+        self._side_work_reports.pop(story_id, None)
         settings = load_settings(self.engine)
         policy = ToolPolicy.from_settings(settings)
         project_root = settings.get("project_root")
@@ -10554,6 +11193,17 @@ class StoryRunner:
             self._fail(story_id, "no spec: run respec_story")
             self._note_exec_return(story_id, "no spec")
             return
+        self._stop_if_held(story_id)
+        # the branch moves of this attempt, undone when a limit stops it
+        moved: dict[str, str | None] = {}
+
+        def record_move(before: str, after: str, old_base: str | None) -> None:
+            if before == after:
+                return
+            if moved.get("after") != before:  # first move, or a commit since
+                moved.update(before=before, old_base=old_base)
+            moved["after"] = self._undoable[story_id] = after
+
         # no session across the git awaits below (pool exhaustion, 12 Nov)
         proj_root, proj_extras, proj_id = self._project_roots(project_id)
         project_root = proj_root or project_root
@@ -10581,6 +11231,7 @@ class StoryRunner:
         resume_base: str | None = None
         with Session(self.engine) as db:
             pushed_sha = db.get(Story, story_id).pushed_sha  # type: ignore[union-attr]
+            prior_base = db.get(Story, story_id).base_ref  # type: ignore[union-attr]
             project = db.get(Project, proj_id) if proj_id else None
             push_delivery = (
                 (target_delivery or (project.delivery if project else None))
@@ -10595,6 +11246,13 @@ class StoryRunner:
                 workspaces.target_ref(target, target_delivery),
             )
             if resumed:
+                if resume_status == "merged":
+                    wt = workspaces.worktree_path(project_root, story_id)
+                    record_move(
+                        workspaces._git(wt, "rev-parse", "HEAD^1").strip(),
+                        workspaces.worktree_head(wt),
+                        prior_base,
+                    )
                 resume_note = {
                     "resume_pushed": pushed_sha,
                     "merged_base": resume_base or resume_status,
@@ -10624,6 +11282,8 @@ class StoryRunner:
                     realign_env,
                 )
                 if realigned:
+                    wt = workspaces.worktree_path(project_root, story_id)
+                    record_move(old_head, workspaces.worktree_head(wt), prior_base)
                     resume_base = realign_base
                     resume_note = {
                         "resume_pushed": pushed_sha,
@@ -10641,6 +11301,7 @@ class StoryRunner:
         await asyncio.to_thread(
             self._ensure_target_remote_ref, proj_id, story_id, project_root, target
         )
+        memory_block, memory_ids = await self._memory_block(story_id, "coder")
         with session_scope(self.engine) as db:
             story = db.get(Story, story_id)
             if story is None:
@@ -10711,6 +11372,8 @@ class StoryRunner:
             epic_scope_block = epic_scope_prompt_block(db, story.epic_id)
             if epic_scope_block:
                 prompt_parts.append(epic_scope_block)
+            if memory_block:
+                prompt_parts.append(memory_block)
             if target:
                 prompt_parts.append(
                     f"## Target branch\nThis story targets `{target}`; treat it as main."
@@ -10762,6 +11425,7 @@ class StoryRunner:
                 {"story_id": story_id, "text": f"[coder] worktree {workspace_path.name}\n"},
             )
 
+        await self._memory_given(story_id, "coder", memory_ids)
         refs_block = await self._stage_refs(story_id, ref_list)
         if refs_block:
             user_prompt += "\n" + refs_block
@@ -10787,10 +11451,14 @@ class StoryRunner:
             # push delivery: take in the remote's current default tip, not a
             # stale local HEAD
             await self._sync_push_root_async(proj_id, story_id, project_root)
+            tip_before = await asyncio.to_thread(workspaces.worktree_head, workspace_path)
+            old_base = _story_base_ref(self, story_id)
             conflicted, paths = await asyncio.to_thread(
                 workspaces.take_in_main, project_root, story_id
             )
             if not conflicted:
+                tip_after = await asyncio.to_thread(workspaces.worktree_head, workspace_path)
+                record_move(tip_before, tip_after, old_base)
                 return True
             bus.publish(
                 "story_log",
@@ -11083,12 +11751,15 @@ class StoryRunner:
                                 # The first loss requeues the story, a second
                                 # fails it. After a cancel the endpoint marks the
                                 # story failed itself, so only abort.
-                                if self._requeue_pod_lost(story_id, str(e), pod_ex):
+                                what = (
+                                    "commit/pull-back failed"
+                                    if isinstance(e, pods.PodCommitFailed)
+                                    else "worker pod lost mid-run"
+                                )
+                                if self._requeue_pod_lost(story_id, str(e), pod_ex, what=what):
                                     raise _HeadlessRequeued() from None
                                 if self._still_this_run(story_id, pod_ex):
-                                    self._fail_infrastructure(
-                                        story_id, f"worker pod lost mid-run: {e}"
-                                    )
+                                    self._fail_infrastructure(story_id, f"{what}: {e}")
                                 raise _HeadlessAborted() from None
                             session_pod = getattr(pod_ex, "pod_name", None)
                         if outcome is None:
@@ -11343,6 +12014,24 @@ class StoryRunner:
                     ),
                 },
             )
+            if outcome.outcome not in ("ok", "run_tests"):
+                # keep the round's work before the outcome ends the run
+                if project_root:
+                    try:
+                        if not await asyncio.to_thread(
+                            workspaces.merge_in_progress, workspace_path
+                        ):
+                            await asyncio.to_thread(
+                                workspaces.commit,
+                                project_root,
+                                story_id,
+                                f"story {story_id}: coder output",
+                                _artefact_note_writer(self, story_id),
+                                base_ref=_story_base_ref(self, story_id),
+                            )
+                    except workspaces.WorkspaceError as e:
+                        log.warning("story %s: failed round not committed: %s", story_id, e)
+                    await self._push_round(story_id)
             if outcome.outcome == "infra":
                 # CLI authentication failure: infrastructure, not coder
                 # feedback; the story keeps its model (as on the pump path)
@@ -11360,7 +12049,7 @@ class StoryRunner:
                     if self._handle_unrecognized_model(
                         story_id, story_model or "", outcome.reason or ""
                     ):
-                        raise _HeadlessRequeued()
+                        raise _LimitRequeued()
                     raise _HeadlessAborted()
                 reason = outcome.reason or "rate limit (headless)"
                 provider_id = (
@@ -11410,7 +12099,7 @@ class StoryRunner:
                     reason="rate limit" if kind == "rate_limit" else "transient error",
                     classification=kind,
                 )
-                raise _HeadlessRequeued()
+                raise _LimitRequeued()
             if outcome.outcome == "fail":
                 assert outcome.fail is not None
                 self._fail_deliberate(
@@ -11509,6 +12198,7 @@ class StoryRunner:
                         "text": denial_body + "\n",
                     },
                 )
+            await self._memory_cited(story_id, "coder", outcome.summary)
             with session_scope(self.engine) as db:
                 record_event(
                     db,
@@ -11530,11 +12220,22 @@ class StoryRunner:
 
         # every later coder round (merge-conflict resolution, reject retry,
         # verify fix) uses the SAME executor as the first one
-        code_round = headless_round
+        async def code_round(prompt: str) -> None:
+            try:
+                self._stop_if_held(story_id)
+                await headless_round(prompt)
+            except _LimitRequeued:
+                await asyncio.to_thread(
+                    self._undo_branch_moves, story_id, workspace_path, moved
+                )
+                raise
+            moved.clear()
+            self._undoable.pop(story_id, None)
+
         resumed_skip = False
         turn_cap_reason: str | None = None
         turn_cap_verify: dict[str, Any] | None = None
-        if await asyncio.to_thread(workspaces.abort_merge, workspace_path):
+        if await asyncio.to_thread(self._abort_merge, story_id, workspace_path):
             # a restart or requeue inside the take-in left a half-resolved
             # merge; committing it would stage markers. The pre-round take-in
             # below does it again on the clean branch.
@@ -11578,7 +12279,11 @@ class StoryRunner:
             ):
                 # a reused worktree whose branch lacks current main (land
                 # conflict, main moved): take main in BEFORE the first round,
-                # or the coder works on the old checkout and can never fix it
+                # or the coder works on the old checkout and can never fix it.
+                # The pod is made first (the run's first granted slot), so a
+                # full quota requeues before the branch is committed or merged
+                if pods.backend_node():
+                    await self._gate_before_merge(story_id)
                 await asyncio.to_thread(
                     workspaces.commit,
                     project_root,
@@ -11587,6 +12292,7 @@ class StoryRunner:
                     _artefact_note_writer(self, story_id),
                     base_ref=_story_base_ref(self, story_id),
                 )
+                await self._push_round(story_id)
                 if not await take_in_main_and_resolve():
                     self._note_exec_return(story_id, "take-in-main unresolved")
                     return
@@ -11597,6 +12303,7 @@ class StoryRunner:
                     _take_in_subject(story_id, target),
                     base_ref=_story_base_ref(self, story_id),
                 )
+                await self._push_round(story_id)
                 new_base = await asyncio.to_thread(
                     workspaces._git,
                     workspaces._repo_root(project_root),
@@ -11653,6 +12360,7 @@ class StoryRunner:
                 _artefact_note_writer(self, story_id),
                 base_ref=_story_base_ref(self, story_id),
             )
+            await self._push_round(story_id)
             if not await take_in_main_and_resolve():
                 self._note_exec_return(story_id, "take-in-main unresolved")
                 return
@@ -11667,6 +12375,7 @@ class StoryRunner:
                 _take_in_subject(story_id, target),
                 base_ref=_story_base_ref(self, story_id),
             )
+            await self._push_round(story_id)
             bus.publish(
                 "story_log", {"story_id": story_id, "text": "[coder] changes committed\n"}
             )
@@ -11720,6 +12429,7 @@ class StoryRunner:
                     _artefact_note_writer(self, story_id),
                     base_ref=_story_base_ref(self, story_id),
                 )
+                await self._push_round(story_id)
                 if project_root:
                     if not await take_in_main_and_resolve():
                         self._note_exec_return(story_id, "take-in-main unresolved")
@@ -11731,6 +12441,7 @@ class StoryRunner:
                         _take_in_subject(story_id, target),
                         base_ref=_story_base_ref(self, story_id),
                     )
+                    await self._push_round(story_id)
                 recount = await asyncio.to_thread(
                     workspaces.commits_since, project_root, story_id, code_reject_head
                 )
@@ -12111,7 +12822,8 @@ class StoryRunner:
         """The first coder round stopped on the turn cap: run the verify
         command once on the branch as it stands. Returns the green result;
         an empty diff, no verify command or a red verify raise _TurnCapHit,
-        which fails the story with the bare reason. Every step is
+        which parks a story with unmerged work under the "failed with unmerged
+        work: " prefix and otherwise fails it with the bare reason. Every step is
         idempotent: a restart replays it from the coder_turn_cap note."""
         await asyncio.to_thread(
             workspaces.commit,
@@ -12121,6 +12833,7 @@ class StoryRunner:
             _artefact_note_writer(self, story_id),
             base_ref=_story_base_ref(self, story_id),
         )
+        await self._push_round(story_id)
         diff_text = await asyncio.to_thread(
             workspaces.diff,
             project_root,
@@ -12309,6 +13022,7 @@ class StoryRunner:
                     base_ref=_story_base_ref(self, story_id),
                 )
                 committed = True
+                await self._push_round(story_id)
             except workspaces.ConflictMarkersRefused:
                 raise
             except workspaces.WorkspaceError:
@@ -12497,6 +13211,7 @@ class StoryRunner:
                     _artefact_note_writer(self, story_id),
                     base_ref=_story_base_ref(self, story_id),
                 )
+                await self._push_round(story_id)
         return result
 
     async def _impact_section(
@@ -12618,12 +13333,15 @@ class StoryRunner:
                     if "no changes" in (e.data or "")
                 ]
                 if len(no_change_notes) >= 2:
-                    self._finish(
+                    error = "coder produced no changes after retries"
+                    final = self._finish(
                         story_id,
                         StoryStatus.FAILED,
                         StoryStatus.AI_REVIEW,
-                        error="coder produced no changes after retries",
+                        error=error,
                     )
+                    if final == StoryStatus.FAILED:
+                        self._cascade_failure(story_id, error)
                     return
                 self._finish(
                     story_id,
@@ -12772,7 +13490,10 @@ class StoryRunner:
             move_method, static_method = methods["move_check"], methods["static"]
             security_method = methods["security"]
             complexity_method = methods["complexity"]
-            test_command = resolve_test_command(db, story.project_id)
+            test_command = pods.match_xdist(
+                resolve_test_command(db, story.project_id),
+                resolve_verify_command(db, story.project_id, story_id)[0],
+            )
             # parsed here while the story is bound to the session; consulted
             # after the review stream to keep a red verify from approving
             verify = None
@@ -12830,6 +13551,8 @@ class StoryRunner:
             else ""
         )
 
+        memory_block, memory_ids = await self._memory_block(story_id, "reviewer")
+
         def review_prompt(first_line: str, *tail: str) -> str:
             return "\n".join(
                 [
@@ -12850,6 +13573,7 @@ class StoryRunner:
                     *([binding_section] if binding_section else []),
                     *([_operator_notes_section(operator_notes)] if operator_notes else []),
                     *([scope_section] if scope_section else []),
+                    *([memory_block] if memory_block else []),
                     *([side_work_section] if side_work_section else []),
                     *tail,
                 ]
@@ -12880,6 +13604,7 @@ class StoryRunner:
                 "every changed file you reviewed, then the MUTATIONS block described "
                 "in your instructions.",
             )
+        await self._memory_given(story_id, "reviewer", memory_ids)
         turn = dict(
             model=model, worktree=worktree, settings=settings, effort=review_effort,
             cap=review_cap, timeout=session_timeout,
@@ -13099,6 +13824,7 @@ class StoryRunner:
                     verdict, reason = parse_verdict(retry_text, allow_incomplete=True)
         except _ReviewPodGone:
             ledger.pod_unavailable = True
+        await self._memory_cited(story_id, "reviewer", "\n".join((review_a, c_text, retry_text)))
         # scope pass: stored once here, before any verdict branching, so every
         # exit path overwrites a stale verdict
         if not scope_block:
@@ -13551,6 +14277,7 @@ class StoryRunner:
                     [sys.executable, "-I", "-m", *args],
                     cwd=cwd, capture_output=True, text=True, errors="replace",
                     timeout=complexity_review.TOOL_TIMEOUT_S,
+                    env=workspaces.scrub_child_env(dict(os.environ)),
                 )  # fmt: skip
             except subprocess.TimeoutExpired:
                 return 124, ""
@@ -13688,10 +14415,15 @@ class StoryRunner:
         bus.publish(
             "story_log", {"story_id": story_id, "text": "[code-review] running evidence\n"}
         )
-        async with self._test_slot(story_id):
-            # a frontend baseline may follow the backend one, each up to `budget`
+        short = await asyncio.to_thread(
+            review_evidence.short_review_run,
+            test_command, ledger.changed_tests, [m for m, _ in valid], worktree, frontend,
+        )
+        async with self._test_slot(story_id, short=short):
+            # a frontend baseline may follow the backend one, each up to `budget`,
+            # and a timed-out backend one is followed by the named files
             baselines = (
-                (2 if ledger.frontend_tests else 1)
+                (3 if ledger.frontend_tests else 2)
                 + (2 if static_lines else 0)
                 + (2 if security_lines else 0)
             )
@@ -13822,6 +14554,7 @@ class StoryRunner:
         detached checkout of the snapshot commit, removed in a `finally`."""
         scratch: Path | None = None
         env = None
+        ledger.full_timeout = None
         if diff_coverage is not None:
             # a second pass (after PodUnavailable) starts clean
             ledger.diff_coverage = None
@@ -13895,6 +14628,8 @@ class StoryRunner:
             if ledger.no_test_work(test_command, valid):
                 return
             baseline_tests = list(ledger.changed_tests)
+            # what a mutation without tests of its own runs
+            untargeted = ledger.changed_tests
             if not baseline_tests and ledger.raw_changed_tests:
                 baseline_tests = list(dict.fromkeys(t for tests in selected for t in tests))
                 ledger.baseline_from_mutations = bool(baseline_tests)
@@ -13910,9 +14645,36 @@ class StoryRunner:
                     rc, out, baseline_s = self._coverage_baseline(
                         run_tests, command, budget, ledger, diff_coverage
                     )
-                ledger.test_run = review_evidence.TestRun(
-                    command, rc, list(baseline_tests), out
+                ran = baseline_tests
+                named = list(
+                    dict.fromkeys(
+                        t
+                        for tests, front in zip(selected, is_front, strict=True)
+                        if not front
+                        for t in tests
+                    )
                 )
+                if rc == 124 and named and set(named) != set(baseline_tests):
+                    # too big for the budget: the files the mutations name
+                    if (
+                        executor is not None
+                        and executor.is_pod
+                        and executor.pod_name is None
+                    ):
+                        executor.prepare()
+                        executor.sync_workspace(worktree)
+                    ledger.full_timeout = (
+                        command, [t for t in baseline_tests if t not in named]
+                    )
+                    ran = untargeted = named
+                    command = review_evidence.scope_command(test_command, named)
+                    started = time.monotonic()
+                    rc, out = run_tests(command, budget)
+                    baseline_s = time.monotonic() - started
+                    if diff_coverage is not None:
+                        ledger.diff_coverage = None
+                        ledger.diff_coverage_error = "changed tests timed out"
+                ledger.test_run = review_evidence.TestRun(command, rc, list(ran), out)
                 if rc != 0:
                     # mutations on a red baseline prove nothing
                     red[False] = f"the changed-test baseline failed (rc {rc})"
@@ -13975,11 +14737,22 @@ class StoryRunner:
                     force_install = False
                 else:
                     command = review_evidence.scope_command(
-                        test_command, tests or ledger.changed_tests
+                        test_command, tests or untargeted
                     )
                 rc, out = run_mutation(mutation, data, command, per_mutation)
                 # the memory watcher killed a runaway process: the mutant counts as killed
                 capped = bool(executor is not None and getattr(executor, "memcap_hit", False))
+                if rc == 4 and not front and not capped:
+                    # a test path that does not exist: resolve it and run once more
+                    paths = review_evidence.resolve_test_paths(
+                        tests or ledger.changed_tests, worktree
+                    )
+                    if paths:
+                        command = review_evidence.scope_command(test_command, paths)
+                        rc, out = run_mutation(mutation, data, command, per_mutation)
+                        capped = bool(
+                            executor is not None and getattr(executor, "memcap_hit", False)
+                        )
                 ledger.mutations.append(
                     review_evidence.MutationRun(
                         mutation,
@@ -14055,7 +14828,7 @@ class StoryRunner:
                     story.approved_by = None
                     db.add(story)
                 # a failed land (merge conflict, push error) already parked
-                # the story FAILED with the reason; surface it as a note too
+                # or failed the story with the reason; surface it as a note too
                 record_event(
                     db,
                     story_id,
@@ -14375,19 +15148,32 @@ class StoryRunner:
         provider: dict | None = None,
         fail_kind: str | None = None,
         fail_tokens: int | None = None,
-    ) -> None:
+    ) -> str | None:
+        """Returns the status actually set, None when nothing changed. FAILED
+        becomes human_review when the story holds unmerged work."""
         if isinstance(entry_statuses, str):
             entry_statuses = (entry_statuses,)
         if status != StoryStatus.QUEUED:
             self._devnode_wait_drop(story_id)
+        unmerged: bool | None = None
+        if status == StoryStatus.FAILED:
+            with session_scope(self.engine) as db:
+                story = db.get(Story, story_id)
+                if story is None or story.status not in entry_statuses:
+                    return None
+                unmerged = finish.unmerged_work(db, story)
         with session_scope(self.engine) as db:
             story = db.get(Story, story_id)
             if story is None or story.status not in entry_statuses:
-                return
+                return None
             prev = story.status
             if status in finish.FINAL:
-                if not finish.set_final(db, story, status):
-                    return
+                if not finish.set_final(db, story, status, unmerged=unmerged):
+                    if status != StoryStatus.FAILED:
+                        return None
+                    status = StoryStatus.HUMAN_REVIEW
+                    story.status = status
+                    error = f"{finish.UNMERGED_FAILED}{error}"
             else:
                 story.status = status
             story.error = error
@@ -14430,6 +15216,7 @@ class StoryRunner:
             record_event(db, story_id, "status", status_data)
             payload = story_payload(story)
         bus.publish("story", {"story": payload})
+        return status
 
     def _reject_feedback(self, db, story_id: str) -> list[RejectFeedback]:
         """Structured reject feedback for the next spec round.

@@ -41,6 +41,9 @@ LIMIT_MARKERS = (
     "limit reached", "1302", "1308",
 )
 
+# the CLI's own error when no prompt reached it (lowercase)
+NO_PROMPT_ERROR = "input must be provided either through stdin or as a prompt argument"
+
 RESULT_CAP = 2000
 
 # the setting named by OutputLimitError when the caller sends no output limit
@@ -83,18 +86,24 @@ def _flatten(messages: list[dict]) -> tuple[str | None, str]:
 async def _spawn(
     argv: list[str], *, env: dict[str, str], cwd: str, stdin: bytes, timeout: float
 ) -> tuple[int, bytes, bytes]:
-    """Run the CLI in its own session; kill the whole group on timeout."""
-    proc = await asyncio.create_subprocess_exec(
-        *argv,
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=env,
-        cwd=cwd,
-        start_new_session=True,
-    )
+    """Run the CLI in its own session; kill the whole group on timeout.
+
+    stdin is an unnamed temp file, complete before the child starts: the CLI
+    waits only 3s for it, and a pipe written from a lagging event loop is late."""
+    with tempfile.TemporaryFile() as prompt_file:
+        prompt_file.write(stdin)
+        prompt_file.seek(0)
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=prompt_file,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+            cwd=cwd,
+            start_new_session=True,
+        )
     try:
-        out, err = await asyncio.wait_for(proc.communicate(stdin), timeout)
+        out, err = await asyncio.wait_for(proc.communicate(), timeout)
     except TimeoutError:
         _kill(proc.pid)
         await proc.wait()
@@ -112,29 +121,26 @@ async def _spawn_streaming(
     """Like _spawn, but reads stdout line by line into a usage tally and kills
     the group once it passes `ceiling` (TokenCeilingHit). The returned stdout
     is every line read."""
-    proc = await asyncio.create_subprocess_exec(
-        *argv,
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=env,
-        cwd=cwd,
-        start_new_session=True,
-        limit=64 * 1024 * 1024,
-    )
+    with tempfile.TemporaryFile() as prompt_file:
+        prompt_file.write(stdin)
+        prompt_file.seek(0)
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=prompt_file,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+            cwd=cwd,
+            start_new_session=True,
+            limit=64 * 1024 * 1024,
+        )
     tally = hx.UsageTally()
     lines: list[bytes] = []
-    assert proc.stdin and proc.stdout and proc.stderr
+    assert proc.stdout and proc.stderr
 
     async def pump() -> bytes:
         err_task = asyncio.ensure_future(proc.stderr.read())  # type: ignore[union-attr]
         try:
-            proc.stdin.write(stdin)  # type: ignore[union-attr]
-            try:
-                await proc.stdin.drain()  # type: ignore[union-attr]
-                proc.stdin.close()  # type: ignore[union-attr]
-            except (BrokenPipeError, ConnectionResetError):
-                pass
             async for raw in proc.stdout:  # type: ignore[union-attr]
                 lines.append(raw)
                 if tally.feed(raw.decode("utf-8", "replace")) > ceiling:
@@ -265,6 +271,13 @@ def _fail(
         marker in text.lower() for marker in LIMIT_MARKERS
     ):
         return GatewayError(f"[{provider_id}] rate limit: {text}", model=model)
+    if NO_PROMPT_ERROR in text.lower():
+        # runner.TRANSIENT_MARKERS matches "started without its prompt"
+        return GatewayError(
+            f"[{provider_id}] the claude CLI started without its prompt "
+            f"(stdin arrived late): {text}",
+            model=model,
+        )
     return GatewayError(f"[{provider_id}] claude CLI error: {text}", model=model)
 
 

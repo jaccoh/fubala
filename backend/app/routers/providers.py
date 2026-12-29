@@ -152,8 +152,7 @@ def list_provider_limits(request: Request) -> list[dict]:
     """Active provider usage-limit holds: a headless 429/usage-limit answer
     holds the provider until the stated reset time. A one-model limit
     ("You've reached your Fable limit") holds only that model: `model` names
-    it, None for a provider hold. In-memory state — an empty list right
-    after a restart is normal (the next run re-detects)."""
+    it, None for a provider hold. Holds are stored and survive a restart."""
     runner = getattr(request.app.state, "story_runner", None)
     if runner is None:
         return []

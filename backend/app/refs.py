@@ -353,7 +353,7 @@ def _stage_file(db: Session, base: Path, ref: str, project: str, path: str, cap:
         meta = entry.split("\t", 1)[0].split()
         if len(meta) != 3 or meta[0] not in _REGULAR_MODES or meta[1] != "blob":
             raise RefError(f"ref {ref!r}: not a regular file in {row.name}")
-        text = workspaces._git(repo, "show", f"{sha}:{path}")
+        text = workspaces.git_bytes(repo, "show", f"{sha}:{path}").decode()
     except workspaces.WorkspaceError as e:
         raise RefError(f"ref {ref!r}: {e}") from None
     except UnicodeDecodeError:
@@ -427,6 +427,7 @@ def _extract_archive(mirror: Path, sha: str, pathspecs: list[str], dest: Path, b
         ["git", "archive", "--format=tar", sha, *(["--", *pathspecs] if pathspecs else [])],
         cwd=mirror,
         capture_output=True,
+        env=workspaces.git_env(),
     )
     if proc.returncode != 0:
         raise workspaces.WorkspaceError(proc.stderr.decode(errors="replace").strip())

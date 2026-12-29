@@ -8,18 +8,49 @@ from datetime import UTC, datetime
 
 from fastapi import HTTPException
 from psycopg.errors import QueryCanceled
-from sqlalchemy import cast, func, insert, literal, select, text, update
+from sqlalchemy import (
+    and_,
+    case,
+    cast,
+    func,
+    insert,
+    literal,
+    or_,
+    select,
+    text,
+    tuple_,
+    union_all,
+    update,
+)
 from sqlalchemy.dialects.postgresql import REGCONFIG
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import OperationalError
 
-from .memory_models import memory_facts, memory_log
-from .models import EpicProject, Project
+from . import memory_sources
+from .guardrails import redact_secrets
+from .memory_index import source_body
+from .memory_models import (
+    memory_captures,
+    memory_facts,
+    memory_log,
+    memory_texts,
+    memory_uses,
+)
+from .models import EpicProject, Project, Story
 
 STATEMENT_TIMEOUT_MS = 2000
 SIMILAR_OVERLAP = 0.5  # Jaccard word overlap
 MAX_SIMILAR = 5
 RRF_K = 60
+UNCONFIRMED_DAYS = 180  # for facts whose source Fubala cannot check
+TEXT_RANKED = 200  # rows kept per query: common words match thousands
+SNIPPET_CHARS = 240
+# a story may have moved since it was indexed, so its own row decides
+TEXT_PROJECT = case(
+    (memory_texts.c.source_type == "brief", memory_texts.c.project_id),
+    else_=Story.project_id,
+)
 LIVE_STATES = ("current", "doubtful", "candidate")
 STATE_ORDER = {"current": 0, "doubtful": 1, "candidate": 2, "replaced": 3, "retired": 3}
 # action -> (states it applies to, resulting state; None = read from the log)
@@ -28,7 +59,8 @@ TRANSITIONS = {
     "confirm": (("current", "doubtful"), "current"),
     "doubt": (("current",), "doubtful"),
     "retire": (LIVE_STATES, "retired"),
-    "restore": (("retired",), None),
+    # a live fact only when a model shortened it
+    "restore": (("retired", "replaced", *LIVE_STATES), None),
 }
 
 
@@ -98,10 +130,13 @@ def _log(conn, action, before, after, by, role, reason=None, owner=None) -> None
     )
 
 
-def _save(conn, action, fact, by, role, *, state=None, doc=None, reason=None, owner=None) -> dict:
+def _save(
+    conn, action, fact, by, role, *, state=None, kind=None, doc=None, reason=None, owner=None
+) -> dict:
     """Update one fact and log it."""
     changed = {
         **fact,
+        "kind": kind or fact["kind"],
         "state": state or fact["state"],
         "doc": {**fact["doc"], **(doc or {})},
         "updated_at": datetime.now(UTC),
@@ -109,10 +144,18 @@ def _save(conn, action, fact, by, role, *, state=None, doc=None, reason=None, ow
     conn.execute(
         update(memory_facts)
         .where(memory_facts.c.id == fact["id"])
-        .values({k: changed[k] for k in ("state", "doc", "updated_at")})
+        .values({k: changed[k] for k in ("kind", "state", "doc", "updated_at")})
     )
     _log(conn, action, fact, changed, by, role, reason, owner)
     return changed
+
+
+def lock_scope(conn: Connection, scope: str, owner_id: str | None) -> None:
+    """One writer per scope at a time, until the transaction ends."""
+    conn.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        {"key": f"memory:{scope}:{owner_id or ''}"},
+    )
 
 
 def present(fact) -> dict:
@@ -121,6 +164,11 @@ def present(fact) -> dict:
     state = fact["state"]
     if state == "replaced":
         state = f"replaced by {doc['replaced_by']}"
+    age_days = (datetime.now(UTC) - confirmed).days
+    unconfirmed = None
+    checked = memory_sources.fubala_source(doc.get("source") or {})
+    if not checked and age_days > UNCONFIRMED_DAYS:
+        unconfirmed = f"not confirmed since {confirmed.date().isoformat()}"
     return {
         **doc,
         "id": fact["id"],
@@ -129,8 +177,52 @@ def present(fact) -> dict:
         "project_id": fact["project_id"],
         "epic_id": fact["epic_id"],
         "state": state,
-        "age_days": (datetime.now(UTC) - confirmed).days,
+        "age_days": age_days,
+        "not_confirmed": unconfirmed,
+        **({"label": "not yet checked"} if state == "candidate" else {}),
     }
+
+
+def capture(
+    conn: Connection,
+    event_key: str,
+    moment: str,
+    *,
+    fact: dict | None = None,
+    skipped: str | None = None,
+) -> bool:
+    """Ledger one event and store its candidate; False when already ledgered.
+    No similarity check: repeats stay separate, to be counted later."""
+    now = datetime.now(UTC)
+    fact_id = f"m-{secrets.token_hex(6)}" if fact else None
+    inserted = conn.execute(
+        pg_insert(memory_captures)
+        .values(event_key=event_key, moment=moment, fact_id=fact_id, skipped=skipped, at=now)
+        .on_conflict_do_nothing()
+        .returning(memory_captures.c.event_key)
+    ).first()
+    if inserted is None:
+        return False
+    if fact:
+        stored = {
+            **fact,
+            "id": fact_id,
+            "state": "candidate",
+            "doc": {
+                **fact["doc"],
+                "trust": "pipeline",
+                "carried_by": None,
+                "tags": [],
+                "confirmed_at": now.isoformat(),
+                "replaced_by": None,
+                "doubt_reason": None,
+            },
+            "created_at": now,
+            "updated_at": now,
+        }
+        conn.execute(insert(memory_facts).values(stored))
+        _log(conn, "create", None, stored, "memory-capture", "agent")
+    return True
 
 
 def remember(
@@ -164,11 +256,8 @@ def remember(
     elif not privileged and trust not in ("pipeline", "outside"):
         raise HTTPException(403, "agents may only write trust pipeline or outside")
 
-    # one writer per scope at a time, so parallel writes cannot add a fact twice
-    conn.execute(
-        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
-        {"key": f"memory:{scope}:{project_id or epic_id or ''}"},
-    )
+    # so parallel writes cannot add a fact twice
+    lock_scope(conn, scope, project_id or epic_id)
     query = (
         select(memory_facts)
         .where(
@@ -294,7 +383,8 @@ def set_state(
     ):
         raise HTTPException(403, f"{action} needs a human or a coordinator")
     sources, target = TRANSITIONS[action]
-    if fact["state"] not in sources:
+    unshorten = action == "restore" and fact["state"] in LIVE_STATES
+    if fact["state"] not in sources or (unshorten and not fact["doc"].get("shortened_by")):
         raise HTTPException(409, f"cannot {action} a {fact['state']} fact")
     owner = None
     if fact["kind"] == "owner_rule" and action in ("retire", "restore"):
@@ -303,21 +393,133 @@ def set_state(
         owner = {"quote": quote, "date": date}
     doc = {}
     if action == "confirm":
-        doc = {"confirmed_at": datetime.now(UTC).isoformat(), "doubt_reason": None}
+        settled = [*(fact["doc"].get("settled_causes") or [])]
+        settled += fact["doc"].get("doubt_causes") or []
+        doc = {
+            "confirmed_at": datetime.now(UTC).isoformat(),
+            "doubt_reason": None,
+            "source_note": None,
+            "doubt_causes": [],
+            "settled_causes": list(dict.fromkeys(settled)),
+        }
     elif action == "doubt":
         doc = {"doubt_reason": reason}
+    elif unshorten:
+        return present(_unshorten(conn, fact, by, role, reason))
     elif action == "restore":
-        retired = conn.scalar(
-            select(memory_log.c.before)
-            .where(memory_log.c.fact_id == fact_id, memory_log.c.action == "retire")
-            .order_by(memory_log.c.id.desc())
-            .limit(1)
-        )
-        target = retired["state"]
+        replaced = fact["state"] == "replaced"
+        actions = ("replace", "merge") if replaced else ("retire",)
+        target = _before(conn, fact_id, *actions)["state"]
+        if replaced:
+            doc = {"replaced_by": None}
+            _unmerge(conn, fact, by, role, reason)
     changed = _save(
         conn, action, fact, by, role, state=target, doc=doc, reason=reason, owner=owner
     )
     return present(changed)
+
+
+def _before(conn: Connection, fact_id: str, *actions: str) -> dict:
+    """The fact as it was before its last change of one of these `actions`."""
+    return conn.scalar(
+        select(memory_log.c.before)
+        .where(memory_log.c.fact_id == fact_id, memory_log.c.action.in_(actions))
+        .order_by(memory_log.c.id.desc())
+        .limit(1)
+    )
+
+
+def _locked(conn: Connection, fact_id: str) -> dict | None:
+    query = select(memory_facts).where(memory_facts.c.id == fact_id).with_for_update()
+    row = conn.execute(query).mappings().first()
+    return dict(row) if row else None
+
+
+def _unmerge(conn: Connection, fact: dict, by: str, role: str, reason: str) -> None:
+    """Take a merged fact's source off the fact it went into."""
+    target = _locked(conn, fact["doc"]["replaced_by"])
+    if target is None:
+        return
+    sources = target["doc"].get("sources") or []
+    kept = [s for s in sources if s.get("candidate") != fact["id"]]
+    if len(kept) != len(sources):
+        _save(conn, "unmerge", target, by, role, doc={"sources": kept}, reason=reason)
+
+
+def _unshorten(conn: Connection, fact: dict, by: str, role: str, reason: str) -> dict:
+    """A shortened fact back to the candidate it was, and what it replaced back
+    too, so one of the two is always current."""
+    old = _before(conn, fact["id"], "shorten")
+    doc = {key: old["doc"].get(key, "") for key in ("text", "why", "words")}
+    changed = _save(
+        conn,
+        "restore",
+        fact,
+        by,
+        role,
+        state="candidate",
+        kind=old["kind"],
+        doc={**doc, "shortened_by": None, "doubt_reason": None},
+        reason=reason,
+    )
+    replaced = conn.scalars(
+        select(memory_log.c.fact_id).where(
+            memory_log.c.action == "replace",
+            memory_log.c.after["doc"]["replaced_by"].astext == fact["id"],
+        )
+    ).all()
+    for fact_id in replaced:
+        target = _locked(conn, fact_id)
+        if target["state"] == "replaced" and target["doc"]["replaced_by"] == fact["id"]:
+            _save(
+                conn,
+                "restore",
+                target,
+                by,
+                role,
+                state=_before(conn, fact_id, "replace")["state"],
+                doc={"replaced_by": None},
+                reason=reason,
+            )
+    return changed
+
+
+def facts_in_scope(
+    conn: Connection, ids: list[str], project_id: str | None, epic_id: str | None
+) -> dict[str, dict]:
+    """The rows of `ids` that are in the story's scope, locked for this transaction."""
+    c = memory_facts.c
+    scopes = [c.scope == "general"]
+    if project_id:
+        scopes.append((c.scope == "project") & (c.project_id == project_id))
+    if epic_id:
+        scopes.append((c.scope == "epic") & (c.epic_id == epic_id))
+    query = select(memory_facts).where(c.id.in_(ids), or_(*scopes)).order_by(c.id)
+    return {row["id"]: dict(row) for row in conn.execute(query.with_for_update()).mappings()}
+
+
+def record_use(conn: Connection, event: str, fact_id: str, story_id: str, role: str) -> bool:
+    """False when this stage already recorded it."""
+    query = pg_insert(memory_uses).values(
+        event=event, fact_id=fact_id, story_id=story_id, role=role, at=datetime.now(UTC)
+    )
+    query = query.on_conflict_do_nothing().returning(memory_uses.c.id)
+    return conn.execute(query).first() is not None
+
+
+def mark_wrong(conn: Connection, fact: dict, reason: str, role: str) -> None:
+    """A stage called a current fact wrong: doubtful until someone confirms it.
+    Not `set_state`, which only lets a human or coordinator doubt."""
+    _save(
+        conn,
+        "doubt",
+        fact,
+        "fubala",
+        role,
+        state="doubtful",
+        doc={"doubt_reason": reason},
+        reason=reason,
+    )
 
 
 def get_with_history(conn: Connection, fact_id: str) -> dict:
@@ -328,7 +530,12 @@ def get_with_history(conn: Connection, fact_id: str) -> dict:
     log = conn.execute(
         select(memory_log).where(memory_log.c.fact_id == fact_id).order_by(memory_log.c.id)
     ).mappings()
-    return {**present(row), "history": [dict(entry) for entry in log]}
+    history = [dict(entry) for entry in log]
+    fact = {**present(row), "history": history}
+    if fact.get("shortened_by"):
+        shortened = [entry for entry in history if entry["action"] == "shorten"]
+        fact["original"] = shortened[-1]["before"]["doc"]["text"]
+    return fact
 
 
 def _search_words(conn: Connection, phrasing: str) -> list[str]:
@@ -346,30 +553,203 @@ def _search_words(conn: Connection, phrasing: str) -> list[str]:
     return list(kept) or words
 
 
-def search(conn: Connection, phrasings: list[str], filters: list, limit: int) -> list[dict]:
-    """Rank per phrasing and configuration, combine by reciprocal rank, order by
-    state group then score, and only then cut to `limit`."""
-    scores: dict[str, float] = {}
-    for phrasing in phrasings:
-        words = _search_words(conn, phrasing)
-        if not words:
-            continue
+def _ranked(
+    conn: Connection, words: list[str], config: str, keys: tuple, rows, top: int | None = None
+) -> list[tuple]:
+    """`rows` that match any word, as (key, further columns, coverage, ts_rank),
+    best first: coverage is how many distinct words match. One index match per
+    word: testing every word on each row would decompress a large tsv once per
+    word. With `top`, only rows whose coverage can reach it get a ts_rank."""
+    regconfig = cast(literal(config), REGCONFIG)
+    table = keys[0].table
+    queries = [func.plainto_tsquery(regconfig, word) for word in dict.fromkeys(words)]
+    any_word = queries[0]
+    for query in queries[1:]:
+        any_word = any_word.op("||")(query)
+    matched = union_all(*(select(*keys).where(table.c.tsv.op("@@")(q)) for q in queries))
+    matched = matched.subquery()
+    counted = (
+        select(*matched.c, func.count().label("coverage")).group_by(*matched.c).subquery()
+    )
+    found = (
+        rows.add_columns(
+            counted.c.coverage,
+            func.rank().over(order_by=counted.c.coverage.desc()).label("place"),
+        )
+        .join(counted, and_(*(key == counted.c[key.name] for key in keys)))
+        .subquery()
+    )
+    rank = func.ts_rank(table.c.tsv, any_word)
+    query = (
+        select(*(column for column in found.c if column.name != "place"), rank)
+        .join_from(found, table, and_(*(key == found.c[key.name] for key in keys)))
+        .order_by(found.c.coverage.desc(), rank.desc(), *(found.c[key.name] for key in keys))
+    )
+    if top is not None:
+        query = query.where(found.c.place <= top).limit(top)
+    return conn.execute(query).all()
+
+
+def _relevance(
+    conn: Connection,
+    word_lists: list[list[str]],
+    fact_filters: list | None,
+    text_filters: list | None,
+) -> tuple[dict[tuple, tuple], dict[tuple, str | None]]:
+    """A sort key per matching row, best first, and each text's story_id. Facts
+    and texts share one list per phrasing and configuration; the highest coverage
+    in any list counts before the sum of the reciprocal ranks, which alone would
+    reward a common word that occurs in several phrasings. Keys are
+    ("fact", id) or (source_type, source_id)."""
+    coverage: dict[tuple, int] = {}
+    scores: dict[tuple, float] = {}
+    story_ids: dict[tuple, str | None] = {}
+    for words in word_lists:
         for config in ("english", "dutch"):
-            regconfig = cast(literal(config), REGCONFIG)
-            tsquery = func.plainto_tsquery(regconfig, words[0])
-            for word in words[1:]:
-                tsquery = tsquery.op("||")(func.plainto_tsquery(regconfig, word))
-            ranked = conn.scalars(
-                select(memory_facts.c.id)
-                .where(memory_facts.c.tsv.op("@@")(tsquery), *filters)
-                .order_by(func.ts_rank(memory_facts.c.tsv, tsquery).desc(), memory_facts.c.id)
-            )
-            for rank, fact_id in enumerate(ranked, start=1):
-                scores[fact_id] = scores.get(fact_id, 0.0) + 1 / (RRF_K + rank)
-    if not scores:
-        return []
-    rows = conn.execute(select(memory_facts).where(memory_facts.c.id.in_(scores))).mappings()
-    hits = sorted(rows, key=lambda r: (STATE_ORDER[r["state"]], -scores[r["id"]], r["id"]))
+            merged = []  # (-coverage, -ts_rank, key)
+            if fact_filters is not None:
+                keys = (memory_facts.c.id,)
+                query = select(*keys).where(*fact_filters)
+                for fact_id, count, rank in _ranked(conn, words, config, keys, query):
+                    merged.append((-count, -rank, ("fact", fact_id)))
+            if text_filters is not None:
+                keys = (memory_texts.c.source_type, memory_texts.c.source_id)
+                query = _text_rows(*keys, memory_texts.c.story_id).where(*text_filters)
+                for *key, story_id, count, rank in _ranked(
+                    conn, words, config, keys, query, TEXT_RANKED
+                ):
+                    merged.append((-count, -rank, tuple(key)))
+                    story_ids[tuple(key)] = story_id
+            for position, (count, _, key) in enumerate(sorted(merged), start=1):
+                coverage[key] = max(coverage.get(key, 0), -count)
+                scores[key] = scores.get(key, 0.0) + 1 / (RRF_K + position)
+    return {key: (-coverage[key], -scores[key], key) for key in scores}, story_ids
+
+
+def _facts(conn: Connection, ids: list[str]) -> dict[tuple, dict]:
+    if not ids:
+        return {}
+    rows = conn.execute(select(memory_facts).where(memory_facts.c.id.in_(ids))).mappings()
+    return {("fact", row["id"]): dict(row) for row in rows}
+
+
+def _fact_hit(row: dict) -> dict:
     keys = ("id", "kind", "scope", "text", "why", "source", "trust", "state")
     keys += ("confirmed_at", "age_days")
-    return [{k: fact[k] for k in keys} for fact in map(present, hits[:limit])]
+    optional = ("doubt_reason", "source_note", "not_confirmed")
+    keys += ("shortened_by",)  # shortened facts only
+    keys += ("label",)  # candidates only
+    fact = present(row)
+    return {
+        "type": "fact",
+        **{k: fact[k] for k in keys if k in fact},
+        **{k: fact.get(k) for k in optional},
+    }
+
+
+def _text_rows(*columns):
+    """Index rows joined to their live story and project; orphans drop out."""
+    return (
+        select(*columns)
+        .select_from(memory_texts)
+        .outerjoin(Story, Story.id == memory_texts.c.story_id)
+        .outerjoin(Project, Project.id == TEXT_PROJECT)
+        .where(
+            or_(
+                Story.id.is_not(None),
+                (memory_texts.c.source_type == "brief") & Project.id.is_not(None),
+            )
+        )
+    )
+
+
+def _snippet(body: str, words: list[str]) -> str:
+    """About SNIPPET_CHARS around the first matching word. Redacts the whole body
+    before the cut, so an edge cannot leave half a secret unrecognised."""
+    body = " ".join(redact_secrets(body).split())
+    found = re.search(rf"\b(?:{'|'.join(map(re.escape, words))})", body, re.IGNORECASE)
+    start = max(0, found.start() - SNIPPET_CHARS // 3) if found else 0
+    return body[start : start + SNIPPET_CHARS]
+
+
+def _text_hits(conn: Connection, keys: list[tuple[str, str]], words: list[str]) -> list[dict]:
+    if not keys:
+        return []
+    c = memory_texts.c
+    query = _text_rows(
+        c.source_type,
+        c.source_id,
+        c.story_id,
+        c.title,
+        c.source_at,
+        Project.name,
+        Story.status,
+    ).where(tuple_(c.source_type, c.source_id).in_(keys))
+    rows = {(row.source_type, row.source_id): row for row in conn.execute(query)}
+    return [
+        {
+            "type": row.source_type,
+            "id": row.source_id,
+            "story_id": row.story_id,
+            "title": redact_secrets(row.title),
+            "date": row.source_at.astimezone(UTC).isoformat(),
+            "project": row.name,
+            "snippet": _snippet(source_body(conn, *key), words),
+            "status": row.status,
+        }
+        for key in keys
+        if (row := rows.get(key))
+    ]
+
+
+def _repeats_story(fact: dict, story_ids: set[str]) -> bool:
+    """A fact or decision candidate whose source story is in `story_ids`. A lesson
+    or owner_rule says more than its story and always stays."""
+    source = fact["doc"].get("source") or {}
+    return (
+        fact["state"] == "candidate"
+        and fact["kind"] in ("fact", "decision")
+        and source.get("type") == "story"
+        and source.get("id") in story_ids
+    )
+
+
+def search(
+    conn: Connection,
+    phrasings: list[str],
+    fact_filters: list | None,
+    text_filters: list | None,
+    limit: int,
+) -> list[dict]:
+    """Checked facts (current, then doubtful), then candidates and texts in one
+    order, then replaced and retired facts; a None filter list leaves that kind
+    out. Checked facts take at most half of `limit` unless texts leave places
+    unused. A candidate that repeats a story in the answer is left out."""
+    word_lists = [words for p in phrasings if (words := _search_words(conn, p))]
+    relevance, story_ids = _relevance(conn, word_lists, fact_filters, text_filters)
+    facts = _facts(conn, [key[1] for key in relevance if key[0] == "fact"])
+    checked, rest, old = [], [], []
+    for key in sorted(relevance, key=relevance.get):
+        if key[0] != "fact":
+            rest.append(key)
+        elif key in facts:
+            state = facts[key]["state"]
+            group = {"current": checked, "doubtful": checked, "candidate": rest}.get(state, old)
+            group.append(key)
+    checked.sort(key=lambda key: STATE_ORDER[facts[key]["state"]])  # stable
+    checked = checked[: max((limit + 1) // 2, limit - len(story_ids))]
+    rest += old
+    # a freed place can bring in a text that repeats another candidate
+    while True:
+        shown = rest[: limit - len(checked)]
+        stories = {story_ids[key] for key in shown if story_ids.get(key)}
+        repeats = {key for key in shown if key in facts and _repeats_story(facts[key], stories)}
+        if not repeats:
+            break
+        rest = [key for key in rest if key not in repeats]
+    keys = checked + shown
+    words = [word for words in word_lists for word in words]
+    texts = _text_hits(conn, [key for key in keys if key[0] != "fact"], words)
+    hits = {(hit["type"], hit["id"]): hit for hit in texts}
+    hits |= {key: _fact_hit(facts[key]) for key in keys if key in facts}
+    return [hits[key] for key in keys if key in hits]

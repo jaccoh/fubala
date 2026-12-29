@@ -26,6 +26,10 @@ wrapper (never an ambient env var, so parallel tests cannot cross-talk):
   transient   exit 1 with an ECONNRESET stderr line while the count in
               $FAKE_CLAUDE_COUNTER is <= $FAKE_CLAUDE_TRANSIENT_TIMES (unset:
               always); after that behaves like ok.
+  limit_conflict
+              like ok, except for a prompt starting with "=== MERGE CONFLICT
+              RESOLUTION REQUEST ===": that one answers like ratelimit.
+              ratelimit first writes $FAKE_CLAUDE_LIMIT_WRITE when set.
   exit1       exit 1, silent: no stream, no stderr — a real failure.
   turns       exit 0 with a result whose num_turns == --max-turns (a failure).
   turns_edit  like turns, after writing feature.py into cwd (capped with work).
@@ -298,7 +302,17 @@ if MODE == "noresult":
     write_transcript()
     sys.exit(0)
 
+if MODE == "limit_conflict" and any(
+    a.startswith("=== MERGE CONFLICT RESOLUTION REQUEST ===") for a in argv
+):
+    MODE = "ratelimit"
+elif MODE == "limit_conflict":
+    MODE = "ok"
+
 if MODE == "ratelimit":
+    if os.environ.get("FAKE_CLAUDE_LIMIT_WRITE"):
+        with open(os.environ["FAKE_CLAUDE_LIMIT_WRITE"], "w") as fh:
+            fh.write("half done\n")
     sys.stderr.write("API Error: 429 rate_limit_error (too many requests)\n")
     sys.exit(1)
 

@@ -30,6 +30,7 @@ UNSUPPORTED = frozenset(
         "update_branch",
         "find_latest_workflow_run",
         "rerun_workflow_run",
+        "workflow_run",
         "all_statuses",
         "failed_job_logs_with_run",
     }
@@ -665,6 +666,9 @@ class AzureDevOpsForge:
 
     def find_latest_workflow_run(self, *args: Any, **kwargs: Any) -> Any:
         raise ForgeUnsupported("azure_devops: find_latest_workflow_run not supported")
+
+    def workflow_run(self, *args: Any, **kwargs: Any) -> Any:
+        raise ForgeUnsupported("azure_devops: workflow_run not supported")
 
     def rerun_workflow_run(self, *args: Any, **kwargs: Any) -> Any:
         raise ForgeUnsupported("azure_devops: rerun_workflow_run not supported")

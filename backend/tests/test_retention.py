@@ -37,6 +37,8 @@ def env(client, tmp_path, monkeypatch):
         ["commit", "-q", "--allow-empty", "-m", "init"],
     ):
         subprocess.run(["git", "-C", str(repo), *cmd], check=True, capture_output=True)
+    # ignored: unsaved files would keep a worktree
+    (repo / ".git" / "info" / "exclude").write_text("blob.bin\n")
     engine = client.app.state.engine
     with Session(engine) as db:
         db.add(Project(id="p1", name="p", root=str(repo)))

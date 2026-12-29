@@ -42,7 +42,7 @@ export function StoryActions({
   rejecting: boolean;
   onReject: () => void;
   run: (action: StoryActionName, body?: StoryActionBody) => Promise<void>;
-  onDelete: (id: string) => void;
+  onDelete: (id: string, reason: string) => void;
   onSupersede: () => void;
   onRetryLanding?: () => void;
 }) {
@@ -82,11 +82,13 @@ export function StoryActions({
             Queue {live.execution === "external" ? "for external claim" : "for spec"}
           </button>
           <button
-            onClick={() =>
-              confirm(
-                `Delete "${live.title}" permanently?\n\nThis removes the story and its history — it cannot be undone. Use "Discard changes" instead if you only want to drop the code.`,
-              ) && onDelete(live.id)
-            }
+            onClick={() => {
+              const reason = window.prompt(
+                `Delete "${live.title}" permanently?\n\nThis removes the story and its history — it cannot be undone. Use "Discard changes" instead if you only want to drop the code.\n\nWhy? (required when the story holds unmerged code)`,
+                "",
+              );
+              if (reason !== null) onDelete(live.id, reason.trim());
+            }}
             className="rounded-lg px-3 py-1.5 text-xs text-zinc-400 transition hover:text-red-400"
           >
             Delete
@@ -187,7 +189,13 @@ export function StoryActions({
           </button>
           {live.base_ref && live.execution !== "external" && (
             <button
-              onClick={() => confirm("Discard the executed changes (worktree deleted)?") && run("discard")}
+              onClick={() => {
+                const reason = window.prompt(
+                  "Discard the executed changes (worktree deleted)?\n\nWhy? (required when there is unmerged code)",
+                  "",
+                );
+                if (reason !== null) void run("discard", { by: "human", reason: reason.trim() });
+              }}
               className="rounded-lg px-3 py-1.5 text-xs text-zinc-500 transition hover:text-red-400"
             >
               Discard changes
@@ -204,11 +212,14 @@ export function StoryActions({
             Retry
           </button>
           <button
-            onClick={() =>
-              confirm(
-                "Delete this story's branch and PR and restart it from the current tip of its target branch?",
-              ) && retryFresh(live.id, "human").catch((e: Error) => alert(e.message))
-            }
+            onClick={() => {
+              const reason = window.prompt(
+                "Delete this story's branch and PR and restart it from the current tip of its target branch?\n\nWhy? (required when there is unmerged code)",
+                "",
+              );
+              if (reason === null) return; // cancelled
+              retryFresh(live.id, "human", reason.trim()).catch((e: Error) => alert(e.message));
+            }}
             className="rounded-lg border border-amber-700 px-3 py-1.5 text-xs text-amber-300 transition hover:bg-amber-950"
             title="Discard the earlier attempt: branch and PR are deleted, base_ref moves to the target tip. History and gate record are kept."
           >

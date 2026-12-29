@@ -2,10 +2,18 @@
 
 import re
 from datetime import UTC, date, datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import HTTPException
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, PlainSerializer, field_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    PlainSerializer,
+    field_validator,
+    model_validator,
+)
 
 from .models import StoryChangeType, StoryExecution, StoryGate, StoryKind, StoryPriority
 
@@ -152,6 +160,35 @@ def apply_ask_fields(target, payload) -> dict:
 
 class AskFulfil(BaseModel):
     note: str = Field(default="", description="One line, 1 to 300 characters")
+
+
+class DropAsk(BaseModel):
+    reason: str = Field(default="", description="One line, 1 to 300 characters")
+    by: str = Field(max_length=100)
+
+
+class LiveWhenBody(BaseModel):
+    """The switch a landed story waits on, set by the coordinator."""
+
+    state: Literal["shadow", "off", "live"]
+    reason: str = Field(max_length=2000)
+    by: str = Field(max_length=100)
+    live_when: str | None = Field(default=None, max_length=300)
+    by_date: date | None = None
+
+    @field_validator("reason", "by")
+    @classmethod
+    def _not_blank(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("must not be blank")
+        return v.strip()
+
+    @model_validator(mode="after")
+    def _switch_needs_text_and_date(self):
+        self.live_when = (self.live_when or "").strip() or None
+        if self.state != "live" and (self.live_when is None or self.by_date is None):
+            raise ValueError("live_when and by_date are required for shadow and off")
+        return self
 
 
 class StoryCreate(BaseModel):
@@ -345,6 +382,13 @@ class StoryOut(BaseModel):
     status: str
     live_at: str | None = None
     live_state: str | None = None
+    live_version: str | None = None
+    live_when: str | None = None
+    live_when_state: str | None = None
+    live_when_since: str | None = None
+    live_when_by: str | None = None
+    ask_dropped_at: str | None = None
+    ask_dropped_reason: str | None = None
     project_id: str | None
     epic_id: str | None
     promote_of_epic: str | None = None
@@ -486,9 +530,13 @@ class StoryOut(BaseModel):
     merged_branch: str | None = None
     approved_sha: str | None = None
     no_code_reason: str | None = None
+    discard_reason: str | None = None
     merged_state: str | None = Field(
         default=None,
-        description="yes | no | no_code | not_checked; null for info, prep and task",
+        description="yes | no | discarded | no_code | not_checked; null for info, prep and task",
+    )
+    land_wait: str | None = Field(
+        default=None, description="Why a landing story waits on a lasting unknown git check"
     )
     created_at: UtcDatetime
     updated_at: UtcDatetime
@@ -499,7 +547,8 @@ class StoryOut(BaseModel):
             "dependencies met; None for deps-blocked/external queued stories "
             "and for SSE snapshots published before a list fetch. After "
             "launch, slot grants follow SlotPool project fair share (lowest "
-            "held/weight per project, max_slots cap), so this is not the "
+            "held/weight per project, max_slots cap; in the test pool "
+            "landing stories go first, see SlotPool), so this is not the "
             "grant order"
         ),
     )
@@ -539,6 +588,28 @@ class StoryEventOut(BaseModel):
     )
     data: str = Field(description="JSON payload; shape varies by kind")
     created_at: UtcDatetime
+
+
+class DiscardOut(BaseModel):
+    """A recorded throw-away of unmerged code (the diff has its own route)."""
+
+    id: int
+    story_id: str
+    story_title: str
+    project_id: str | None
+    action: str
+    reason: str
+    by: str
+    actor_role: str
+    created_at: UtcDatetime
+    branch: str
+    commit: str
+    commit_count: int
+    file_count: int
+    lines_added: int
+    lines_removed: int
+    replaced_by: str | None
+    tree_hash: str
 
 
 class BlockingStory(BaseModel):
@@ -610,6 +681,7 @@ class EvidenceOut(BaseModel):
 
 
 class StoryDetailOut(StoryOut):
+    discards: list[DiscardOut] = []
     events: list[StoryEventOut] = []
     notes: list[StoryNoteOut] = []
     code_diff: str | None = Field(default=None, description="Worktree diff once executed")
@@ -681,12 +753,14 @@ class StoryCompactOut(BaseModel):
     merged_branch: str | None = None
     approved_sha: str | None = None
     no_code_reason: str | None = None
+    discard_reason: str | None = None
     merged_state: str | None = None
     verify: StoryCompactVerify | None = None
     ai_verdict: str | None
     ai_review: str | None = Field(default=None, description="First 1500 characters")
     ai_review_truncated: bool = False
     coder_note: str | None = None
+    discards: list[DiscardOut] = []
     diffstat: list[StoryCompactDiffstat] = []
     events: list[StoryCompactEvent] = []
     tasks: list[StoryTaskOut] = []
@@ -785,6 +859,18 @@ class RetryBody(BaseModel):
             "close its PR and rebuild from the current tip of its target branch"
         ),
     )
+    reason: str | None = Field(
+        default=None, description="Required when fresh_branch throws away unmerged code"
+    )
+    replaced_by: str | None = Field(default=None, max_length=200)
+
+
+class DiscardBody(BaseModel):
+    """Who discards, and why: the reason is required with unmerged code."""
+
+    by: str = Field(default="local", max_length=100)
+    reason: str | None = None
+    replaced_by: str | None = Field(default=None, max_length=200)
 
 
 class ReSpecBody(BaseModel):
@@ -792,6 +878,8 @@ class ReSpecBody(BaseModel):
     queued so the pipeline regenerates the spec from scratch."""
 
     by: str = Field(default="local", max_length=100)
+    reason: str | None = None
+    replaced_by: str | None = Field(default=None, max_length=200)
 
 
 class RetryLandBody(BaseModel):

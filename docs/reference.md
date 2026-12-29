@@ -32,7 +32,7 @@ Interactive docs: http://localhost:8000/docs
 | GET | `/health` | liveness + version |
 | GET | `/models` | provider/model catalog with readiness |
 | POST | `/stories` | create story (title, description, acceptance, model) |
-| GET | `/stories` | list stories (`?status_filter=`) |
+| GET | `/stories` | list stories (`?status_filter=`, `?merged=`) |
 | GET | `/stories/{id}` | story detail incl. spec + event history |
 | GET | `/stories/{id}/diff` | **uncapped** worktree diff, plain text (`?download=1` for attachment) |
 | PATCH | `/stories/{id}` | edit story (backlog/queued/failed only) |
@@ -56,17 +56,22 @@ Interactive docs: http://localhost:8000/docs
 | POST | `/memory/facts` | record a fact (MCP `remember_fact`): `by`, `kind`, `scope`, `text`, `source.type`; 201 created, 200 renewed, 409 similar facts |
 | GET | `/memory/facts/{id}` | the fact plus its history, oldest first (MCP `get_fact`) |
 | POST | `/memory/facts/{id}/state` | `action`, `by`, `reason`; `quote` and `date` for an owner_rule (MCP `set_fact_state`) |
-| POST | `/memory/search` | 1 to 6 phrasings plus filters (MCP `search_memory`) |
+| POST | `/memory/search` | 1 to 6 phrasings plus filters; checked facts, then candidates with stories, specs, notes and briefs (MCP `search_memory`) |
+| GET | `/memory/pack` | start pack within a token budget: `project`, `epic`, `story`, `role`, `budget`; returns `pack`, `tokens`, `budget` (MCP `get_start_pack`) |
+| GET | `/memory/export` | the memory as a Markdown file: `project` (required), `epic`, `offset` (MCP `export_memory`) |
+| GET | `/memory/changes` | what changed since a time: `since` (required), `project`, `epic`, `offset` (MCP `memory_changes`) |
+| GET | `/memory/batch` | the daily batch: model, state, tokens per week, cap, candidates waiting, last 20 runs (MCP `memory_batch`) |
 
 ### Memory
 
-Facts that any session can record and find. It needs Postgres: on SQLite every
+Facts that any session can record and find, plus a search over stories, specs,
+notes and briefs. It needs Postgres: on SQLite every
 memory route answers 501 `Memory needs Postgres; this Fubala runs on SQLite.`
 
 - **Fields.** `kind`: owner_rule, decision, fact, lesson, open_point. `scope`:
   general, project (`project`) or epic (`epic`). `text` (English, at most 400
   characters), `words` (Dutch and English search words), `why`, `source`
-  (`type`, `id`, `quote`, `date`), `trust` (owner, coordinator, pipeline,
+  (`type`, `id`, `quote`, `date`, `value`), `trust` (owner, coordinator, pipeline,
   outside), `valid_from`, `carried_by`, `tags`. A secret-shaped value in any
   field is refused with 422 naming the pattern only.
 - **Who may write.** A *privileged* writer is a human token, or a `by` naming
@@ -76,8 +81,11 @@ memory route answers 501 `Memory needs Postgres; this Fubala runs on SQLite.`
   privileged writer, the owner's quote and date, and never trust `outside`.
 - **States.** `accept`: candidate to current. `confirm`: current or doubtful to
   current, renews `confirmed_at`. `doubt`: current to doubtful. `retire`:
-  candidate, current or doubtful to retired. `restore`: back to the state before
-  retirement. Other transitions are 409. All need a privileged writer, except
+  candidate, current or doubtful to retired. `restore`: a retired or replaced
+  fact back to the state before that change (`replaced_by` is cleared, and an
+  undone merge takes its source off the fact it went into); a live fact
+  shortened by the batch back to `candidate` with its old text, why, words and
+  kind, together with the fact it had replaced. Other transitions are 409. All need a privileged writer, except
   that any agent may retire a candidate. Retiring or restoring an owner_rule
   also needs `quote` and `date`. Every write is logged; the log is append-only.
 - **Relations.** Text with the same words as a live fact of the same kind in
@@ -86,10 +94,170 @@ memory route answers 501 `Memory needs Postgres; this Fubala runs on SQLite.`
   similar), `addition` (store a new fact) or `replaces:<id>` (the old fact
   becomes `replaced by <new id>`). Agents may replace only candidates; an
   owner_rule is replaced only by an owner_rule.
-- **Search.** Pass Dutch and English phrasings. Hits are ordered current,
-  doubtful, candidate, then replaced or retired; `since` filters on the last
-  update; `limit` defaults to 20 (at most 50). No hits answers `not known`. A
-  query over 2 s answers 503.
+- **Sources in Fubala.** `source.type` `story` or `epic` with the id (at least
+  8 hex characters; an ambiguous prefix is not judged), or `setting` with the
+  setting key as `id` and its `value` (MCP `source_value`). The key must be an
+  application setting, so a credential can never be a source; anything else is
+  422. Story ids in `carried_by` are checked too.
+- **Causes.** A sweep runs after boot, then hourly, and right after a story is
+  superseded, discarded or deleted or an epic is archived or deleted. A current
+  fact becomes `doubtful`, with a sentence in `doubt_reason`, when: a story was
+  superseded; its work was discarded (and it is not done since); its landed
+  commit was reverted on the local `origin/<default branch>` with git's
+  `This reverts commit <sha>` and that revert is not itself reverted (checked
+  at boot and hourly only, without a fetch); the source story no longer exists;
+  the source epic was abandoned or deleted; or a setting differs from the
+  recorded value (`"5"` equals `5`, `"true"` equals `true`). An owner_rule
+  stays `current`: it gets `source_note` instead. A revert of single commits
+  inside a merge is not detected.
+- **Settling.** `my_work` lists doubtful facts and noted owner rules to the
+  coordinator, one `doubtful_facts` item per project (general facts in one item
+  without a project). Confirm, replace or retire them. `confirm` also clears
+  `source_note`, and the same cause never marks the fact again; a new one does.
+- **Age.** A fact without a source in Fubala is not judged. When it was last
+  confirmed more than 180 days ago, search, `get_fact` and the start pack say
+  `not confirmed since <date>`; its state does not change.
+- **Start pack.** Current and doubtful facts of the general scope plus the
+  project and epic (a `story` supplies both), as Markdown. `budget` defaults to
+  8,000 tokens for `role` coordinator and 1,500 for spec_writer, coder and
+  reviewer (at most 100,000). Shares: owner rules 40%, open ends 25%,
+  decisions 15%, lessons 10%, facts 10%; unused space moves down. Within a
+  section current comes before doubtful, then facts tagged `pinned`, then
+  matches with the story's words, then the last confirmed. Owner rules and open
+  ends without room show in a short form with their id; `Left out` counts what
+  is not shown in full. A budget below the mandatory text is a 422
+  `budget too small: minimum <n> tokens`.
+- **Open ends.** Only the coordinator role gets this section; other packs have
+  no open points at all. Four groups, oldest first within each, with the age in
+  whole days:
+  1. Landed but not live, from the project coordinator's `my_work` (`not_live`):
+     one line per story, and `Live state unknown` with the repo, reason and
+     count where the live state is unknown or no landed commit is recorded.
+  2. Coordinator tasks and deliberate fails of the project, from `my_work`.
+  3. Current decisions not carried out: a story in `carried_by` (ids or unique
+     prefixes of at least 8 characters, split on commas and spaces) is not
+     `done` or is unknown, or `carried_by` is empty and the fact is tagged
+     `needs-action`. The decision also stays under `Decisions`.
+  4. Open points.
+
+  Once one entry does not fit, all later open ends use the short form; `Left
+  out` points to `my_work` for groups 1 to 3. A project without a coordinator
+  shows a notice and groups 3 and 4; a pack without a project shows groups 3
+  and 4.
+- **Download and changes.** `export` is a `text/markdown` attachment: line 1
+  with the copy time, the scope, the coordinator start pack, then all current
+  and doubtful facts of general, project and epic by kind. `changes` takes
+  `since` (ISO 8601, no timezone means UTC; an invalid value is a 422) and
+  covers general plus the given project and epic, or every scope with neither.
+  It lists each fact once, newest first, by its latest state change to or from
+  current or doubtful: new, replaced (`id` and `new_id`), doubtful, retired,
+  restored or confirmed (doubtful back to current); renewals and candidates are
+  left out. No entries answers `nothing changed`. Times are UTC ISO 8601 with
+  microseconds and `Z`; use the returned `time` as the next `since`. Caps: a
+  fact line 4,000 characters and the facts part of one download 200,000; 100
+  changes per answer, `by` and `reason` 500 characters each. A cut text ends
+  with `(cut: get_fact <id>)`. A cut list says how many are left and takes the
+  next `offset`; keep the time of the first part (`time` is null and the pack
+  is left out when `offset` is above 0). A fact that leaves the list between
+  two parts can shift the next part by one; a new download fixes that. An
+  unknown project or epic is a 422.
+- **Search.** Pass Dutch and English phrasings. The order is: checked facts
+  (current, then doubtful); then candidates and texts in one order, with no
+  places reserved for either; replaced and retired facts last, only in places
+  left over. Within a group a hit that matches more distinct words of one
+  phrasing (its coverage, per language configuration) comes first; equal
+  coverage is ordered by the sum of the reciprocal ranks over all phrasings and
+  both configurations. `limit` defaults to 10 (at most 50); when texts match,
+  checked facts take at most half (rounded up) unless the texts leave places
+  unused. A candidate of kind `fact` or `decision` captured from a story is left
+  out when that story, its spec or its note is in the answer, and the next hit
+  takes its place; a `lesson` or `owner_rule` candidate always stays. `sources`
+  (`facts` or `texts`) limits the search to one. `project`, `epic` and `since`
+  (last update) apply to both; `scope` and `kinds` exist only on facts, so they
+  leave texts out (422 with `sources=texts`). No hits answers `not known`. A
+  query over 2 s answers 503. A candidate hit carries `label: "not yet
+  checked"`. A `project` filter does not return epic-scoped facts; search
+  without it or with `epic`.
+- **Captured candidates.** Every 30 s the scheduler reads new story and epic
+  events, without a model, and stores candidates with trust `pipeline` and the
+  event as source: gate rejections (lesson), stories parked by repeated or
+  rejecting AI reviews (lesson), superseded, declined, vetoed and discarded
+  stories with a reason (decision), deliberate fails (lesson), `as_feedback`
+  notes (decision), landed stories (fact) and new or changed `asked_words`
+  (`owner_rule` for an owner ask without `done_when`, else `open_point`). The
+  scope is the epic, else the project, else general. They never enter a start
+  pack. Text is cut at 400 characters; an event with a secret-shaped string is
+  skipped. It starts at the events present on its first run. The API-only
+  setting `memory_capture_backfill_days` (0 to 365, default 0) reads that many
+  days back once, when it is set above the highest value applied so far.
+- **Daily batch.** One tool-less Claude Code session turns raw candidates into
+  short facts. Settings (API only): `memory_model` (empty, the default, is off;
+  flat-rate CLI providers only, else 400), `memory_weekly_token_cap` (default
+  400,000; 0 to 10,000,000) and `memory_batch_runs_per_day` (default 1; 1 to
+  24). Null resets each.
+  - **When.** Checked every 60 s. Runs are spaced evenly over the UTC day from
+    02:00; each slot gets at most one completed run. A failed or interrupted
+    run is retried an hour later, and after 3 of those no run starts that day.
+    It takes a model slot only when one is free and no story waits, and does
+    not start during a provider hold or without a key. A drain or restart
+    cancels it (`interrupted`).
+  - **Cap.** Weeks start Monday 00:00 UTC. A run starts only when the tokens
+    used plus the estimate of its prompt are below the cap, and is killed when
+    it passes what is left. A run without reported usage counts its estimate
+    (`estimated`).
+  - **Input.** At most 40 candidates, lessons first and newest first, then the
+    oldest, each with up to 5 similar facts. Not taken: owner rules, facts
+    already processed or restored, and candidates 3 runs refused.
+  - **Checks.** An answer that is not a JSON array, or names an unknown or
+    repeated candidate, changes nothing and refuses every candidate of the run.
+    An item with a bad field, a wider scope, an unoffered `fact_id` or a
+    secret pattern leaves its candidate untouched.
+  - **Effects.** `addition` rewrites the candidate (log `shorten`). It becomes
+    current only when its old and new kind are decision, fact or open_point and
+    it was captured from a Fubala event; lessons wait for `accept`. `same`
+    renews the similar fact, adds the source to its `sources` and marks the
+    candidate replaced (on an owner rule it only logs `propose`).
+    `replacement` is an `addition` that also replaces the similar fact when the
+    candidate becomes current and that fact has trust `pipeline`, the same
+    scope and one of those three kinds. `contradiction` is only logged.
+    `nothing worth keeping` retires the candidate.
+  - **Seen as.** Shortened facts show "shortened by a model", and `get_fact`
+    gives the `original` text. `my_work` shows a coordinator one
+    `memory_candidates` item per project (general ones without a project) with
+    up to 20 of the candidates the batch will not take, or all candidates while
+    it is off.
+- **Text hits.** `type` (story, spec, note, brief), `id` (story id, note id, or
+  project id for a brief), `story_id`, `title`, `date`, `project`, `snippet`
+  (secrets redacted) and the story's live `status` (null for briefs). A story
+  is indexed by title, description and coder note; its spec and notes are
+  separate hits; of a brief only the current version is searched. A title match
+  ranks above a body match.
+- **Text index.** `memory_texts` is filled by the scheduler, 100 rows per tick;
+  once caught up it checks every 30 s, so new text is searchable after about
+  30 s. It is derived data: emptying the table refills it.
+- **Quality check.** `backend/tools/memory_quality.py` measures how many
+  questions a live Fubala answers from the start pack or the first five search
+  results. It only reads. Run it from `backend/`, with the token in
+  `FUBALA_API_TOKEN` (sent as Bearer when set, never printed):
+  `uv run python tools/memory_quality.py QUESTIONS.json --url https://fubala.example.com [--min N]`.
+  The real questions file stays outside the repo.
+  - **File.** A non-empty JSON list of objects: `nl` and `en` (the question, at
+    most 200 characters each), `project`, `stories` (right story ids or
+    prefixes of at least 8 characters) and `facts` (right fact ids); the two
+    lists may not both be empty. Example:
+    `[{"nl": "Hoe exporteren we facturen?", "en": "How do we export invoices?", "project": "webshop", "stories": ["5f3a9c1e"], "facts": []}]`
+  - **Match.** A right fact, or a fact or text whose source is a right story,
+    in a full line of the coordinator pack or in the first five results of one
+    search with both phrasings.
+  - **Output.** `<n> of <total> found`; per question pack or not, search rank
+    and time (both calls); found in the first 1, 5 and 20 of the search; the
+    same for the texts alone, ranked among text hits and without the pack; pack
+    tokens per project; the missed questions, or `none`. It holds question
+    texts, so keep it out of the repo.
+  - **Exit codes.** 0 OK, 1 below `--min`, 2 bad file, unknown project or
+    failed call. A 503 on search counts as not found by search (`error 503`).
+  - **Header.** Every call sends `X-Fubala-Uncounted: 1`, for leaving these
+    calls out of use counts. Nothing counts use yet, so it has no effect today.
 
 ### When a code story is done
 
@@ -97,8 +265,16 @@ A code story reaches `done` in two ways only: git proves that its approved,
 non-empty work is on the target branch of the remote (`origin`), or a person or
 the coordinator closes it as "no code". One function (`app/finish.py`) sets
 every final status. The story fields `merged`, `merged_sha`, `merged_branch`,
-`approved_sha`, `no_code_reason` and `merged_state` (`yes`, `no`, `no_code`,
-`not_checked`; null for info, prep and task) are read-only.
+`approved_sha`, `no_code_reason`, `discard_reason` and `merged_state` (`yes`,
+`no`, `discarded`, `no_code`, `not_checked`; null for info, prep and task) are
+read-only. `discarded` means the code was thrown away with that reason
+(`discard_reason`, from the newest discard record) and the story has no
+`base_ref` or is superseded; a story that is being coded again is not shown as
+discarded. The card and the story page show the state, and the board filters on
+it (URL parameter `merged`). `GET /stories?merged=` and MCP `list_stories` take
+`yes`, `no`, `discarded`, `no_code`, `not_checked` or `unmerged` (`no`,
+`discarded` or `not_checked`); another value gives 400. The MCP text output
+shows at most 25 stories: pass `raw=true` for the full list.
 
 - **Approve** first checks that the branch holds work of its own, then stores
   `approved_sha`. An empty branch, or one with only a merge of the target, stays
@@ -140,7 +316,9 @@ does not reach the coder.
 `retry` keeps the spec and `base_ref`. `re-spec`
 (`POST /api/v1/stories/{id}/re-spec`, MCP `respec_story`) clears the spec,
 `spec_version` and `base_ref`, discards the worktree and queues the story for
-a fresh spec run. Both accept only failed, backlog or queued stories.
+a fresh spec run. Both accept `failed`, `blocked`, `backlog` and
+`queued` stories. `retry` also accepts a parked story (`human_review`, error
+starting `failed with unmerged work:`), which `re-spec` refuses with 409.
 
 The scheduler picks up queued stories, generates a spec, AI-reviews it, then
 (after the human approves the spec) runs the coder in an isolated git

@@ -138,7 +138,8 @@ def test_fresh_retry_push_rebuilds_from_origin_tip(client, tmp_path):
     git(other, "push", "-q", "origin", "main")
 
     r = client.post(
-        f"/api/v1/stories/{sid}/retry", json={"stage": "queued", "fresh_branch": True, "by": "t"}
+        f"/api/v1/stories/{sid}/retry",
+        json={"stage": "queued", "fresh_branch": True, "reason": "r", "by": "t"},
     )
     assert r.status_code == 200, r.text
     body = r.json()
@@ -168,7 +169,7 @@ def test_branch_reset_event_records_old_new_and_by(client, tmp_path):
     tip = git(root, "rev-parse", "HEAD")
     r = client.post(
         f"/api/v1/stories/{sid}/retry",
-        json={"stage": "executing", "fresh_branch": True, "by": "lead"},
+        json={"stage": "executing", "fresh_branch": True, "reason": "r", "by": "lead"},
     )
     assert r.status_code == 200, r.text
     (event,) = _events(client, sid, "branch_reset")
@@ -300,7 +301,8 @@ def test_fresh_retry_queued_is_picked_up_as_executing(client, tmp_path):
     _story_with_old_attempt(root, sid, push=False)
     _fail_story(client, tmp_path, root, sid)
     r = client.post(
-        f"/api/v1/stories/{sid}/retry", json={"stage": "queued", "fresh_branch": True}
+        f"/api/v1/stories/{sid}/retry",
+        json={"stage": "queued", "fresh_branch": True, "reason": "r"},
     )
     assert r.status_code == 200, r.text
     # the former loop broke on any "executing", even a pre-retry one, and raced the pipeline
