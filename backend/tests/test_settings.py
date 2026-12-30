@@ -381,3 +381,13 @@ def test_verify_timeout_accepts_up_to_7200(client):
     assert client.patch("/api/v1/settings", json={"verify_timeout": 7200}).status_code == 200
     assert client.get("/api/v1/settings").json()["verify_timeout"] == 7200
     assert client.patch("/api/v1/settings", json={"verify_timeout": 7201}).status_code == 422
+
+
+def test_max_waiting_for_tests_setting(client):
+    assert client.get("/api/v1/settings").json()["max_waiting_for_tests"] is None
+    for value in (0, 7, None):
+        r = client.patch("/api/v1/settings", json={"max_waiting_for_tests": value})
+        assert r.status_code == 200 and r.json()["max_waiting_for_tests"] == value
+        assert client.get("/api/v1/settings").json()["max_waiting_for_tests"] == value
+    r = client.patch("/api/v1/settings", json={"max_waiting_for_tests": -1})
+    assert r.status_code == 422

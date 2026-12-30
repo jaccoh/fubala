@@ -9,18 +9,38 @@ import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
 from conftest import MINIMAL_SPEC, FakeGateway
 from headless_helpers import TakeInGW, cli_calls, cli_prompts, use_script_fake
 from sqlmodel import Session, select
 from test_claude_code import NO_PROMPT_TEXT, install_impatient_claude, stall_after_spawn
 from test_execution import phase_of
-from test_slots import add_story, coder_settings, drain, make_runner
+from test_slots import (
+    SlotGateway,
+    add_story,
+    coder_settings,
+    drain,
+    launch_coders,
+    make_runner,
+    status_of,
+)
 
-from app import workspaces
-from app.models import Provider, Story, StoryEvent, StoryExecution, StoryNote, StoryStatus
+from app import headless as headless_exec
+from app import pods, workspaces
+from app import runner as runner_mod
+from app.models import (
+    Provider,
+    Story,
+    StoryEvent,
+    StoryExecution,
+    StoryNote,
+    StoryPriority,
+    StoryStatus,
+    utcnow,
+)
 from app.providers import claude_code as cc
 from app.providers.gateway import LiteLLMGateway
-from app.runner import StoryRunner
+from app.runner import SLOT_WAIT_LIMIT_S, SlotPool, StoryRunner, record_event
 from app.settings_store import load_settings, save_settings
 
 CODE_REQUEST = "=== CODE REQUEST ==="
@@ -855,3 +875,341 @@ def test_eight_resumed_reviews_survive_a_loop_stall(tmp_path, monkeypatch):
         assert not [e for e in events if e.get("provider_requeue")]
         assert not [e for e in events if e.get("to") == StoryStatus.FAILED]
         assert snapshot(runner, sid)[0] == StoryStatus.HUMAN_REVIEW
+
+
+# -- a restart keeps a story's turn (Story.resumed_turn) ----------------------
+
+WAITERS = "BCDEFGH"
+
+
+@pytest.fixture
+def cap_env(monkeypatch):
+    monkeypatch.setenv("NODE_NAME", "stor01")
+    pods._FALLBACK_HELD.clear()
+    yield
+    pods._FALLBACK_HELD.clear()
+
+
+def fake_coder(monkeypatch, tmp_path, *, first: str, verify_rcs: list[int]):
+    """Fake code stage and verify. The first code call ends with `first`
+    ("run_tests" or "ok"), every later one with "ok". Returns the story ids of
+    the code calls, of the verify calls and of both in call order."""
+    code: list[str] = []
+    verified: list[str] = []
+    runs: list[str] = []
+
+    def code_stage(*, story_id, worktree, prompt, config, on_event, **resume):
+        (Path(worktree) / "feature.py").write_text(f"x = {len(code)}\n")
+        code.append(story_id)
+        runs.append(story_id)
+        (tmp_path / "kept").mkdir(exist_ok=True)
+        return headless_exec.HeadlessOutcome(
+            outcome=first if len(code) == 1 else "ok",
+            num_turns=1,
+            duration_ms=1,
+            session_id="sid",
+            config_dir=str(tmp_path / "kept"),
+        )
+
+    def verify(ws, command, timeout, project_root=None, story_id=None, executor=None):
+        verified.append(story_id)
+        runs.append(story_id)
+        rc = verify_rcs.pop(0) if verify_rcs else 0
+        return rc, "1 failed in 1.00s\n" if rc else "1 passed in 1.00s\n"
+
+    monkeypatch.setattr(headless_exec, "run_code_stage", code_stage)
+    monkeypatch.setattr(runner_mod, "_run_verify_command", verify)
+    return code, verified, runs
+
+
+async def until(predicate) -> None:
+    for _ in range(2000):
+        if predicate():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition not reached")
+
+
+def events_of(runner, story_id: str) -> list[tuple[int, str, dict]]:
+    with Session(runner.engine) as db:
+        rows = db.exec(
+            select(StoryEvent).where(StoryEvent.story_id == story_id).order_by(StoryEvent.id)
+        ).all()
+    return [(r.id, r.kind, json.loads(r.data)) for r in rows]
+
+
+async def wait_for_tests_then_stop(tmp_path, monkeypatch, *, settings_extra=()):
+    """A runner with story A waiting in the full test pool, then a graceful
+    restart: drain, then the old tasks die."""
+    monkeypatch.setenv("FUBALA_DRAIN_SECONDS", "0.2")
+    old = make_runner(
+        tmp_path,
+        SlotGateway(),
+        story_poll_interval=60,
+        **coder_settings(tmp_path, verify_command="pytest -q", **dict(settings_extra)),
+    )
+    a = add_story(
+        old, "A", StoryStatus.EXECUTING, spec=MINIMAL_SPEC, execution=StoryExecution.HEADLESS
+    )
+    for i in range(old._test_pool.size):
+        assert old._test_pool.try_acquire(f"dummy{i}")
+    launch_coders(old, [a])
+    await until(lambda: a in old._test_pool.waiting())
+    return old, a
+
+
+async def die(runner) -> None:
+    await runner.stop()
+    tasks = list(runner._tasks.values())
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    pods._FALLBACK_HELD.clear()
+
+
+def add_aged_waiters(runner) -> list[str]:
+    root = load_settings(runner.engine)["project_root"]
+    base = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=root, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    ago = utcnow() - timedelta(seconds=SLOT_WAIT_LIMIT_S + 100)
+    return [
+        add_story(
+            runner,
+            title,
+            StoryStatus.QUEUED,
+            spec=MINIMAL_SPEC,
+            base_ref=base,
+            execution=StoryExecution.HEADLESS,
+            queued_at=ago + timedelta(seconds=i),
+            startable_since=ago + timedelta(seconds=i),
+        )
+        for i, title in enumerate(WAITERS)
+    ]
+
+
+async def tick(runner) -> None:
+    runner._backoff.clear()
+    await runner._tick(1)
+    await drain(runner)
+
+
+def pickups(runner, story_id: str) -> list[int]:
+    return [
+        i
+        for i, kind, data in events_of(runner, story_id)
+        if kind == "status" and (data.get("from"), data.get("to")) == ("queued", "executing")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("path", "restarts"), [("suite wait", 1), ("fix round", 1), ("suite wait", 2)]
+)
+def test_restart_keeps_the_turn_past_aged_stories(
+    tmp_path, monkeypatch, cap_env, path, restarts
+):
+    """"suite wait": the coder asked for the suite and waits for a test slot
+    (no coder_round_done). "fix round": the verify stage waits for the slot and
+    is red after the restart."""
+    suite_wait = path == "suite wait"
+    code, _, runs = fake_coder(
+        monkeypatch,
+        tmp_path,
+        first="run_tests" if suite_wait else "ok",
+        verify_rcs=[] if suite_wait else [1],
+    )
+
+    async def scenario():
+        old, a = await wait_for_tests_then_stop(tmp_path, monkeypatch)
+        done = [d for _, _, d in events_of(old, a) if d.get("kind") == "coder_round_done"]
+        assert len(done) == (0 if suite_wait else 1)
+        others = add_aged_waiters(old)
+        await die(old)
+
+        runner = old
+        for n in range(restarts):
+            runner = second_runner(runner, SlotGateway())
+            runner._mark_resumed_orphans()
+            cap = pods.fallback_cap(load_settings(runner.engine))
+            pods._FALLBACK_HELD.update(f"x{i}" for i in range(cap))
+            if n == 0:
+                await tick(runner)
+                assert status_of(runner, a) == StoryStatus.QUEUED
+
+        pods._FALLBACK_HELD.discard("x0")
+        runs.clear()
+        await tick(runner)
+        assert runs[0] == a, "another story ran first"
+        first = pickups(runner, a)
+        assert first, "A was not picked up"
+        assert all(first[0] < i for sid in others for i in pickups(runner, sid))
+        # suite wait: A's finished code is not coded again
+        assert code.count(a) == (1 if suite_wait else 2)
+        assert any(
+            d.get("to") == "ai_review" for _, k, d in events_of(runner, a) if k == "status"
+        )
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("path", ["coder_round_done", "suite wait"])
+def test_resumed_finished_code_goes_to_the_tests(tmp_path, monkeypatch, path):
+    code, verified, _ = fake_coder(
+        monkeypatch,
+        tmp_path,
+        first="run_tests" if path == "suite wait" else "ok",
+        verify_rcs=[],
+    )
+
+    async def scenario():
+        old, a = await wait_for_tests_then_stop(tmp_path, monkeypatch)
+        await die(old)
+        code.clear()
+        runner = second_runner(old, SlotGateway())
+        runner._mark_resumed_orphans()
+        await tick(runner)
+        assert code == []
+        assert verified == [a]
+        assert any(
+            d.get("to") == "ai_review" for _, k, d in events_of(runner, a) if k == "status"
+        )
+
+    asyncio.run(scenario())
+
+
+def _note(kind: str) -> tuple[str, dict]:
+    return "note", {"kind": kind, "feedback": False}
+
+
+def _move(old: str, new: str, **extra) -> tuple[str, dict]:
+    return "status", {"from": old, "to": new, **extra}
+
+
+@pytest.mark.parametrize(
+    ("committed", "history"),
+    [
+        (True, [_note("coder_suite_wait"), _note("coder_suite_result")]),
+        (False, [_note("coder_suite_wait")]),
+        # a reject or a provider requeue ends the stage
+        (
+            True,
+            [
+                _note("coder_suite_wait"),
+                _move("executing", "queued"),
+                _move("queued", "executing"),
+            ],
+        ),
+        (
+            True,
+            [
+                _note("coder_round_done"),
+                _move("executing", "queued"),
+                _move("queued", "executing"),
+            ],
+        ),
+    ],
+    ids=["after the result", "no change", "requeue in suite wait", "requeue after round"],
+)
+def test_resumed_story_reruns_the_coder(tmp_path, monkeypatch, committed, history):
+    code, _, _ = fake_coder(monkeypatch, tmp_path, first="ok", verify_rcs=[])
+
+    async def scenario():
+        old = make_runner(
+            tmp_path,
+            SlotGateway(),
+            story_poll_interval=60,
+            **coder_settings(tmp_path, verify_command="pytest -q"),
+        )
+        sid = add_story(
+            old, "A", StoryStatus.EXECUTING, spec=MINIMAL_SPEC, execution=StoryExecution.HEADLESS
+        )
+        make_worktree(old, sid, commit=committed)
+        with Session(old.engine) as db:
+            for kind, data in history:
+                record_event(db, sid, kind, data)
+            db.commit()
+        runner = second_runner(old, SlotGateway())
+        runner._mark_resumed_orphans()
+        await tick(runner)
+        assert code == [sid]
+
+    asyncio.run(scenario())
+
+
+def test_cap_put_back_keeps_the_verify_attempts(tmp_path):
+    runner = make_runner(tmp_path, SlotGateway())
+    sid = add_story(runner, "A", StoryStatus.EXECUTING, resumed_turn=utcnow())
+    with Session(runner.engine) as db:
+        record_event(db, sid, "verify", {"attempt": 2})
+        record_event(db, sid, *_move("executing", "queued", fallback_cap_wait=True))
+        record_event(db, sid, *_move("queued", "executing"))
+        db.commit()
+    assert runner._resumed_verify_attempts(sid) == 2
+
+
+@pytest.mark.parametrize("urgent", [False, True], ids=["slot order", "urgent first"])
+def test_resumed_stories_keep_the_test_slot_order(tmp_path, monkeypatch, urgent):
+    monkeypatch.setenv("FUBALA_DRAIN_SECONDS", "0.1")
+
+    async def scenario():
+        old = make_runner(tmp_path, SlotGateway())
+        first = add_story(old, "first", StoryStatus.EXECUTING)
+        second = add_story(
+            old,
+            "second",
+            StoryStatus.EXECUTING,
+            priority=StoryPriority.URGENT if urgent else StoryPriority.NORMAL,
+        )
+        with Session(old.engine) as db:
+            # updated_at says the reverse of the slot order
+            for sid, age in ((first, 1), (second, 100)):
+                db.get(Story, sid).updated_at = utcnow() - timedelta(seconds=age)
+            db.commit()
+        for i in range(old._test_pool.size):
+            assert old._test_pool.try_acquire(f"dummy{i}")
+        waits = [asyncio.create_task(old._test_pool.acquire(s)) for s in (first, second)]
+        await until(lambda: len(old._test_pool.waiting()) == 2)
+        old._running.update((first, second))
+        await old.drain(0.1)
+        for task in waits:
+            task.cancel()
+        await asyncio.gather(*waits, return_exceptions=True)
+
+        runner = second_runner(old, SlotGateway())
+        runner._mark_resumed_orphans()
+        want = [second, first] if urgent else [first, second]
+
+        pool = SlotPool("test", 1)
+        await pool.acquire("holder")
+        granted: list[str] = []
+
+        async def take(sid: str) -> None:
+            await pool.acquire(sid, **runner._slot_inputs(sid, with_landing=True))
+            granted.append(sid)
+            pool.release(sid)
+
+        takes = [asyncio.create_task(take(s)) for s in reversed(want)]
+        await until(lambda: len(pool.waiting()) == 2)
+        pool.release("holder")
+        await asyncio.gather(*takes)
+        assert granted == want
+
+        with Session(runner.engine) as db:
+            for sid in want:
+                db.get(Story, sid).status = StoryStatus.QUEUED
+            db.commit()
+        assert runner._aged_waiter_ahead(want[1]) == (want[0], True)
+        assert runner._aged_waiter_ahead(want[0]) == (None, True)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("status", [StoryStatus.HUMAN_REVIEW, StoryStatus.FAILED])
+def test_human_gate_and_failure_end_the_restart_turn(tmp_path, status):
+    runner = make_runner(tmp_path, SlotGateway())
+    sid = add_story(runner, "A", StoryStatus.EXECUTING, resumed_turn=utcnow())
+    with Session(runner.engine) as db:
+        db.get(Story, sid).status = status
+        db.commit()
+    with Session(runner.engine) as db:
+        assert db.get(Story, sid).resumed_turn is None

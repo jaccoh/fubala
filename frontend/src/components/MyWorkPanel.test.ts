@@ -91,6 +91,27 @@ describe("MyWorkView", () => {
     expect(html).toContain("/board?story=s9");
   });
 
+  it("shows a memory question with both quotes and dates", () => {
+    const rule = { kind: "owner_rule", story_id: null, source: "chat" };
+    const facts = [
+      { ...rule, id: "m-1", text: "Weekdays only", date: "2026-12-01", quote: "nooit vrijdag" },
+      { ...rule, id: "m-2", text: "Weekends too", date: "2026-12-02", quote: "weekend mag" },
+    ];
+    const html = render(resp("owner", [item({ kind: "memory_question", link: null, facts })]));
+    expect(html).toContain("Question");
+    for (const shown of ["nooit vrijdag", "weekend mag", "2026-12-01", "2026-12-02", "m-2"]) {
+      expect(html).toContain(shown);
+    }
+  });
+
+  it("links every story of a proposed lesson", () => {
+    const facts = [
+      { id: "m-1", kind: "lesson", text: "Stream", story_id: "s1", story_ids: ["s1", "s2", "s3"] },
+    ];
+    const html = render(resp("coordinator", [item({ kind: "memory_candidates", facts })]));
+    expect(html.match(/source story/g)).toHaveLength(3);
+  });
+
   it("shows Nothing waits for no items", () => {
     expect(render(resp("owner", []))).toContain("Nothing waits");
   });

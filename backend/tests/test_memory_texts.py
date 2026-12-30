@@ -1,14 +1,18 @@
 """Search over stories, specs, notes and briefs, on Postgres."""
 
+import itertools
+import json
 import threading
 import time
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from conftest import FakeGateway
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 from sqlmodel import Session
-from test_memory import BASE, _post, _search, _state, _tool
+from test_memory import BASE, _landing, _post, _search, _state, _tool
 
 from app import memory, memory_index
 from app.main import create_app
@@ -321,7 +325,7 @@ def test_body_coverage_beats_one_title_word(client):
     assert _found(client, FOUR_WORDS) == [("story", "s2"), ("story", "s1")]
 
 
-def test_checked_facts_lead_and_replaced_and_retired_facts_are_last(client):
+def test_relevance_leads_and_replaced_and_retired_facts_are_last(client):
     _add(client, _story("s1", "Zoo", description=FOUR_WORDS))
     _index(client)
     _candidate(client, "e1", "walrus pelican giraffe")
@@ -338,11 +342,102 @@ def test_checked_facts_lead_and_replaced_and_retired_facts_are_last(client):
     assert _state(client, retired, "retire").status_code == 200
     assert _state(client, doubtful, "doubt").status_code == 200
     found = [key for _, key in _found(client, FOUR_WORDS)]
-    candidate = found[3]
-    assert found[:3] == [new, doubtful, "s1"] and candidate not in (old, retired)
+    candidate = found[1]
+    assert (found[0], found[2:4]) == ("s1", [new, doubtful])
+    assert candidate not in (old, retired)
     assert set(found[4:]) == {old, retired}
     # they only fill places left over
     assert [key for _, key in _found(client, FOUR_WORDS, limit=4)] == found[:4]
+
+
+def _accepted(client, fact_text):
+    res = _post(client, fact_text, relation="addition")
+    assert res.status_code == 201, res.text
+    return res.json()["id"]
+
+
+def test_accepted_facts_with_one_common_word_do_not_lead(client):
+    _add(client, _story("s1", "Zoo", description=FOUR_WORDS))
+    _index(client)
+    _candidate(client, "e1", f"{FOUR_WORDS} enclosure")
+    for n in range(60):
+        _accepted(client, f"walrus remark {n}")
+    for limit in (10, 40):
+        first, second = _search(client, FOUR_WORDS, limit=limit)["hits"][:2]
+        assert {first["type"], second["type"]} == {"story", "fact"}
+        (candidate,) = [hit for hit in (first, second) if hit["type"] == "fact"]
+        assert candidate["label"] == "not yet checked"
+
+
+def test_accepted_comes_first_between_equal_matched_words(client):
+    _add(client, _story("s1", "Walrus pelican"))
+    _index(client)
+    _candidate(client, "e1", "a note that mentions the walrus and the pelican")
+    ((first, key), (second, fact_id)) = _found(client, "walrus pelican")
+    assert (first, key, second) == ("story", "s1", "fact")
+    assert _state(client, fact_id, "accept").status_code == 200
+    assert _found(client, "walrus pelican") == [("fact", fact_id), ("story", "s1")]
+
+
+def test_accepting_unrelated_facts_keeps_the_right_answer_in_place(client):
+    _add(client, _story("s1", "Zoo", description="walrus pelican"))
+    _index(client)
+    for n in range(3):
+        _accepted(client, f"walrus remark {n}")
+
+    def place():
+        return _found(client, "walrus pelican giraffe", limit=40).index(("story", "s1"))
+
+    before = place()
+    for n in range(3, 23):
+        _accepted(client, f"walrus remark {n}")
+    assert place() == before == 0
+
+
+def test_checked_facts_take_at_most_half_when_texts_match(client):
+    _add(client, *[_story(f"s{n}", f"Walrus {n}") for n in range(6)])
+    _index(client)
+    for n in range(8):
+        _accepted(client, f"walrus pelican remark {n}")
+    for limit, facts in ((10, 5), (9, 5)):
+        found = [kind for kind, _ in _found(client, "walrus pelican", limit=limit)]
+        assert found == ["fact"] * facts + ["story"] * (limit - facts)
+
+
+RANKING = Path(__file__).resolve().parent / "fixtures" / "memory_ranking.json"
+
+
+def test_synthetic_ranking_set(client, monkeypatch):
+    # equal ts_rank falls back to the id: number the facts in the order of creation
+    numbers = itertools.count()
+    ids = SimpleNamespace(token_hex=lambda _: f"{next(numbers):012x}")
+    monkeypatch.setattr(memory, "secrets", ids)
+    data = json.loads(RANKING.read_text(encoding="utf-8"))
+    questions = data["questions"]
+    assert len(questions) >= 12 and len(data["facts"]) >= 30
+    # the unrelated facts come first, so they win every full tie between facts
+    for fact_text in data["facts"]:
+        _accepted(client, fact_text)
+    right = []
+    for n, question in enumerate(questions):
+        if question["as"] == "story":
+            _add(client, _story(f"s{n}", question["title"], description=question["text"]))
+            right.append(f"s{n}")
+        elif question["as"] == "candidate":
+            _candidate(client, f"q{n}", question["text"])
+            right.append(f"m-{next(numbers) - 1:012x}")
+        else:
+            right.append(_accepted(client, question["text"]))
+    _index(client)
+    places = []
+    for question, key in zip(questions, right, strict=True):
+        hits = _search(client, question["nl"], question["en"], limit=40)["hits"]
+        found = [hit["id"] for hit in hits]
+        places.append(found.index(key) + 1 if key in found else None)
+    first = sum(place == 1 for place in places)
+    first_five = sum(place is not None and place <= 5 for place in places)
+    print(f"memory ranking: first {first}, first five {first_five}, places {places}")
+    assert (first, first_five) == (13, 14), places
 
 
 def test_landed_candidate_gives_way_to_its_story(client):
@@ -438,3 +533,55 @@ FROM generate_series(1, 1500) n
     assert len(hits) == 10
     assert min(times) < 1, times
     assert memory.STATEMENT_TIMEOUT_MS == 2000
+
+
+def test_a_landed_story_appears_once_with_the_higher_hit(client):
+    _add(client, _story("s1", "Zoo", description="walrus"), _story("s2", "Other"))
+    _add(client, StoryNote(story_id="s1", body="walrus"))
+    _index(client)
+    # the fact matches more words than the story's texts
+    _landing(client, "Landed: walrus pelican", story_id="s1", day=1, state="doubtful")
+    newest = _landing(client, "Landed: walrus", story_id="s1", day=2)
+    assert _found(client, "walrus pelican", limit=5) == [("fact", newest)]
+    # the story matches more words than the fact: the text is kept, with the state
+    _add(client, _story("s3", "Ferry", description="ferry harbour tide"))
+    _index(client)
+    fact_id = _landing(client, "Landed: ferry", story_id="s3")
+    assert _state(client, fact_id, "doubt").status_code == 200
+    (hit,) = _search(client, "ferry harbour tide", limit=5)["hits"]
+    assert (hit["type"], hit["id"], hit["fact_id"]) == ("story", "s3", fact_id)
+    assert (hit["fact_state"], hit["doubt_reason"]) == ("doubtful", "because")
+    out = _tool(client.app, "search_memory", {"phrasings": ["ferry harbour tide"]})
+    assert f"(fact {fact_id} [doubtful])" in out and "doubtful: because" in out
+
+
+@pytest.mark.parametrize("higher", ["fact", "text"])
+def test_checked_facts_do_not_push_a_landed_story_out(client, higher):
+    for topic in ("harbour", "invoice", "kettle", "lantern", "meadow", "quartz"):
+        res = _post(client, f"walrus pelican {topic} {topic}s only")
+        assert res.status_code == 201, res.text
+    weak, strong = "walrus", "walrus pelican " * 5
+    _add(client, _story("s1", "Zoo", description=weak if higher == "fact" else strong))
+    _index(client)
+    fact_id = _landing(client, f"Landed: {strong if higher == 'fact' else weak}", story_id="s1")
+    found = _found(client, "walrus pelican", limit=5)
+    story = ("fact", fact_id) if higher == "fact" else ("story", "s1")
+    assert len(found) == 5 and story in found
+    assert len({("fact", fact_id), ("story", "s1")} & set(found)) == 1
+
+
+def test_a_landing_does_not_take_a_checked_facts_place(client):
+    res = _post(client, "walrus pelican decision")
+    assert res.status_code == 201, res.text
+    for n in range(3):
+        _landing(client, "Landed: walrus pelican", story_id=f"gone{n}")
+    found = _found(client, "walrus pelican", limit=2, sources="facts")
+    assert found[0] == ("fact", res.json()["id"])
+
+
+def test_a_landing_with_more_matched_words_leads_a_decision(client):
+    res = _post(client, "walrus decision")
+    assert res.status_code == 201, res.text
+    landing = _landing(client, "Landed: walrus pelican", story_id="gone")
+    found = _found(client, "walrus pelican", sources="facts")
+    assert found == [("fact", landing), ("fact", res.json()["id"])]

@@ -1,0 +1,131 @@
+{
+  "facts": [
+    "The greenhouse heating is checked every week before the night shift",
+    "New volunteers get a login on their first day",
+    "The price list is printed on yellow paper",
+    "An error in the till is written down in the shop log",
+    "The weekly report goes to the board on Friday",
+    "Customers can pick up an order at the side door",
+    "The backup of the camera footage is kept for a week",
+    "The label printer stands next to the seed shelf",
+    "A member pays the yearly fee at the desk",
+    "The newsletter email is written by the youth group",
+    "Stock of potting soil is counted on the first Monday",
+    "The export of the bird count is a paper form",
+    "The order of the parade floats is drawn by lot",
+    "The front page of the flyer shows the old water tower",
+    "The red button in the barn stops the cider press",
+    "A loan of garden tools lasts at most ten days",
+    "Reservations for the meeting room go through the porter",
+    "The invoice of the beekeeper is paid in cash",
+    "The list of allergies hangs in the kitchen",
+    "The time of the autumn market is set in August",
+    "Every new hive gets a number painted on the lid",
+    "The customer toilet is cleaned twice a day",
+    "A report about a broken fence goes to the site manager",
+    "The page with opening hours is on the gate",
+    "The email address of the chair is on the notice board",
+    "Lost keys are reported to the porter the same day",
+    "The stock of jam jars is kept in the cellar",
+    "A price change needs two signatures",
+    "The week of the harvest festival has no lessons",
+    "De bestelling van compost komt altijd op dinsdag",
+    "De lijst met vrijwilligers hangt bij de koffieautomaat",
+    "Een fout in het rooster meld je bij de beheerder",
+    "De knop van de poort zit links naast de brievenbus",
+    "Elke klant krijgt bij de kassa een stempelkaart",
+    "De printer in het kantoor gebruikt alleen gerecycled papier",
+    "Het rapport over de waterstand verschijnt elke maand"
+  ],
+  "questions": [
+    {
+      "nl": "Waarom mist de export van facturen de btw kolom?",
+      "en": "Why does the invoice export miss the VAT column?",
+      "as": "story",
+      "title": "Invoice export drops the VAT column",
+      "text": "The column was left out of the file"
+    },
+    {
+      "nl": "Hoe lang blijft een reservering voor een zaadpakket geldig?",
+      "en": "How long does a seed packet reservation stay valid?",
+      "as": "candidate",
+      "text": "A seed packet reservation stays valid for three weeks"
+    },
+    {
+      "nl": "Wie mag de prijs van een plant in de kassa aanpassen?",
+      "en": "Who may change the price of a plant in the till?",
+      "as": "accepted",
+      "text": "Only the shop lead may change a plant price in the till"
+    },
+    {
+      "nl": "Waarom krijgen leden de herinnering per email dubbel?",
+      "en": "Why do members get the reminder email twice?",
+      "as": "story",
+      "title": "Reminder email is sent twice to members",
+      "text": "Two jobs picked up the same reminder"
+    },
+    {
+      "nl": "Wat doet de scanner als een etiket beschadigd is?",
+      "en": "What does the scanner do when a label is damaged?",
+      "as": "candidate",
+      "text": "With a damaged label the scanner asks for the number by hand"
+    },
+    {
+      "nl": "Wanneer draait de backup van de ledenadministratie?",
+      "en": "When does the backup of the member records run?",
+      "as": "accepted",
+      "text": "The backup of the member records runs at three at night"
+    },
+    {
+      "nl": "Waarom is de pagina met de voorraad zo traag?",
+      "en": "Why is the stock page so slow?",
+      "as": "story",
+      "title": "Speed up the stock page",
+      "text": "Every row asked the database again"
+    },
+    {
+      "nl": "Welke taal gebruikt het rapport voor de gemeente?",
+      "en": "Which language does the report for the council use?",
+      "as": "candidate",
+      "text": "The council report is written in Dutch"
+    },
+    {
+      "nl": "Hoe wordt een bestelling geannuleerd?",
+      "en": "How is an order cancelled?",
+      "as": "story",
+      "title": "Cancel an order from the overview",
+      "text": "A cancelled order returns its plants to the shelf"
+    },
+    {
+      "nl": "Wat is de maximale lening van gereedschap voor een nieuw lid?",
+      "en": "What is the longest tool loan for a new member?",
+      "as": "accepted",
+      "text": "A new member has a tool loan of at most four days"
+    },
+    {
+      "nl": "Waarom geeft het inloggen een fout na de zomertijd?",
+      "en": "Why does login give an error after daylight saving?",
+      "as": "candidate",
+      "text": "Login fails after daylight saving because the server clock stays behind"
+    },
+    {
+      "nl": "Waar staat de knop om de lijst te printen?",
+      "en": "Where is the button to print the list?",
+      "as": "story",
+      "title": "Print button for the picking list",
+      "text": "The button sits above the table"
+    },
+    {
+      "nl": "Sturen we klanten een sms?",
+      "en": "Do we send customers a text message?",
+      "as": "accepted",
+      "text": "We never send customers a text message, only email"
+    },
+    {
+      "nl": "Week?",
+      "en": "Week?",
+      "as": "accepted",
+      "text": "A planting week starts on Wednesday"
+    }
+  ]
+}

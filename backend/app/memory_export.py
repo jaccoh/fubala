@@ -3,11 +3,12 @@
 from datetime import UTC, datetime
 
 from fastapi import HTTPException
-from sqlalchemy import or_, select, text
+from sqlalchemy import and_, or_, select, text
 from sqlalchemy.engine import Connection, Engine
 
 from . import memory, memory_pack
 from .memory_models import memory_facts, memory_log
+from .models import EpicProject
 
 LINE_CHARS = 4000  # one fact line of the download
 FACTS_CHARS = 200_000  # the facts part of one download
@@ -55,7 +56,8 @@ def _source(doc: dict) -> str:
 
 
 def _fact_line(f: dict) -> str:
-    parts = [f"- {f['id']} [{f['state']}] {f['scope']}: {f['text']}"]
+    scope = memory_pack._epic_label(f) if "epic" in f else f["scope"]
+    parts = [f"- {f['id']} [{f['state']}] {scope}: {f['text']}"]
     if f.get("why"):
         parts.append(f"why: {f['why']}")
     parts += [f"source: {_source(f)}", f"confirmed {f['confirmed_at'][:10]}"]
@@ -114,7 +116,7 @@ def export(
     `coordinator_set` are the open-end inputs of the start pack."""
     time = stamp(at)
     flat = memory_pack._flat
-    scope = f"general, project {flat(project[1])} ({project[0]})"
+    scope = f"general, project {flat(project[1])} ({project[0]}) and its epics"
     narrow = f'project="{project[0]}"'
     if epic:
         scope += f", epic {flat(epic[1])} ({epic[0]})"
@@ -142,7 +144,9 @@ def export(
                 raise
             pack = e.detail
         blocks.append(pack)
-    facts = memory_pack._select(conn, project[0], epic[0] if epic else None)
+    epic_id = epic[0] if epic else None
+    facts = memory_pack._select(conn, project[0], epic_id)
+    facts += memory_pack._epic_facts(conn, project[0], epic_id)
     blocks.append(_facts_part(facts, offset, narrow))
     return "\n\n".join(blocks) + "\n"
 
@@ -193,6 +197,8 @@ def changes(
         scopes = [f.scope == "general"]
         if project_id:
             scopes.append(f.project_id == project_id)
+            linked = select(EpicProject.epic_id).where(EpicProject.project_id == project_id)
+            scopes.append(and_(f.scope == "epic", f.epic_id.in_(linked)))
         if epic_id:
             scopes.append(f.epic_id == epic_id)
         query = query.where(or_(*scopes))

@@ -18,9 +18,13 @@ MESSAGE = "Memory needs Postgres; this Fubala runs on SQLite."
         ("GET", "/facts/m-000000000000", None),
         ("POST", "/facts/m-000000000000/state", {}),
         ("POST", "/search", {"phrasings": ["anything"]}),
+        ("POST", "/contradictions/c-000000000000", {}),
         ("GET", "/pack", None),
         ("GET", "/export", None),
         ("GET", "/changes", None),
+        ("POST", "/migrate-brief", {}),
+        ("GET", "/owner-rules", None),
+        ("POST", "/owner-rules/accept", {}),
     ],
 )
 def test_memory_routes_answer_501(client, method, path, body):
@@ -37,6 +41,8 @@ def test_no_memory_tables(client):
         "memory_texts",
         "memory_captures",
         "memory_uses",
+        "memory_contradictions",
+        "memory_budgets",
     }
     assert not tables & set(names)
     assert not tables & set(SQLModel.metadata.tables)
@@ -50,4 +56,4 @@ def test_no_memory_sweep(client):
     while runner.tick_liveness()[0] == first:
         assert time.monotonic() < deadline, "the scheduler never ticked"
         time.sleep(0.05)
-    assert not {"memory", "memory_capture"} & set(runner._sweeps_inflight)
+    assert not {"memory", "memory_capture", "memory_repeats"} & set(runner._sweeps_inflight)

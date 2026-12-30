@@ -2123,6 +2123,8 @@ def test_unrecognized_model_hold_seconds_non_positive_falls_back_to_default(monk
 
 def test_unrecognized_model_not_in_provider_list_fails(client, tmp_path):
     runner = client.app.state.story_runner
+    # race: the live scheduler launches the executing story and fails it first
+    client.portal.call(runner.stop)
     model = "claude-max/claude-nope-9"
     sid = _executing_max_story(client, tmp_path, model=model)
     assert runner._handle_unrecognized_model(sid, model, "boom") is False

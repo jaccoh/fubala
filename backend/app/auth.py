@@ -199,6 +199,25 @@ def require_human_token(action: str, hint: str):
     return _require(frozenset({"human"}), action, hint)
 
 
+# ASGI scope key the in-process MCP client sets to the outer caller's identity.
+# A scope key, not a header: a REST client can forge a header.
+ACTOR_SCOPE_KEY = "fubala_actor"
+
+
+def actor_fields(request: Request | None) -> dict[str, str]:
+    """Who decides, for the record only (never for authorisation): the role,
+    and the human token's label."""
+    forwarded = getattr(request, "scope", {}).get(ACTOR_SCOPE_KEY)
+    if forwarded:
+        return dict(forwarded)
+    out = {"actor_role": caller_role(request)}
+    if out["actor_role"] == "human" and (
+        label := getattr(request.state, "caller_name", None)
+    ):
+        out["actor_label"] = label
+    return out
+
+
 def with_actor_role(data: dict[str, Any], request: Request | None) -> dict[str, Any]:
     """A StoryEvent payload with the caller's role added."""
     return {**data, "actor_role": caller_role(request)}

@@ -35,6 +35,35 @@ import type {
 
 const BASE = "/api/v1";
 
+const LIGHT_NULLS = {
+  project_id: null,
+  epic_id: null,
+  promote_of_epic: null,
+  schedule_id: null,
+  filed_by: null,
+  model: null,
+  skill: null,
+  claimed_by: null,
+  claimed_at: null,
+  base_ref: null,
+  slot_state: null,
+  running_tools: [],
+  queue_position: null,
+  waiting_behind: null,
+  live_state: null,
+  merged_state: null,
+  merged_sha: null,
+  merged_branch: null,
+  discard_reason: null,
+  no_code_reason: null,
+  ai_verdict: null,
+  fail_kind: null,
+  error: null,
+  land_wait: null,
+  wait_until: null,
+  wait_reason: null,
+};
+
 /** /api/v1/health payload. The endpoint answers 200 whenever the process
  * serves; `scheduler_stalled` true means the story scheduler's heartbeat
  * went stale (server-side bound: ~2 min): HTTP answers, but nothing is
@@ -137,7 +166,12 @@ export const api = {
 
   // ---- stories -------------------------------------------------------
 
-  listStories: () => req<Story[]>("/stories"),
+  /** The light list: no long texts. The server leaves null fields out; they
+   * are filled back in so a row never differs from a full one by `undefined`. */
+  listStories: async () => {
+    const rows = await req<Story[]>("/stories?view=light");
+    return rows.map((row): Story => ({ ...LIGHT_NULLS, ...row }));
+  },
   myWork: (name: string) =>
     req<MyWorkResponse>(`/my_work?as=${encodeURIComponent(name)}`),
   createStory: (body: {

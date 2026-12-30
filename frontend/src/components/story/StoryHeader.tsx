@@ -1,17 +1,26 @@
 import { MergedBadge } from "@/components/MergedBadge";
-import type { Project, Story } from "@/types";
+import type { Project, Story, StoryDetail } from "@/types";
 
 /** Panel header: title plus the mono metadata line and the ✕ close button. */
 export function StoryHeader({
   live,
+  detail,
   projects,
   onClose,
 }: {
   live: Story;
+  /** Fetched detail, only when it refers to this very story. */
+  detail?: StoryDetail | null;
   projects: Project[];
   onClose: () => void;
 }) {
   const project = projects.find((p) => p.id === live.project_id);
+  const approval = detail?.decisions?.filter((d) => d.decision === "approve").at(-1)?.text;
+  // until the detail is loaded only the name is known, not the role
+  const approved =
+    approval ??
+    (live.approved_by &&
+      `approved by ${live.approved_by}${detail ? " (role not recorded)" : ""}`);
   return (
     <header className="flex shrink-0 items-start justify-between gap-3 border-b border-zinc-800/70 px-5 py-4">
       <div className="min-w-0">
@@ -23,7 +32,7 @@ export function StoryHeader({
           {live.execution === "headless" && " · headless (Claude Code CLI)"}
           {project && ` · ▣ ${project.name}`}
           {live.spec_version > 0 && ` · spec v${live.spec_version}`}
-          {live.approved_by && ` · approved by ${live.approved_by}`}
+          {approved && ` · ${approved}`}
         </p>
         <MergedBadge story={live} />
       </div>

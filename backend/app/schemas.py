@@ -374,6 +374,48 @@ class StoryUpdate(BaseModel):
     _change_type_must_be_known = field_validator("change_type")(_check_change_type)
 
 
+class StoryLightOut(BaseModel):
+    """One row of GET /stories?view=light: no long texts. Null fields and an
+    empty `running_tools` are left out of the response."""
+
+    id: str
+    title: str
+    status: str
+    kind: str
+    project_id: str | None
+    epic_id: str | None
+    promote_of_epic: str | None
+    depends_on: list[str]
+    schedule_id: str | None
+    filed_by: str | None
+    created_by: str
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
+    model: str | None
+    skill: str | None
+    priority: str
+    execution: str
+    claimed_by: str | None
+    claimed_at: UtcDatetime | None
+    base_ref: str | None
+    slot_state: str | None
+    running_tools: list[dict] = []
+    queue_position: int | None = None
+    waiting_behind: int | None = None
+    live_state: str | None
+    merged_state: str | None
+    merged_sha: str | None
+    merged_branch: str | None
+    discard_reason: str | None
+    no_code_reason: str | None
+    ai_verdict: str | None
+    fail_kind: str | None
+    error: str | None
+    land_wait: str | None
+    wait_until: str | None
+    wait_reason: str | None
+
+
 class StoryOut(BaseModel):
     id: str
     title: str
@@ -680,7 +722,25 @@ class EvidenceOut(BaseModel):
     summary: str | None = None
 
 
+class GateDecisionOut(BaseModel):
+    """One gate decision; `actor_role` is null on an event from before roles
+    were recorded."""
+
+    event_id: int
+    at: str
+    decision: str
+    gate: str
+    by: str | None
+    actor_role: str | None
+    actor_label: str | None
+    reason: str | None
+    override_verify: bool
+    review_skipped: bool
+    text: str
+
+
 class StoryDetailOut(StoryOut):
+    decisions: list[GateDecisionOut] = []
     discards: list[DiscardOut] = []
     events: list[StoryEventOut] = []
     notes: list[StoryNoteOut] = []
@@ -761,6 +821,7 @@ class StoryCompactOut(BaseModel):
     ai_review_truncated: bool = False
     coder_note: str | None = None
     discards: list[DiscardOut] = []
+    decisions: list[GateDecisionOut] = []
     diffstat: list[StoryCompactDiffstat] = []
     events: list[StoryCompactEvent] = []
     tasks: list[StoryTaskOut] = []

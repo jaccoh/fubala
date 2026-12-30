@@ -80,7 +80,8 @@ export function StoryBody({
         </div>
       )}
 
-      {EDITABLE_STATUSES.includes(live.status) && (
+      {/* a bare list row has no refs or gates: editing it would overwrite them */}
+      {detail && EDITABLE_STATUSES.includes(live.status) && (
         <StoryForm
           live={live}
           epics={epics}

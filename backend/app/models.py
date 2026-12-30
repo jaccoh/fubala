@@ -234,6 +234,11 @@ class Story(SQLModel, table=True):
         description="Since when the story could be picked up without having started; "
         "the start wait limit counts from here",
     )
+    resumed_turn: datetime | None = Field(
+        default=None,
+        description="Turn of a story that was in flight at a restart; it goes before "
+        "stories that have not started",
+    )
     priority: str = Field(
         default=StoryPriority.NORMAL,
         sa_column_kwargs={"server_default": StoryPriority.NORMAL},
@@ -1182,8 +1187,8 @@ def _clear_fail_kind(mapper, connection, story: Story) -> None:
 
 @event.listens_for(Story, "before_update")
 def _clear_startable_since(mapper, connection, story: Story) -> None:
-    """The start clock survives only the statuses of a pickup: park, unqueue,
-    fail and the human gates drop it."""
+    """The start clock and the restart turn survive only the statuses of a
+    pickup: park, unqueue, fail and the human gates drop them."""
     if (
         story.status
         not in (
@@ -1195,6 +1200,7 @@ def _clear_startable_since(mapper, connection, story: Story) -> None:
         and sa_inspect(story).attrs.status.history.has_changes()
     ):
         story.startable_since = None
+        story.resumed_turn = None
 
 
 @event.listens_for(Story, "before_update")

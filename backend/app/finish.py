@@ -208,6 +208,13 @@ class _Ctx:
 
 def _context(db: Session, story: Story) -> _Ctx:
     """Where the story lands. PullRequestError when the forge token is unreadable."""
+    ctx = _load_context(db, story)
+    _resolve_target(ctx)
+    return ctx
+
+
+def _load_context(db: Session, story: Story) -> _Ctx:
+    """The database part of `_context`; the target may stay empty."""
     from .forge import forge_for
 
     project = db.get(Project, story.project_id) if story.project_id else None
@@ -227,18 +234,23 @@ def _context(db: Session, story: Story) -> _Ctx:
             token = forge_errors.read_token(project.pr_token_file)
             env = forge_for(project).push_env(project.pr_api_base or "", token) or None
     target = story_target_branch(db, story)
-    if not target:
+    if not target and push:
+        target = project.pr_base_branch
+    return _Ctx(story.id, root, repo, env, push, target, story.base_ref)
+
+
+def _resolve_target(ctx: _Ctx) -> None:
+    """The git part of `_context`: fill an empty target."""
+    if not ctx.target:
         try:
-            if push:
-                target = project.pr_base_branch
-            else:
-                target = workspaces.current_branch(root)
-            target = target or workspaces.remote_default_branch(root, repo, env)
+            target = "" if ctx.push else workspaces.current_branch(ctx.root)
+            ctx.target = target or workspaces.remote_default_branch(
+                ctx.root, ctx.repo, ctx.env
+            )
         except workspaces.WorkspaceError as e:
             raise workspaces.RemoteError(str(e)) from e
-    if not target:
+    if not ctx.target:
         raise workspaces.RemoteError("cannot tell the target branch")
-    return _Ctx(story.id, root, repo, env, push, target, story.base_ref)
 
 
 def _notes(db: Session, story_id: str) -> list[dict]:
@@ -823,17 +835,36 @@ def store_audit_proof(db: Session, story_id: str, proof: Proof) -> bool:
 def unlanded_work(db: Session, story: Story) -> str | None:
     """Why the story may not be closed as "no code"; None when nothing would
     be left behind."""
+    return unlanded(story.id, no_code_context(db, story))
+
+
+def no_code_context(db: Session, story: Story) -> _Ctx | str:
+    """What `unlanded` needs, readable after the session closes; a string is
+    why it cannot be loaded."""
+    try:
+        ctx = _load_context(db, story)
+    except (workspaces.WorkspaceError, forge_errors.PullRequestError) as e:
+        return f"the remote cannot be read: {e}"
+    if ctx.repo is not None:
+        db.expunge(ctx.repo)
+    return ctx
+
+
+def unlanded(story_id: str, ctx: _Ctx | str) -> str | None:
+    """`unlanded_work` without a session: git only."""
     from .headless import _safe
     from .runner import data_dir_for_artifacts
 
-    lost = data_dir_for_artifacts() / "headless" / _safe(story.id)
+    lost = data_dir_for_artifacts() / "headless" / _safe(story_id)
     if any(lost.glob("*-lost-work.patch")):
         return "a lost-work patch exists"
+    if isinstance(ctx, str):
+        return ctx
     try:
-        ctx = _context(db, story)
-        if workspaces.worktree_dirty(ctx.root, story.id):
+        _resolve_target(ctx)
+        if workspaces.worktree_dirty(ctx.root, story_id):
             return "the worktree has uncommitted changes"
-        branch = f"fubala/{story.id}"
+        branch = f"fubala/{story_id}"
         refs = [f"refs/heads/{branch}"]
         if workspaces.has_origin(ctx.root):
             remote = _fetch(ctx, branch)
@@ -851,11 +882,11 @@ def unlanded_work(db: Session, story: Story) -> str | None:
             if not workspaces.resolve_sha(ctx.root, target):
                 return f"the target branch {name} is missing"
         heads = [workspaces.resolve_sha(ctx.root, ref) for ref in refs]
-        wt = workspaces.worktree_path(ctx.root, story.id)
+        wt = workspaces.worktree_path(ctx.root, story_id)
         if wt.exists():
             heads.append(workspaces.worktree_head(wt))
         heads = [head for head in heads if head]
-        if story.base_ref and not heads:
+        if ctx.base_ref and not heads:
             return "the story branch is missing"
         for head in heads:
             if workspaces.is_ancestor(ctx.root, head, target):

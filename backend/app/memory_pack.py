@@ -12,10 +12,10 @@ from fastapi import HTTPException
 from sqlalchemy import and_, or_, select, text
 from sqlalchemy.engine import Connection
 
-from . import memory
+from . import memory, memory_contradictions
 from .brief import approx_tokens
 from .memory_models import memory_facts
-from .models import Story, StoryStatus
+from .models import Epic, EpicProject, Story, StoryStatus
 
 # (kind, heading, share of the budget), in the order of the pack
 SECTIONS = (
@@ -30,6 +30,8 @@ DEFAULT_BUDGETS = {"coordinator": 8000, "spec_writer": 1500, "coder": 1500, "rev
 MAX_BUDGET = 100_000
 SHORT_TITLE_CHARS = 50
 NAME_CHARS = 60
+EPIC_TITLE_CHARS = 30
+EPIC_LEFT_SHARE = 0.10  # of the budget, for the `Left out` lines of other epics
 MAX_PROJECTS = 20
 MAX_STORY_WORDS = 300
 MAX_SEARCH_LIMIT = 50  # the most search_memory accepts
@@ -80,13 +82,86 @@ def _select(conn: Connection, project_id: str | None, epic_id: str | None) -> li
         scopes.append(and_(c.scope == "project", c.project_id == project_id))
     if epic_id:
         scopes.append(and_(c.scope == "epic", c.epic_id == epic_id))
-    query = select(*(col for col in c if col.name != "tsv")).where(
+    columns = [col for col in c if col.name != "tsv"]
+    query = select(*columns, memory.IS_LANDING.label("landing")).where(
         c.state.in_(("current", "doubtful")), or_(*scopes)
     )
+    partners = memory_contradictions.partners(conn)
     return [
-        {**memory.present(row), "created_at": row["created_at"]}
+        {
+            **memory.present(row),
+            "created_at": row["created_at"],
+            "landing": row["landing"],
+            "contradicts": partners.get(row["id"], []),
+        }
         for row in conn.execute(query).mappings()
     ]
+
+
+def _epic_facts(conn: Connection, project_id: str | None, epic_id: str | None) -> list[dict]:
+    """Live facts of the epics linked to the project, except the epic `epic_id`;
+    each with its `epic`."""
+    if not project_id:
+        return []
+    c = memory_facts.c
+    query = (
+        select(
+            *(col for col in c if col.name != "tsv"),
+            Epic.title.label("epic_title"),
+            Epic.status.label("epic_status"),
+            Epic.state.label("epic_state"),
+        )
+        .join(Epic, Epic.id == c.epic_id)
+        .join(EpicProject, EpicProject.epic_id == c.epic_id)
+        .where(
+            c.scope == "epic",
+            c.state.in_(("current", "doubtful")),
+            EpicProject.project_id == project_id,
+        )
+    )
+    if epic_id:
+        query = query.where(c.epic_id != epic_id)
+    partners = memory_contradictions.partners(conn)
+    return [
+        {
+            **memory.present(row),
+            "created_at": row["created_at"],
+            "contradicts": partners.get(row["id"], []),
+            "epic": {
+                "id": row["epic_id"],
+                "title": row["epic_title"],
+                "status": row["epic_status"],
+                "state": row["epic_state"],
+            },
+        }
+        for row in conn.execute(query).mappings()
+    ]
+
+
+def _epic_label(f: dict) -> str:
+    return f"epic {f['epic']['id'][:8]} {_flat(f['epic']['title'])[:EPIC_TITLE_CHARS]}"
+
+
+def _labelled(line: str, f: dict) -> str:
+    """`line` with the epic of `f` behind its fact id."""
+    return line.replace(f"{f['id']} ", f"{f['id']} [{_epic_label(f)}] ", 1)
+
+
+def _by_epic(facts: list[dict]) -> list[list[dict]]:
+    """Ranked facts per epic: active epics first, then by the newest fact."""
+    groups: dict[str, list[dict]] = {}
+    for f in facts:
+        groups.setdefault(f["epic"]["id"], []).append(f)
+
+    def key(group: list[dict]):
+        epic = group[0]["epic"]
+        return (
+            not (epic["status"] == "open" and epic["state"] == "active"),
+            -max(f["created_at"] for f in group).timestamp(),
+            epic["id"],
+        )
+
+    return sorted(groups.values(), key=key)
 
 
 def _scores(conn: Connection, facts: list[dict], story_text: str) -> dict[str, float]:
@@ -123,6 +198,10 @@ def _shortened(f: dict) -> str:
     return " (shortened by a model)" if f.get("shortened_by") else ""
 
 
+def _contradicts(f: dict) -> str:
+    return f" Contradicts {', '.join(f['contradicts'])}." if f["contradicts"] else ""
+
+
 def _full(f: dict) -> str:
     source = f["source"]
     said = " ".join(_flat(source[k]) for k in ("type", "id") if source.get(k))
@@ -139,14 +218,14 @@ def _full(f: dict) -> str:
         line += f' Quote: "{_flat(source.get("quote") or "")}"'
     if f["state"] == "doubtful":
         line += f" Doubtful: {_flat(f.get('doubt_reason') or '')}"
-    return line
+    return line + _contradicts(f)
 
 
 def _short(f: dict) -> str:
     line = f"- {f['id']} {_flat(f['text'])[:SHORT_TITLE_CHARS]}{_shortened(f)}"
     if f["state"] == "doubtful":
         line += f" Doubtful: {_flat(f.get('doubt_reason') or '')[:SHORT_TITLE_CHARS]}"
-    return line
+    return line + _contradicts(f)
 
 
 def _days(now: datetime, since: datetime) -> int:
@@ -186,8 +265,10 @@ def _board_ends(items: list[dict], now: datetime) -> list[tuple[str, str]]:
     ]
 
 
-def _undone_decisions(conn: Connection, facts: list[dict], now: datetime) -> list[tuple[str, str]]:
-    """Group 3: current decisions whose stories are not all done, as (full, short)."""
+def _undone_decisions(
+    conn: Connection, facts: list[dict], now: datetime
+) -> list[tuple[str, str, dict]]:
+    """Group 3: current decisions whose stories are not all done, as (full, short, fact)."""
     decisions = [f for f in facts if f["kind"] == "decision" and f["state"] == "current"]
     parts = {
         f["id"]: [p for p in re.split(r"[,\s]+", f.get("carried_by") or "") if p]
@@ -223,7 +304,7 @@ def _undone_decisions(conn: Connection, facts: list[dict], now: datetime) -> lis
             start = f"- Decided, not carried out: {f['id']} "
             body = _flat(f["text"])
             full = f"{start}{body} ({reason}, open {_days(now, f['created_at'])}d)"
-            lines.append((full, start + body[:SHORT_TITLE_CHARS]))
+            lines.append((full, start + body[:SHORT_TITLE_CHARS], f))
     return lines
 
 
@@ -261,6 +342,45 @@ def _left_out(
     return lines or ["- nothing"]
 
 
+def _open_point(f: dict, now: datetime) -> tuple[str, str]:
+    age = f" (open {_days(now, f['created_at'])}d)"
+    return _full(f) + age, _short(f) + age
+
+
+def _oldest(facts: list[dict]) -> list[dict]:
+    points = (f for f in facts if f["kind"] == "open_point")
+    return sorted(points, key=lambda f: (f["created_at"], f["id"]))
+
+
+def _more_epics(facts: int, epics: int, project_id: str) -> str:
+    return f'- {facts} facts of {epics} more epics: export_memory(project="{project_id}")'
+
+
+def _epic_left_out(
+    epics: list[list[dict]], full: set[str], project_id: str | None, room: int
+) -> list[str]:
+    """One line per epic with facts not in `full`, within `room` characters; the
+    epics after that are counted in one closing line."""
+    missing = [[f for f in group if f["id"] not in full] for group in epics]
+    missing = [group for group in missing if group]
+    lines = []
+    for index, group in enumerate(missing):
+        found = {f["kind"] for f in group}
+        kinds = json.dumps([kind for kind, _, _ in SECTIONS if kind in found])
+        line = (
+            f"- {_epic_label(group[0])}: {len(group)} not in full: "
+            f'search_memory(phrasings=["<your words>"], epic="{group[0]["epic"]["id"]}", '
+            f'kinds={kinds}, sources="facts", limit={min(len(group), MAX_SEARCH_LIMIT)})'
+        )
+        if len(line) + 1 > room:
+            rest = missing[index:]
+            lines.append(_more_epics(sum(map(len, rest)), len(rest), project_id))
+            break
+        room -= len(line) + 1
+        lines.append(line)
+    return lines
+
+
 def build(
     conn: Connection,
     *,
@@ -283,11 +403,25 @@ def build(
     selected = _select(conn, project_id, epic_id)
     if not coordinator:
         selected = [f for f in selected if f["kind"] != "open_point"]
-    facts = _rank(conn, selected, story_text)
+    # landings only fill what the other facts leave, so they are built apart
+    landings = sorted(
+        (f for f in selected if f["landing"]),
+        key=lambda f: (
+            f["state"] == "doubtful",
+            -datetime.fromisoformat(f["source"]["at"]).timestamp(),
+            f["id"],
+        ),
+    )
+    facts = _rank(conn, [f for f in selected if not f["landing"]], story_text)
+    others = _epic_facts(conn, project_id, epic_id) if coordinator else []
+    epics = _by_epic(_rank(conn, others, story_text))
     at = datetime.now(UTC)
     board = []  # groups 1 to 3 of the open ends
     if coordinator:
-        board = _board_ends(items, at) + _undone_decisions(conn, facts, at)
+        undone = _undone_decisions(conn, facts, at)
+        board = _board_ends(items, at) + [(full, short) for full, short, _ in undone]
+        # the named epic first; the ranking holds within each group
+        facts.sort(key=lambda f: f["scope"] != "epic")
 
     title = _flat(project[1])[:NAME_CHARS] if project else "general"
     if epic:
@@ -300,7 +434,7 @@ def build(
         ]
         if len(projects) > MAX_PROJECTS:
             preamble.append(f"and {len(projects) - MAX_PROJECTS} more: list_projects")
-    if not facts and not board:
+    if not (facts or others or board or landings):
         preamble.append("nothing recorded yet")
 
     def assemble(used: int, of: int, sections: dict, left: list[str]) -> str:
@@ -327,13 +461,24 @@ def build(
     open_ends = [(full, short, None) for full, short in board]
     if coordinator and project and not coordinator_set:
         open_ends.insert(0, (NO_COORDINATOR, NO_COORDINATOR, None))
-    for f in sorted(
-        (f for f in facts if f["kind"] == "open_point"),
-        key=lambda f: (f["created_at"], f["id"]),
-    ):
-        age = f" (open {_days(at, f['created_at'])}d)"
-        open_ends.append((_full(f) + age, _short(f) + age, f))
+    # stable: oldest first within the named epic and within the rest
+    for f in sorted(_oldest(facts), key=lambda f: f["scope"] != "epic"):
+        open_ends.append((*_open_point(f, at), f))
     entries["open_point"] = open_ends
+
+    # (full line, fact) of the other epics: optional, so without a short form
+    extra = {
+        kind: [(_labelled(_full(f), f), f) for group in epics for f in group if f["kind"] == kind]
+        for kind, _, _ in SECTIONS
+    }
+    undone = _undone_decisions(conn, others, at)
+    extra["open_point"] = []
+    for group in epics:
+        ids = {f["id"] for f in group}
+        extra["open_point"] += [(_labelled(full, f), f) for full, _, f in undone if f["id"] in ids]
+        extra["open_point"] += [
+            (_labelled(_open_point(f, at)[0], f), f) for f in _oldest(group)
+        ]
 
     shorts = {
         kind: [short for _, short, _ in found if short]
@@ -341,15 +486,20 @@ def build(
         if found
     }
     # the smallest pack: widest numbers, every heading, everything left out
-    floor = assemble(
-        MAX_BUDGET, MAX_BUDGET, shorts, _left_out(facts, project_id, epic_id, len(board))
-    )
+    smallest = _left_out(facts, project_id, epic_id, len(board))
+    if others:  # of the other epics only the closing line is mandatory
+        smallest = [line for line in smallest if line != "- nothing"]
+        smallest.append(_more_epics(len(others), len(epics), project_id))
+    floor = assemble(MAX_BUDGET, MAX_BUDGET, shorts, smallest)
     if budget < approx_tokens(floor):
         raise HTTPException(422, f"budget too small: minimum {approx_tokens(floor)} tokens")
 
     # what each section has left for full entries; text without room in its own
     # share is paid from the last section upwards
-    allow, debt = {}, len(floor)
+    epic_room = 0  # for the `Left out` lines of the other epics
+    if others:
+        epic_room = min(int(EPIC_LEFT_SHARE * budget * 4), budget * 4 - len(floor))
+    allow, debt = {}, len(floor) + epic_room
     for kind, _, share in SECTIONS:
         mandatory = sum(len(line) + 1 for line in shorts.get(kind, []))
         room = int(share * budget * 4) - mandatory
@@ -362,6 +512,10 @@ def build(
 
     shown: dict[str, list[str]] = {}
     left, board_left, carry = [], 0, 0
+    spare = []  # `carry` after each section
+    full_ids = set()
+    ends_cut = False  # an open end fell back to its short form
+    room = 0  # what the facts leave of their own section's allowance
     for kind, _, _ in SECTIONS:
         carry += allow[kind]
         lines = []
@@ -371,6 +525,8 @@ def build(
             if not short_only and cost <= carry:
                 carry -= cost
                 lines.append(line)
+                if f:
+                    full_ids.add(f["id"])
                 continue
             short_only = kind == "open_point"
             if f:
@@ -381,8 +537,50 @@ def build(
                 lines.append(short)
         if lines:
             shown[kind] = lines
+        if kind == "fact":
+            room = allow[kind] - sum(len(line) + 1 for line in lines)
+        spare.append(carry)
+        ends_cut = ends_cut or short_only
+
+    # second pass: other epics take only what the base entries left, here and below
+    spent = 0
+    for index, (kind, heading, _) in enumerate(SECTIONS):
+        if kind == "open_point" and ends_cut:
+            continue
+        for line, f in extra[kind]:
+            cost = len(line) + 1
+            if kind not in shorts and kind not in shown:
+                cost += len(f"\n\n## {heading}")  # no base entry reserved the heading
+            if cost <= min(spare[index:]) - spent:
+                spent += cost
+                shown.setdefault(kind, []).append(line)
+                full_ids.add(f["id"])
+            elif kind == "open_point":
+                break  # the open ends keep their order
 
     left_lines = _left_out(left, project_id, epic_id, board_left)
+    epic_lines = _epic_left_out(epics, full_ids, project_id, epic_room)
+    if epic_lines:
+        left_lines = [line for line in left_lines if line != "- nothing"] + epic_lines
+
+    def fits(sections: dict, left: list[str]) -> bool:
+        return len(assemble(budget, budget, sections, left)) <= 4 * budget
+
+    added: list[str] = []
+    for f in landings:
+        line = _full(f)
+        more = {**shown, "fact": [*shown.get("fact", []), *added, line]}
+        if len(line) + 1 > room or not fits(more, left_lines):
+            break
+        room -= len(line) + 1
+        added.append(line)
+    if added:
+        shown["fact"] = [*shown.get("fact", []), *added]
+    if rest := len(landings) - len(added):
+        counted = [x for x in left_lines if x != "- nothing"]
+        counted.append(f"- landings: {rest} not shown: search_memory")
+        if fits(shown, counted):
+            left_lines = counted
     used = 0
     while True:
         pack = assemble(used, budget, shown, left_lines)
@@ -407,7 +605,7 @@ def _block_line(f: dict) -> str:
     line += _shortened(f)
     if f["state"] == "doubtful":
         line += f" Doubtful: {_flat(f.get('doubt_reason') or '')[:BLOCK_WHY_CHARS]}"
-    return line
+    return line + _contradicts(f)
 
 
 def prompt_block(
@@ -420,8 +618,10 @@ def prompt_block(
     cited: set[str],
 ) -> tuple[str, list[str], list[str]]:
     """The memory block of one story stage: (block or "", ids given, ids of
-    owner rules that did not fit)."""
-    facts = _select(conn, project_id, epic_id)
+    owner rules that did not fit). A landing is in it only when cited."""
+    facts = [
+        f for f in _select(conn, project_id, epic_id) if not f["landing"] or f["id"] in cited
+    ]
     scores = _scores(conn, facts, story_text)
 
     def group(f: dict) -> int | None:

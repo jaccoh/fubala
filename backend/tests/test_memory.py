@@ -2,23 +2,25 @@
 
 import json
 import logging
+import re
+import secrets
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import anyio
 import pytest
 from conftest import FakeGateway
 from fastapi.testclient import TestClient
 from mcp.client import Client
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select, text, update
 from sqlmodel import Session, SQLModel
 
 from app import memory, memory_export, memory_pack
 from app.brief import approx_tokens
 from app.main import create_app
 from app.mcp_tools import build_mcp_server
-from app.memory_models import memory_facts
+from app.memory_models import memory_captures, memory_facts
 from app.models import (
     Epic,
     EpicProject,
@@ -107,6 +109,7 @@ def test_memory_tables_are_not_in_sqlmodel_metadata(client):
         "memory_captures",
         "memory_uses",
         "memory_runs",
+        "memory_contradictions",
     }
     assert not tables & set(SQLModel.metadata.tables)
 
@@ -927,6 +930,197 @@ def test_export_without_room_for_the_pack(client, monkeypatch):
     assert _line(markdown, fact_id)
 
 
+def _epic(client, eid, *projects, **fields):
+    with Session(client.app.state.engine) as db:
+        db.add(Epic(id=eid, **{"title": f"title {eid}", **fields}))
+        db.add_all(EpicProject(epic_id=eid, project_id=p) for p in projects or ("pa",))
+        db.commit()
+
+
+def _in_epic(client, eid, fact_text, **fields):
+    return _add(client, fact_text, scope="epic", epic=eid, **fields)
+
+
+def _section(pack, heading):
+    if f"## {heading}\n" not in pack:
+        return []
+    return pack.split(f"## {heading}\n")[1].split("\n\n")[0].splitlines()
+
+
+def _timeless(pack):
+    return pack.split("\n", 1)[1]
+
+
+def test_pack_takes_the_facts_of_the_projects_epics(client):
+    _epic(client, "epic-one-long-id", title="A\n## very long title of the first epic")
+    _epic(client, "epic-two", "pa", "pb")
+    lesson = _in_epic(client, "epic-one-long-id", "A lesson", kind="lesson")
+    rule = _in_epic(client, "epic-two", RULE, kind="owner_rule")
+
+    pack = _pack(client, project="alpha")
+    assert "nothing recorded yet" not in pack
+    assert _line(pack, lesson).startswith(
+        f"- {lesson} [epic epic-one A ## very long title of the fi] A lesson (source: "
+    )
+    assert _line(pack, rule).startswith(f"- {rule} [epic epic-two title epic-two] {RULE}")
+    assert f'Quote: "{SOURCE["quote"]}"' in _line(pack, rule)
+    assert pack.endswith("## Left out\n- nothing")
+    assert rule in _pack(client, project="beta")
+    assert lesson not in _pack(client, project="beta")
+    assert rule not in _pack(client)
+
+
+@pytest.mark.parametrize("named", [None, "mine"])
+def test_other_roles_and_prompts_ignore_other_epics(client, named):
+    _epic(client, "mine")
+    _epic(client, "other")
+    _add(client, "General lesson about exports", kind="lesson")
+    _in_epic(client, "mine", "Named lesson about exports", kind="lesson")
+    params = {"project": "alpha", **({"epic": named} if named else {})}
+
+    def read():
+        with client.app.state.engine.connect() as conn:
+            block = memory_pack.prompt_block(
+                conn,
+                role="coder",
+                project_id="pa",
+                epic_id=named,
+                story_text="exports",
+                cited=set(),
+            )
+        packs = [
+            _timeless(_pack(client, role=role, **params))
+            for role in ("spec_writer", "coder", "reviewer")
+        ]
+        return block, packs
+
+    before = read()
+    for kind, _, _ in memory_pack.SECTIONS:
+        _in_epic(client, "other", f"Other {kind} about exports", kind=kind, tags=["pinned"])
+    assert read() == before
+
+
+def test_pack_other_epics_over_budget(client):
+    _epic(client, "epic-act", state="active")
+    _epic(client, "epic-old", state="planned")
+    active = [_in_epic(client, "epic-act", f"a {n:02} " + "word " * 60) for n in range(20)]
+    idle = [_in_epic(client, "epic-old", f"i {n:02} " + "word " * 60) for n in range(20)]
+
+    pack = _pack(client, project="alpha", budget=1500)
+    shown = [i for i in active + idle if i in pack]
+    assert 0 < len(shown) < len(active) and set(shown) <= set(active)
+    left = pack.split("## Left out\n")[1].splitlines()
+    assert left == [
+        f"- epic {eid} title {eid}: {count} not in full: "
+        f'search_memory(phrasings=["<your words>"], epic="{eid}", kinds=["decision"], '
+        f'sources="facts", limit={count})'
+        for eid, count in (("epic-act", 20 - len(shown)), ("epic-old", 20))
+    ]
+
+
+def test_pack_orders_other_epics_by_their_newest_fact(client):
+    _epic(client, "ea", status="done")
+    _epic(client, "eb", state="planned")
+    first = _in_epic(client, "ea", "First", kind="lesson")
+    second = _in_epic(client, "eb", "Second", kind="lesson")
+    _aged(client, first, 1)
+    _aged(client, second, 2)
+    pack = _pack(client, project="alpha")
+    assert pack.index(first) < pack.index(second)
+    _aged(client, first, 3)
+    pack = _pack(client, project="alpha")
+    assert pack.index(second) < pack.index(first)
+
+
+def test_pack_many_epics_keep_the_minimum_small(client):
+    for n in range(60):
+        eid = f"e{n:02}"
+        _epic(client, eid)
+        _in_epic(client, eid, f"rule {n} " + "word " * 20, kind="owner_rule")
+        _in_epic(client, eid, f"point {n} " + "word " * 20, kind="open_point")
+    pack = _pack(client, project="alpha", budget=2000)
+    assert ' more epics: export_memory(project="pa")' in pack.splitlines()[-1]
+    res = client.get(f"{BASE}/pack", params={"project": "alpha", "budget": 1})
+    minimum = int(res.json()["detail"].split("minimum ")[1].split()[0])
+    assert minimum < 100
+    pack = _pack(client, project="alpha", budget=minimum)
+    assert pack.endswith('- 120 facts of 60 more epics: export_memory(project="pa")')
+
+
+def test_pack_named_epic_first_and_base_before_other_epics(client):
+    _epic(client, "mine")
+    _epic(client, "other", state="active")
+    ids = {}
+    for kind, _, _ in memory_pack.SECTIONS:
+        ids[kind] = [
+            _add(client, f"general {kind}", kind=kind),
+            _add(client, f"project {kind}", kind=kind, scope="project", project="alpha"),
+            _in_epic(client, "mine", f"named {kind}", kind=kind),
+            _in_epic(client, "other", f"other {kind}", kind=kind),
+        ]
+        _aged(client, ids[kind][0], 9)
+
+    pack = _pack(client, project="alpha", epic="mine")
+    for kind, heading, _ in memory_pack.SECTIONS:
+        general, project, named, other = ids[kind]
+        lines = _section(pack, heading)
+        assert [x.split()[1] for x in lines][0] == named
+        assert lines[-1].startswith(f"- {other} [epic other title other] ")
+        assert {x.split()[1] for x in lines[1:-1]} == {general, project}
+
+
+def test_pack_full_base_leaves_no_room_for_other_epics(client):
+    _epic(client, "other")
+    for kind, _, _ in memory_pack.SECTIONS:
+        for n in range(20):
+            _add(client, f"{kind} {n} " + "word " * 60, kind=kind)
+    others = [
+        _in_epic(client, "other", f"other {kind} " + "word " * 75, kind=kind)
+        for kind, _, _ in memory_pack.SECTIONS
+    ]
+    pack = _pack(client, project="alpha", budget=1500)
+    assert not any(i in pack for i in others)
+    assert "- epic other title other: 5 not in full: " in pack
+
+
+def test_pack_open_ends_of_other_epics(client):
+    _epic(client, "other")
+    decided = _in_epic(client, "other", "Move exports to a queue", tags=["needs-action"])
+    point = _in_epic(client, "other", "A point", kind="open_point")
+    lines = _open_ends(_pack(client, project="alpha"))
+    assert lines[0] == (
+        f"- Decided, not carried out: {decided} [epic other title other] "
+        "Move exports to a queue (no story yet, open 0d)"
+    )
+    assert lines[1].startswith(f"- {point} [epic other title other] A point (source: ")
+    assert lines[1].endswith("(open 0d)") and len(lines) == 2
+
+
+def test_changes_and_export_take_the_projects_epics(client, monkeypatch):
+    _epic(client, "mine")
+    _epic(client, "theirs", "pb")
+    since = _changes(client, "2026-01-01")["time"]
+    lesson = _in_epic(client, "mine", "Accepted lesson", kind="lesson", by="agent")
+    _state(client, lesson, "accept")
+    general = _add(client, "General")
+    hidden = _in_epic(client, "theirs", "Not ours", kind="lesson")
+
+    assert set(_by_id(_changes(client, since, project="alpha"))) == {lesson, general}
+    markdown = _export(client)
+    assert "(pa) and its epics." in markdown
+    facts = markdown.split("\n# All facts\n")[1]
+    assert "[current] epic mine title mine: Accepted lesson" in _line(facts, lesson)
+    assert hidden not in markdown and hidden not in _pack(client, project="alpha")
+
+    monkeypatch.setattr(memory_export, "FACTS_CHARS", 1)
+    seen, offset = [], 0
+    while offset is not None:
+        part = _export(client, offset=offset).split("\n# All facts\n")[1]
+        seen += [x.split()[1] for x in part.splitlines() if x.startswith("- m-")]
+        offset = len(seen) if "\nCut: " in part else None
+    assert sorted(seen) == sorted([lesson, general])
+
+
 def test_export_and_changes_refusals(client):
     for params, detail in (
         ({"project": "zz-secret-value"}, "Unknown or ambiguous project"),
@@ -1091,3 +1285,83 @@ def test_download_and_changes_over_mcp(client):
     out = _tool(client.app, "memory_changes", {"since": since})
     assert f"retired {fact_id} [retired]" in out and "by Kim" in out and "next since: " in out
     assert "422" in _tool(client.app, "export_memory", {"project": "nope"})
+
+
+# ---- landings ---------------------------------------------------------------
+
+
+def _landing(client, fact_text, story_id="s1", day=1, state="current", pid="pa") -> str:
+    """A fact the capture ledger calls a landing, as the sweep stores it."""
+    at = (datetime(2026, 1, 1, tzinfo=UTC) + timedelta(days=day)).isoformat()
+    doc = {
+        "text": fact_text,
+        "words": "",
+        "why": "landed",
+        "source": {"type": "story", "id": story_id, "by": "fubala", "at": at},
+        "valid_from": at[:10],
+    }
+    fact = {"kind": "fact", "scope": "project", "project_id": pid, "epic_id": None, "doc": doc}
+    key = f"story_event:{secrets.token_hex(8)}"
+    with memory.transaction(client.app.state.engine) as conn:
+        assert memory.capture(conn, key, "landed", fact=fact, role="system")
+        fact_id = conn.scalar(
+            select(memory_captures.c.fact_id).where(memory_captures.c.event_key == key)
+        )
+        if state != "current":
+            conn.execute(
+                update(memory_facts).where(memory_facts.c.id == fact_id).values(state=state)
+            )
+    return fact_id
+
+
+@pytest.mark.parametrize("budget", [1500, 8000])
+def test_landings_push_nothing_out_of_the_pack(client, budget):
+    for n in range(6):
+        for kind in ("owner_rule", "open_point", "decision", "lesson", "fact"):
+            _add(client, f"{kind} number {n} " + "word " * 20, kind=kind, project="pa",
+                 scope="project")
+
+    def lines(pack):
+        return [x for x in pack.splitlines() if x.startswith("- m-")]
+
+    without = lines(_pack(client, project="pa", budget=budget))
+    ids = [_landing(client, f"Landed: story {n}", day=n % 300) for n in range(200)]
+    ids += [_landing(client, f"Landed: late {n}", day=300 + n) for n in range(300)]
+    pack = _pack(client, project="pa", budget=budget)
+    shown = [x.split()[1] for x in lines(pack) if x.split()[1] in ids]
+    assert [x for x in lines(pack) if x.split()[1] not in ids] == without
+    assert shown == ids[::-1][: len(shown)]
+    if budget == 8000:
+        assert shown and f"- landings: {500 - len(shown)} not shown" in pack
+
+
+def test_only_landings_are_not_nothing_and_raise_no_minimum(client):
+    def minimum():
+        res = client.get(f"{BASE}/pack", params={"project": "pa", "budget": 1})
+        return int(re.search(r"minimum (\d+) tokens", res.text)[1])
+
+    before = minimum()
+    fact_id = _landing(client, "Landed: Order export")
+    assert minimum() <= before
+    pack = _pack(client, project="pa")
+    assert _line(pack, fact_id) and "nothing recorded yet" not in pack
+
+
+def test_prompt_block_holds_a_landing_only_when_cited(client):
+    _add(client, "Order export streams the rows", project="pa", scope="project")
+
+    def block(cited=()):
+        with memory.transaction(client.app.state.engine) as conn:
+            return memory_pack.prompt_block(
+                conn,
+                role="coder",
+                project_id="pa",
+                epic_id=None,
+                story_text="order export rows",
+                cited=set(cited),
+            )
+
+    before = block()
+    fact_id = _landing(client, "Landed: Order export rows")
+    assert block() == before
+    assert fact_id in block([fact_id])[1]

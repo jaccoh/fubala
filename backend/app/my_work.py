@@ -15,7 +15,7 @@ from datetime import UTC, datetime, time, timedelta
 from sqlalchemy import select as sa_select
 from sqlmodel import Session, col, select
 
-from . import finish, memory_batch
+from . import finish, memory_batch, memory_contradictions
 from . import refs as story_refs
 from .coordinator_lines import coordinator_lines
 from .live import newest_build, project_repos
@@ -57,6 +57,7 @@ KIND_RANK = {
     "train": 3,
     "intake": 4,
     "owner_wait": 5,
+    "memory_question": 5,
     "coordinator_task": 6,
     "returning": 7,
     "ready_to_queue": 8,
@@ -69,6 +70,7 @@ KIND_RANK = {
     "live_decision": 15,
     "doubtful_facts": 16,
     "memory_candidates": 16,
+    "memory_contradiction": 16,
 }
 DOUBTFUL_DETAIL_MAX = 20
 OVERDUE_IDLE_DAYS = 7
@@ -779,10 +781,18 @@ def _doubtful_fact_items(
         .where(c.state.in_(("current", "doubtful")))
         .order_by(c.updated_at, c.id)
     )
+    partners = memory_contradictions.partners(db.connection())
+
+    def only_contradicted(f) -> bool:
+        causes = f.doc.get("doubt_causes") or []
+        mine = all(c.startswith(memory_contradictions.CAUSE) for c in causes)
+        return bool(causes) and mine and f.id in partners
+
     facts = [
         f
         for f in db.connection().execute(query)
-        if f.state == "doubtful" or (f.kind == "owner_rule" and f.doc.get("source_note"))
+        if (f.state == "doubtful" and not only_contradicted(f))
+        or (f.kind == "owner_rule" and f.doc.get("source_note"))
     ]
     if not facts:
         return []
@@ -836,7 +846,10 @@ def _memory_items(
         # a savepoint: a failed query must not spoil the rest of the session
         with db.begin_nested():
             facts = memory_batch.for_coordinator(db.connection(), model_set)
+            partners = memory_contradictions.partners(db.connection())
             links = db.exec(select(EpicProject)).all()
+        facts = [f for f in facts if f["id"] not in partners]
+        facts.sort(key=lambda f: "proposed_for" not in f["doc"])  # proposals first
         project_of = {s.id: s.project_id for s in stories}
         groups: dict[str | None, list[dict]] = {}
         for fact in facts:
@@ -854,6 +867,8 @@ def _memory_items(
                 "story_id": story_id,
                 "created_at": fact["created_at"],
             }
+            if "proposed_for" in fact["doc"]:
+                row["story_ids"] = fact["doc"]["proposed_for"]
             for project_id in projects:
                 groups.setdefault(project_id, []).append(row)
         items = []
@@ -870,13 +885,83 @@ def _memory_items(
                 title=f"Memory candidates waiting for acceptance: {len(rows)}",
                 link=None,
             )
-            item["facts"] = [
-                {k: row[k] for k in ("id", "kind", "text", "story_id")} for row in rows[:20]
-            ]
+            keys = ("id", "kind", "text", "story_id", "story_ids")
+            item["facts"] = [{k: row[k] for k in keys if k in row} for row in rows[:20]]
             items.append(item)
         return items
     except Exception:  # noqa: BLE001 - my_work never breaks on the memory
         log.exception("memory candidates left out of my_work")
+        return []
+
+
+def _contradiction_fact(fact: dict) -> dict:
+    source = fact["doc"].get("source") or {}
+    said = " ".join(str(source[k]) for k in ("type", "id") if source.get(k))
+    row = {
+        "id": fact["id"],
+        "kind": fact["kind"],
+        "text": fact["doc"]["text"],
+        "story_id": source.get("id") if source.get("type") == "story" else None,
+        "source": said,
+        "date": source.get("date"),
+    }
+    if fact["kind"] == "owner_rule":
+        row["quote"] = source.get("quote")
+    return row
+
+
+def _contradiction_items(
+    db: Session,
+    projects: list[Project],
+    my_projects: set[str],
+    is_owner: bool,
+    is_coord: bool,
+    build_item,
+) -> list[dict]:
+    """One item per unsettled pair: `open` ones for the coordinator, `owner`
+    ones as a question to the owner and the coordinator."""
+    engine = db.get_bind()
+    if engine.dialect.name != "postgresql":
+        return []
+    try:
+        with db.begin_nested():
+            pairs = memory_contradictions.unsettled(db.connection())
+            ids = [i for p in pairs for i in (p["first_id"], p["second_id"])]
+            c = memory_facts.c
+            query = sa_select(c.id, c.scope, c.project_id, c.epic_id, c.kind, c.doc)
+            rows = db.connection().execute(query.where(c.id.in_(ids))).mappings()
+            facts = {row["id"]: dict(row) for row in rows}
+            links = db.exec(select(EpicProject)).all()
+        sees_general = any(p.enabled and p.id in my_projects for p in projects)
+        items = []
+        for pair in pairs:
+            found = [facts[pair["first_id"]], facts[pair["second_id"]]]
+            of_pair = [f["project_id"] for f in found if f["scope"] == "project"]
+            of_pair += [x.project_id for f in found for x in links if x.epic_id == f["epic_id"]]
+            mine = [p for p in of_pair if p in my_projects]
+            coordinates = is_coord and bool(mine or (not of_pair and sees_general))
+            question = pair["state"] == "owner"
+            if not (coordinates or (question and is_owner)):
+                continue
+            cid = pair["id"]
+            item = build_item(
+                "memory_question" if question else "memory_contradiction",
+                pair["created_at"],
+                f"Which holds? Answer with your words (settle_contradiction {cid})"
+                if question
+                else f"Replace, retire, keep both or ask the owner (settle_contradiction {cid})",
+                story_id=None,
+                epic_id=None,
+                project_id=(mine or of_pair or [None])[0],
+                title=f"Memory contradiction {cid}",
+                link=None,
+            )
+            item["contradiction_id"] = cid
+            item["facts"] = [_contradiction_fact(f) for f in found]
+            items.append(item)
+        return items
+    except Exception:  # noqa: BLE001 - my_work never breaks on the memory
+        log.exception("memory contradictions left out of my_work")
         return []
 
 
@@ -1168,6 +1253,9 @@ def build_my_work(db: Session, as_name: str, now: datetime) -> dict:
 
     if is_coord:
         items.extend(_memory_items(db, stories, my_projects, build_item))
+    items.extend(
+        _contradiction_items(db, projects, my_projects, is_owner, is_coord, build_item)
+    )
 
     task_ids = {s.id for s in stories if s.kind == StoryKind.TASK}
     items = [
@@ -1186,6 +1274,8 @@ def build_my_work(db: Session, as_name: str, now: datetime) -> dict:
             if it["kind"] == "not_live"
             else (it["kind"], it["project_id"])
             if it["kind"] in ("doubtful_facts", "memory_candidates")
+            else (it["kind"], it["contradiction_id"])
+            if "contradiction_id" in it
             else (it["kind"], it["story_id"] or it["epic_id"] or it["batch_id"])
         )
         if key not in seen:

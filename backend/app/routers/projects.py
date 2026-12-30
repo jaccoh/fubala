@@ -17,8 +17,23 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, col, select
 
 from .. import brief as brief_module
-from .. import finish, live, mirrors, post_merge, review_cadence, review_methods, review_trigger
-from ..auth import caller_role, require_human, require_human_or_coordinator, with_actor_role
+from .. import (
+    finish,
+    gate_decisions,
+    live,
+    mirrors,
+    post_merge,
+    review_cadence,
+    review_methods,
+    review_trigger,
+)
+from ..auth import (
+    actor_fields,
+    caller_role,
+    require_human,
+    require_human_or_coordinator,
+    with_actor_role,
+)
 from ..db import session_scope
 from ..events import bus
 from ..guardrails import redact_secrets
@@ -1588,7 +1603,7 @@ def force_merge_train_batch(
 
     return _train_op(
         request, project_id, train_module.force_merge_batch,
-        batch_id, payload.by, payload.reason,
+        batch_id, payload.by, payload.reason, actor_fields(request),
     )
 
 
@@ -1766,12 +1781,54 @@ def _digest_story(s: Story) -> dict:
     }
 
 
+def _digest_decisions(db: Session, by_id: dict[str, Story]) -> dict:
+    """The gate decisions of the last 7 days, newest first, with their counts."""
+    since = utcnow().replace(tzinfo=None) - timedelta(days=7)
+    recent = select(StoryEvent.story_id).where(
+        col(StoryEvent.story_id).in_(list(by_id)),
+        col(StoryEvent.kind).in_(gate_decisions.SOURCE_KINDS),
+        StoryEvent.created_at > since,
+    )
+    # a story's earlier events too: they say whether an event predates roles
+    events: dict[str, list[StoryEvent]] = {}
+    for ev in db.exec(
+        select(StoryEvent)
+        .where(
+            col(StoryEvent.story_id).in_(recent),
+            col(StoryEvent.kind).in_(gate_decisions.SOURCE_KINDS),
+        )
+        .order_by(StoryEvent.id)
+    ):
+        events.setdefault(ev.story_id, []).append(ev)
+    cutoff = as_utc_iso(since)
+    rows = sorted(
+        (
+            {"story_id": sid, "title": by_id[sid].title, **d}
+            for sid, story_events in events.items()
+            for d in gate_decisions.decisions(story_events)
+            if datetime.fromisoformat(d["at"]) > datetime.fromisoformat(cutoff)
+        ),
+        key=lambda r: r["event_id"],
+        reverse=True,
+    )
+    roles = dict.fromkeys(("human", "agent", "auto", "legacy", "not_recorded"), 0)
+    for row in rows:
+        roles[row["actor_role"] or "not_recorded"] += 1
+    return {
+        "since": cutoff,
+        "roles": roles,
+        "overrides": sum(r["override_verify"] for r in rows),
+        "review_skipped": sum(r["review_skipped"] for r in rows),
+        "decisions": rows,
+    }
+
+
 @router.get("/{project_id}/digest")
 def get_project_digest(
     project_id: str, request: Request, since: str | None = None
 ) -> dict:
     """Stories added and tier moves since `since` (default: 24 h), plus every
-    proposed story."""
+    proposed story and the gate decisions of the last 7 days."""
     if since is None:
         since_dt = utcnow().replace(tzinfo=None) - timedelta(hours=24)
     else:
@@ -1881,6 +1938,7 @@ def get_project_digest(
                 for v in SCOPE_VERDICTS
             },
             "proposals": [_digest_story(s) for s in proposals],
+            "gate_decisions": _digest_decisions(db, by_id),
         }
 
 

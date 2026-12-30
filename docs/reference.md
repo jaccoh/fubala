@@ -44,7 +44,8 @@ Interactive docs: http://localhost:8000/docs
 | POST | `/stories/{id}/supersede` | operator close of a **failed or human_review** story as `superseded` (work made irrelevant); gate stories get worktree/branch torn down and an open PR commented + closed best-effort; running stories (in_progress, ai_review, executing, landing) are refused with 409 — cancel first |
 | POST | `/stories/{id}/confirm-landed` | close a **land-failed** story whose work is on the target branch. Body: `merge_sha`, `by`, `note`. 409 unless the story is `human_review` with an error starting `land failed:`; 403 when the project has a coordinator and `by` is not that coordinator (case-insensitive; a project without a coordinator accepts any `by`); 409 when the project has no root or the story has no approved-files note; 409 when `merge_sha` is not an ancestor of `origin/<target>` or its diff shares no file with the approved files; 409 naming both shas when the approved commit (`approved_sha`) is not on the target and `merge_sha` is not a squash of it. On success the story goes to `done`, `error` and `land_state` are cleared and a `confirm_landed` note is recorded |
 | POST | `/stories/{id}/close-no-code` | close a code story in `human_review` as "no code" (MCP `close_no_code`). Body: `by`, `reason`. Humans and the project's coordinator only. 422 on an empty reason. 409 when the worktree has uncommitted changes, a lost-work patch exists, the remote cannot be read, `base_ref` is set but the branch is missing, or merging the branch into `origin/<target>` would change its tree. Result: `done`, `merged=false`, the reason stored |
-| GET | `/stories/events` | SSE: live `story`, `story_log` and `story_progress` events for the board |
+| GET | `/stories?view=light` | the light list the board loads (MCP `list_stories light=true`): identity, run and state fields only, no long texts, null fields left out, `error` cut to 300 characters. Takes the same filters; without `view` the list is unchanged, an unknown `view` gives 422 |
+| GET | `/stories/events` | SSE: live `story`, `story_log` and `story_progress` events for the board. `story` events carry no `description`, `acceptance`, `spec`, `spec_history`, `verify_result`, `ai_review` or `coder_note`, and `error` is cut to 300 characters |
 | GET | `/status/capacity` | always 200. `quota`: `name` plus `used`/`hard` for `limits.memory`, `requests.memory` and `pods`; `pods_by_status`: live worker pods per story status (`unknown` when the story is not found). A failed kube read shows as the string `"unreadable: <status>"`. `idle_waits` (p50/p95 per wait kind plus `idle_pod_hours`, and a nested `cold_start`) comes from the notes of the last 7 days and is left out when there are no measurements |
 | GET | `/providers` | provider rows with models, cost tiers, key status |
 | GET | `/providers/presets` | the add-provider type dropdown |
@@ -56,11 +57,15 @@ Interactive docs: http://localhost:8000/docs
 | POST | `/memory/facts` | record a fact (MCP `remember_fact`): `by`, `kind`, `scope`, `text`, `source.type`; 201 created, 200 renewed, 409 similar facts |
 | GET | `/memory/facts/{id}` | the fact plus its history, oldest first (MCP `get_fact`) |
 | POST | `/memory/facts/{id}/state` | `action`, `by`, `reason`; `quote` and `date` for an owner_rule (MCP `set_fact_state`) |
-| POST | `/memory/search` | 1 to 6 phrasings plus filters; checked facts, then candidates with stories, specs, notes and briefs (MCP `search_memory`) |
+| POST | `/memory/contradictions/{id}` | answer a contradiction: `action` (replace, retire, keep_both, ask_owner), `loser`, `by`, `reason`; `quote` and `date` for the owner's words (MCP `settle_contradiction`) |
+| POST | `/memory/search` | 1 to 6 phrasings plus filters; facts, stories, specs, notes and briefs in one relevance order (MCP `search_memory`) |
 | GET | `/memory/pack` | start pack within a token budget: `project`, `epic`, `story`, `role`, `budget`; returns `pack`, `tokens`, `budget` (MCP `get_start_pack`) |
 | GET | `/memory/export` | the memory as a Markdown file: `project` (required), `epic`, `offset` (MCP `export_memory`) |
 | GET | `/memory/changes` | what changed since a time: `since` (required), `project`, `epic`, `offset` (MCP `memory_changes`) |
 | GET | `/memory/batch` | the daily batch: model, state, tokens per week, cap, candidates waiting, last 20 runs (MCP `memory_batch`) |
+| POST | `/memory/migrate-brief` | the current brief as candidates: `project`, `by`, `mode` (preview or apply), `extra_tokens`; human or project coordinator (MCP `migrate_brief`) |
+| GET | `/memory/owner-rules` | the migrated owner rules that wait for the owner: `project`; returns `markdown`, `list_id`, `counts` (MCP `list_owner_rules`) |
+| POST | `/memory/owner-rules/accept` | accept that list: `project`, `by`, `list_id`, `quote`, `date`, `exceptions`, `also_accept`; human or project coordinator (MCP `accept_owner_rules`) |
 
 ### Memory
 
@@ -93,7 +98,10 @@ memory route answers 501 `Memory needs Postgres; this Fubala runs on SQLite.`
   of another kind answers 409; repeat with `relation` `same` (renew the most
   similar), `addition` (store a new fact) or `replaces:<id>` (the old fact
   becomes `replaced by <new id>`). Agents may replace only candidates; an
-  owner_rule is replaced only by an owner_rule.
+  owner_rule is replaced only by an owner_rule. `contradicts:<id>` stores the
+  fact without a 409 and opens a contradiction with that live fact of the same
+  scope, or with one side general (else 422; a fact cannot contradict itself).
+  Equal text renews the existing fact and opens the pair on it.
 - **Sources in Fubala.** `source.type` `story` or `epic` with the id (at least
   8 hex characters; an ambiguous prefix is not judged), or `setting` with the
   setting key as `id` and its `value` (MCP `source_value`). The key must be an
@@ -107,8 +115,12 @@ memory route answers 501 `Memory needs Postgres; this Fubala runs on SQLite.`
   `This reverts commit <sha>` and that revert is not itself reverted (checked
   at boot and hourly only, without a fetch); the source story no longer exists;
   the source epic was abandoned or deleted; or a setting differs from the
-  recorded value (`"5"` equals `5`, `"true"` equals `true`). An owner_rule
-  stays `current`: it gets `source_note` instead. A revert of single commits
+  recorded value (`"5"` equals `5`, `"true"` equals `true`). A landing (a
+  fact captured when a story landed) also becomes `doubtful` when its story
+  still exists but is no longer `done` or its landing is disproved (`merged`
+  false; unknown says nothing), unless another cause already applies to that
+  story; a story leaving `done` or becoming disproved starts a sweep too. An
+  owner_rule stays `current`: it gets `source_note` instead. A revert of single commits
   inside a merge is not detected.
 - **Settling.** `my_work` lists doubtful facts and noted owner rules to the
   coordinator, one `doubtful_facts` item per project (general facts in one item
@@ -127,6 +139,22 @@ memory route answers 501 `Memory needs Postgres; this Fubala runs on SQLite.`
   ends without room show in a short form with their id; `Left out` counts what
   is not shown in full. A budget below the mandatory text is a 422
   `budget too small: minimum <n> tokens`.
+  For `role` coordinator a project's pack also takes the facts of the other
+  epics linked to the project (an epic linked to two projects shows in both).
+  Each such line carries `[epic <first 8 of the id> <title>]`. Active epics go
+  first, then the rest, each by their newest fact. In every section a named
+  epic's facts precede general and project facts, and other epics only fill
+  what those left of the shares. Their lines are shown in full or left out,
+  also owner rules and open points: unlike elsewhere these can be dropped.
+  `Left out` then has one line per epic with a `search_memory` call, in at
+  most 10% of the budget; the other epics are counted in one line that points
+  to `export_memory`. Only that line adds to the minimum budget.
+  Landings come last: the pack is built from the other facts first, then
+  landings fill what those leave of the `Facts` share (not space moved down to
+  it), current before doubtful, then the newest, within the budget. `Left out`
+  counts the rest in one line when it fits. They never raise the minimum
+  budget. The memory block of a story stage holds a landing only when the spec
+  cites its id.
 - **Open ends.** Only the coordinator role gets this section; other packs have
   no open points at all. Four groups, oldest first within each, with the age in
   whole days:
@@ -140,15 +168,22 @@ memory route answers 501 `Memory needs Postgres; this Fubala runs on SQLite.`
      `needs-action`. The decision also stays under `Decisions`.
   4. Open points.
 
+  After these, a coordinator gets per other epic of the project its decisions
+  not carried out, then its open points, only where they fit in full; none
+  once an entry above uses the short form. With a named epic, its open points
+  come first in group 4.
+
   Once one entry does not fit, all later open ends use the short form; `Left
   out` points to `my_work` for groups 1 to 3. A project without a coordinator
   shows a notice and groups 3 and 4; a pack without a project shows groups 3
   and 4.
 - **Download and changes.** `export` is a `text/markdown` attachment: line 1
   with the copy time, the scope, the coordinator start pack, then all current
-  and doubtful facts of general, project and epic by kind. `changes` takes
-  `since` (ISO 8601, no timezone means UTC; an invalid value is a 422) and
-  covers general plus the given project and epic, or every scope with neither.
+  and doubtful facts of general, project, the project's epics and the named
+  epic by kind; a fact of the project's other epics shows its epic. `changes`
+  takes `since` (ISO 8601, no timezone means UTC; an invalid value is a 422)
+  and covers general plus the given project, its epics and the given epic, or
+  every scope with neither.
   It lists each fact once, newest first, by its latest state change to or from
   current or doubtful: new, replaced (`id` and `new_id`), doubtful, retired,
   restored or confirmed (doubtful back to current); renewals and candidates are
@@ -161,17 +196,25 @@ memory route answers 501 `Memory needs Postgres; this Fubala runs on SQLite.`
   is left out when `offset` is above 0). A fact that leaves the list between
   two parts can shift the next part by one; a new download fixes that. An
   unknown project or epic is a 422.
-- **Search.** Pass Dutch and English phrasings. The order is: checked facts
-  (current, then doubtful); then candidates and texts in one order, with no
-  places reserved for either; replaced and retired facts last, only in places
-  left over. Within a group a hit that matches more distinct words of one
-  phrasing (its coverage, per language configuration) comes first; equal
-  coverage is ordered by the sum of the reciprocal ranks over all phrasings and
-  both configurations. `limit` defaults to 10 (at most 50); when texts match,
-  checked facts take at most half (rounded up) unless the texts leave places
-  unused. A candidate of kind `fact` or `decision` captured from a story is left
-  out when that story, its spec or its note is in the answer, and the next hit
-  takes its place; a `lesson` or `owner_rule` candidate always stays. `sources`
+- **Search.** Pass Dutch and English phrasings. Checked facts, candidates,
+  landings and texts share one order: a hit that matches more distinct words of
+  one phrasing (its coverage, per language configuration) comes first; at equal
+  coverage current facts, then doubtful ones, then candidates, current and
+  doubtful landings and texts; after that the sum of the reciprocal ranks over
+  all phrasings and both configurations decides. Replaced and retired facts are
+  last, only in places left over. `limit` defaults to 10 (at most 50); when
+  texts match, checked facts take at most half (rounded up) unless the texts
+  leave places unused: the first ones in the order stay, the others are dropped.
+  No places are reserved for landings. A candidate of kind `fact` or `decision`
+  captured from a story is left out when that story, its spec or its note is in
+  the answer, and the next hit takes its place; a `lesson` or `owner_rule`
+  candidate always stays. When a landing matches, its story appears once: only
+  the highest hit among its landings and its story, spec and note texts is kept
+  (of several landings the best state, then the newest). A text kept this way
+  carries `fact_id`, `fact_state` and, if set, `doubt_reason` (MCP shows
+  `(fact m-... [state])`). A landing kept in
+  place of its story's matching text counts as a text when checked facts leave
+  places for texts. `sources`
   (`facts` or `texts`) limits the search to one. `project`, `epic` and `since`
   (last update) apply to both; `scope` and `kinds` exist only on facts, so they
   leave texts out (422 with `sources=texts`). No hits answers `not known`. A
@@ -179,17 +222,21 @@ memory route answers 501 `Memory needs Postgres; this Fubala runs on SQLite.`
   checked"`. A `project` filter does not return epic-scoped facts; search
   without it or with `epic`.
 - **Captured candidates.** Every 30 s the scheduler reads new story and epic
-  events, without a model, and stores candidates with trust `pipeline` and the
-  event as source: gate rejections (lesson), stories parked by repeated or
+  events, without a model, and stores facts with trust `pipeline` and the
+  event as source. A landed story (fact) is `current` at once; everything else
+  is a candidate: gate rejections (lesson), stories parked by repeated or
   rejecting AI reviews (lesson), superseded, declined, vetoed and discarded
   stories with a reason (decision), deliberate fails (lesson), `as_feedback`
-  notes (decision), landed stories (fact) and new or changed `asked_words`
+  notes (decision) and new or changed `asked_words`
   (`owner_rule` for an owner ask without `done_when`, else `open_point`). The
-  scope is the epic, else the project, else general. They never enter a start
-  pack. Text is cut at 400 characters; an event with a secret-shaped string is
+  scope is the epic, else the project, else general. Candidates never enter a
+  start pack. Text is cut at 400 characters; an event with a secret-shaped string is
   skipped. It starts at the events present on its first run. The API-only
   setting `memory_capture_backfill_days` (0 to 365, default 0) reads that many
   days back once, when it is set above the highest value applied so far.
+  After boot the scheduler makes landing candidates that nobody changed (only
+  `create` or `renew` in the log) `current`, 100 per tick, with an `accept` log
+  row by `memory-capture`.
 - **Daily batch.** One tool-less Claude Code session turns raw candidates into
   short facts. Settings (API only): `memory_model` (empty, the default, is off;
   flat-rate CLI providers only, else 400), `memory_weekly_token_cap` (default
@@ -207,7 +254,9 @@ memory route answers 501 `Memory needs Postgres; this Fubala runs on SQLite.`
     (`estimated`).
   - **Input.** At most 40 candidates, lessons first and newest first, then the
     oldest, each with up to 5 similar facts. Not taken: owner rules, facts
-    already processed or restored, and candidates 3 runs refused.
+    already processed or restored, candidates 3 runs refused, and landings,
+    which are never offered as similar facts either. `waiting` does not count
+    landings, and `my_work` does not list untouched landing candidates.
   - **Checks.** An answer that is not a JSON array, or names an unknown or
     repeated candidate, changes nothing and refuses every candidate of the run.
     An item with a bad field, a wider scope, an unoffered `fact_id` or a
@@ -219,13 +268,64 @@ memory route answers 501 `Memory needs Postgres; this Fubala runs on SQLite.`
     candidate replaced (on an owner rule it only logs `propose`).
     `replacement` is an `addition` that also replaces the similar fact when the
     candidate becomes current and that fact has trust `pipeline`, the same
-    scope and one of those three kinds. `contradiction` is only logged.
-    `nothing worth keeping` retires the candidate.
+    scope and one of those three kinds. `contradiction` opens a contradiction
+    (below). A candidate in an unsettled one is not taken, and such a fact is
+    not replaced. `nothing worth keeping` retires the candidate.
   - **Seen as.** Shortened facts show "shortened by a model", and `get_fact`
     gives the `original` text. `my_work` shows a coordinator one
     `memory_candidates` item per project (general ones without a project) with
     up to 20 of the candidates the batch will not take, or all candidates while
     it is off.
+- **Contradictions.** Reported by the batch or by `relation contradicts:<id>`.
+  A pair of facts is recorded once, so an answered one does not return. Nothing
+  is replaced automatically. An *owner rule* here is current or doubtful. With
+  one in the pair it stays untouched, a current opponent becomes `doubtful`
+  (a candidate stays one), and `accept` and `confirm` of that opponent are 409.
+  Two owner rules of one scope with different quote dates are `open` (for the
+  coordinator); any other two are `owner` (a question to the owner).
+  `my_work` shows `memory_contradiction` to the coordinator and
+  `memory_question` to the owner and the coordinator, with both facts; these
+  facts are left out of `memory_candidates`, and facts doubtful only for this
+  out of `doubtful_facts`. The start pack and the prompt block name the other
+  id (`Contradicts m-...`).
+- **Settling a contradiction.** Needs a privileged writer for both scopes.
+  `replace` (`loser` points to the other fact; a candidate winner becomes
+  current), `retire` (`loser`), `keep_both`, or `ask_owner` (two owner rules).
+  An owner rule loses only with the owner's `quote` and `date`, and is replaced
+  only by an owner_rule. Of two owner rules in state `open` only the older may
+  lose (else 409); in state `owner` every answer needs `quote` and `date`.
+  Replacing or retiring one of the facts with any other tool also settles the
+  pair. A settled pair answers 409. A fact with no other doubt returns to
+  current, logged as `confirm`.
+- **Repeats.** Every 10 minutes the rejections of the last 60 days (gate
+  rejections, review parks and deliberate fails) are compared: word overlap of
+  0.5 or more between their original or current texts, or merged into the same
+  fact. Three different stories make one proposed lesson (a candidate with
+  trust `pipeline`, every rejection in `sources`, the story ids in
+  `proposed_for`), in the narrowest scope that covers them; the single
+  candidates are merged into it (`restore` undoes that). Later rejections join
+  it. After `accept`, a new one adds an entry to `repeats`. A retired proposal
+  does not return for its stories. `my_work` lists proposals first.
+- **Brief migration.** Order per project, the smallest brief first: preview,
+  apply, the owner's check of the list, accept. Brief versions are only read.
+  - **Split.** Per bullet, number, `rule:`/`non-goal:`/`status:`/`next:` line or
+    paragraph: Owner rules and Non-goals (tag `non-goal`) become owner_rule,
+    Live state fact, Open threads open_point. Headings and other sections stay
+    hand-written; tables, fenced blocks, rulers and items without a word are not
+    placed. Lines with a secret-shaped string are skipped and reported by
+    section and line number only.
+  - **Candidates.** `valid_from` is the first date in the item, else the date of
+    the first brief version that holds it. Quoted owner words become
+    `source.quote`. Text is cut at 400 characters (`full_text` keeps the whole
+    item, and the batch reads up to 2,000 of it). A repeat adds only new lines.
+  - **Extra budget.** `extra_tokens` raises the weekly cap in the UTC week it is
+    given, once per brief version; a cap of 0 still stops the batch.
+  - **Check.** An owner rule without a quote that starts with a date, INCIDENT
+    or CORRECTION is listed as an incident report. Accept takes all rules but
+    `exceptions`, plus the incidents in `also_accept`, with trust `owner`; a
+    rule without a quote gets the check's quote and date. A list that changed
+    gives 409. Quotes, incidents and "seems to replace" are guesses. An excepted
+    rule stays a candidate until it is retired with `/memory/facts/{id}/state`.
 - **Text hits.** `type` (story, spec, note, brief), `id` (story id, note id, or
   project id for a brief), `story_id`, `title`, `date`, `project`, `snippet`
   (secrets redacted) and the story's live `status` (null for briefs). A story
@@ -794,7 +894,9 @@ whole lifetime. `story` and `story_note` events update the list immediately
 and — when the story-detail panel is open for that story — schedule a single
 debounced `GET /stories/{id}` (300 ms window, so a burst of events costs one
 request). Status is *never* debounced: the panel's badge reads the SSE-fresh
-`stories` array, so only the detail sections can lag by up to 300 ms. Closing
+`stories` array, so only the detail sections can lag by up to 300 ms. The list
+and the `story` events are light (no long texts): the panel reads those from
+the fetched detail. Closing
 the panel cancels the pending timer and does **not** close the connection; any
 future event kind (e.g. run activity) just needs one extra
 `scheduleDetailRefresh` line in `connectBoard`. While the panel is open the

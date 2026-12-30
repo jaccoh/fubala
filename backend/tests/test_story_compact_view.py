@@ -20,7 +20,7 @@ FIELDS = {
     "depends_on", "error", "fail_kind", "freeze_reason", "pr_url", "verify", "ai_verdict",
     "ai_review", "ai_review_truncated", "diffstat", "events", "tasks", "description",
     "description_truncated", "spec", "spec_truncated", "coordinator_lines", "coder_note",
-    "discards",
+    "discards", "decisions",
 }
 VERIFY_FIELDS = {
     "passed", "applicable", "passed_count", "failed_count", "skipped_count",

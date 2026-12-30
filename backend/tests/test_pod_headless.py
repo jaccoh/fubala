@@ -1575,3 +1575,220 @@ def test_a_spilled_prompt_file_is_gone_after_the_run(tmp_path):
     assert not list((tmp_path / "pod").rglob("*.prompt"))
     for tree in (wt, tmp_path / "pod" / "repo"):
         assert git(tree, "status", "--porcelain") == ""
+
+
+# ---- giving a pod back during a long test-slot wait ----------------------------------
+
+
+class FreshKube(LocalPodKube):
+    """A deleted pod takes its clone with it."""
+
+    def delete_pod(self, name):
+        super().delete_pod(name)
+        shutil.rmtree(self.root / "repo")
+
+
+def _waiting_pod(tmp_path, monkeypatch, wait_s=0.01):
+    """A story with committed work and a synced `pod` mode pod."""
+    root, wt = story_worktree(tmp_path)
+    (wt / "work.txt").write_text("committed work\n")
+    git(wt, "add", "-A")
+    git(wt, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "work")
+    r = make_runner(tmp_path, SlotGateway(), test_slots=1, project_root=root)
+    with Session(r.engine) as db:
+        db.add(Story(id=STORY, title="s", status=StoryStatus.EXECUTING, model="echo/dev"))
+        db.commit()
+    kube = FreshKube(tmp_path / "pod", tmp_path / "bin")
+    ex = make_executor(kube)
+    ex.sync_workspace(wt)
+    r._executors[STORY] = ex
+    monkeypatch.setattr(runner, "POD_RETURN_WAIT_S", wait_s)
+    return r, root, wt, kube, ex
+
+
+def _kept_notes(r) -> list[str]:
+    with Session(r.engine) as db:
+        events = db.exec(select(StoryEvent).where(StoryEvent.story_id == STORY)).all()
+    data = [json.loads(e.data) for e in events]
+    return [d["message"] for d in data if d.get("kind") == "pod_note"]
+
+
+async def _until(condition) -> None:
+    async with asyncio.timeout(30):
+        while not condition():
+            await asyncio.sleep(0.01)
+
+
+async def _queued_for_tests(r, verify=None) -> asyncio.Task:
+    """STORY waits in `_test_slot` behind another holder."""
+    r._test_pool.resize(1)
+    await r._test_pool.acquire("other")
+
+    async def take():
+        async with r._test_slot(STORY):
+            if verify is not None:
+                verify()
+
+    task = asyncio.create_task(take())
+    await _until(lambda: STORY in r._test_pool.waiting())
+    return task
+
+
+def _pod_git(kube, *args):
+    git(kube.root / "repo", "-c", "user.name=t", "-c", "user.email=t@t", *args)
+
+
+def _uncommitted_in_pod(kube, wt):
+    (kube.root / "repo" / "new.txt").write_text("only in the pod\n")
+
+
+def _stash_in_pod(kube, wt):
+    (kube.root / "repo" / "work.txt").write_text("stashed\n")
+    _pod_git(kube, "stash")
+
+
+def _worktree_in_pod(kube, wt):
+    _pod_git(kube, "worktree", "add", "-q", "--detach", str(kube.root / "side"))
+
+
+def _uncommitted_local(kube, wt):
+    (wt / "new.txt").write_text("not committed\n")
+
+
+def _head_off_the_branch(kube, wt):
+    git(wt, "checkout", "-q", "--detach")
+    git(wt, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-qm", "x")
+
+
+def _failing_check(kube, wt):
+    def fail(*_args):
+        raise TimeoutError("exec exceeded")
+
+    kube.hooks["tree"] = fail
+
+
+@needs_setsid
+@pytest.mark.parametrize(
+    "spoil",
+    [
+        _uncommitted_in_pod,
+        _stash_in_pod,
+        _worktree_in_pod,
+        _uncommitted_local,
+        _head_off_the_branch,
+        _failing_check,
+    ],
+)
+def test_a_pod_with_work_at_risk_is_never_given_back(tmp_path, monkeypatch, spoil):
+    r, _root, wt, kube, ex = _waiting_pod(tmp_path, monkeypatch)
+    spoil(kube, wt)
+    pod = ex.pod_name
+
+    async def scenario():
+        task = await _queued_for_tests(r)
+        await _until(lambda: _kept_notes(r))
+        r._test_pool.release("other")
+        await task
+
+    asyncio.run(scenario())
+    assert kube.deleted == [] and ex.pod_name == pod
+    assert len(_kept_notes(r)) == 1
+
+
+@needs_setsid
+def test_a_returned_pod_is_replaced_and_continues_with_the_same_tree(tmp_path, monkeypatch):
+    r, root, wt, kube, ex = _waiting_pod(tmp_path, monkeypatch)
+    events: list = []
+    ex._on_pod_event = lambda kind, data: events.append((kind, data))
+    first, tree = ex.pod_name, ex._tree_of(pods.REPO_DIR)
+    results = []
+
+    async def scenario():
+        task = await _queued_for_tests(
+            r,
+            lambda: results.append(
+                runner._run_verify_command(wt, "true", 60.0, root, STORY, ex)
+            ),
+        )
+        await _until(lambda: ex.pod_name is None)
+        assert kube.deleted == [first]
+        r._test_pool.release("other")
+        await task
+
+    asyncio.run(scenario())
+    assert [d["reason"] for k, d in events if k == "pod_deleted"] == ["returned_in_wait"]
+    assert results[0][0] == 0 and len(kube.created) == 2 and ex.pod_name != first
+    assert ex._tree_of(pods.REPO_DIR) == tree
+    assert r._test_pool.holders() == []
+
+
+@needs_setsid
+def test_a_short_wait_keeps_the_pod(tmp_path, monkeypatch):
+    r, _root, _wt, kube, ex = _waiting_pod(tmp_path, monkeypatch, wait_s=1800.0)
+    pod = ex.pod_name
+
+    async def scenario():
+        task = await _queued_for_tests(r)
+        r._test_pool.release("other")
+        await asyncio.wait_for(task, 10)
+
+    asyncio.run(scenario())
+    assert kube.deleted == [] and ex.pod_name == pod and _kept_notes(r) == []
+
+
+@needs_setsid
+def test_a_slot_granted_during_the_check_waits_for_it_and_keeps_the_pod(
+    tmp_path, monkeypatch
+):
+    r, _root, _wt, kube, ex = _waiting_pod(tmp_path, monkeypatch)
+    checking, go_on = threading.Event(), threading.Event()
+    order: list[str] = []
+
+    def slow_tree(argv, stdin, on_output):
+        checking.set()
+        go_on.wait(30)
+        order.append("check ended")
+        del kube.hooks["tree"]
+        return kube.exec("pod", argv, stdin, on_output, 60)
+
+    kube.hooks["tree"] = slow_tree
+
+    async def scenario():
+        task = await _queued_for_tests(r, lambda: order.append("verify"))
+        await _until(checking.is_set)
+        r._test_pool.release("other")
+        await asyncio.sleep(0.05)
+        assert order == []
+        go_on.set()
+        await task
+
+    asyncio.run(scenario())
+    assert order == ["check ended", "verify"]
+    assert kube.deleted == [] and ex.pod_name is not None
+
+
+@needs_setsid
+@pytest.mark.parametrize("wait_s", [1800.0, 0.01], ids=["sleeping", "checking"])
+def test_a_cancelled_wait_leaks_no_slot_and_no_timer(tmp_path, monkeypatch, wait_s):
+    r, _root, _wt, kube, _ex = _waiting_pod(tmp_path, monkeypatch, wait_s=wait_s)
+    checking, go_on = threading.Event(), threading.Event()
+
+    def slow_tree(argv, stdin, on_output):
+        checking.set()
+        go_on.wait(30)
+        return 0, "", ""
+
+    kube.hooks["tree"] = slow_tree
+
+    async def scenario():
+        task = await _queued_for_tests(r)
+        if wait_s < 1:
+            await _until(checking.is_set)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        go_on.set()
+        await _until(lambda: asyncio.all_tasks() == {asyncio.current_task()})
+        assert r._test_pool.holders() == ["other"] and r._test_pool.waiting() == []
+
+    asyncio.run(scenario())
+    assert kube.deleted == []

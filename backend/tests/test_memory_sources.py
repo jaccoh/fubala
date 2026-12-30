@@ -10,6 +10,7 @@ from conftest import FakeGateway, git
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select, update
 from sqlmodel import Session
+from test_memory import _landing
 
 from app import memory_sources
 from app.main import create_app
@@ -420,3 +421,26 @@ def test_a_rolled_back_change_raises_no_flag(client):
         db.rollback()
         db.commit()
     assert not memory_sources.pending()
+
+
+@pytest.mark.parametrize(
+    ("status", "merged", "state"),
+    [("human_review", False, "doubtful"), ("done", False, "doubtful"), ("done", None, "current")],
+)
+def test_a_landing_is_doubted_when_its_story_is_taken_back(client, status, merged, state):
+    """No route takes a landed story back, so the story's state is written directly."""
+    with Session(client.app.state.engine) as db:
+        story = db.get(Story, SID)
+        story.status, story.merged = StoryStatus.DONE, True
+        db.commit()
+    fact_id = _landing(client, "Landed: Invoice list", story_id=SID)
+    plain = _remember(client, {"type": "story", "id": SID})
+    memory_sources._changed.clear()
+    with Session(client.app.state.engine) as db:
+        story = db.get(Story, SID)
+        story.status, story.merged = status, merged
+        db.commit()
+    assert memory_sources.pending() is (state == "doubtful")
+    _sweep(client)
+    assert _fact(client, fact_id)["state"] == state
+    assert _fact(client, plain)["state"] == "current"

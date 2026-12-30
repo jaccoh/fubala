@@ -308,6 +308,12 @@ export function StoryCard({
           {story.error}
         </p>
       )}
+      {(story.status === "queued" || story.status === "executing") &&
+        story.error?.startsWith("waits: ") && (
+          <p className="mt-2 truncate text-[11px] text-amber-400" title={story.error}>
+            {story.error}
+          </p>
+        )}
       {story.status === "landing" && story.land_wait && (
         <p className="mt-2 truncate text-[11px] text-amber-400" title={story.land_wait}>
           {story.land_wait}

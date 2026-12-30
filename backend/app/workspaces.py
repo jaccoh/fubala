@@ -868,7 +868,7 @@ def _fetch_target_remote(
         repo,
         "fetch",
         "origin",
-        f"+refs/heads/{branch}:refs/remotes/origin/{branch}",
+        _fetch_refspec(branch),
         extra_env=extra_env,
     )
     return f"refs/remotes/origin/{branch}"
@@ -1360,7 +1360,7 @@ def restore_worktree(project_root: str, story_id: str) -> Path:
     # a per-story remote-tracking ref, never FETCH_HEAD: the repo has one
     # FETCH_HEAD and a parallel restore of another story overwrites it
     tracking = f"refs/remotes/origin/fubala/{story_id}"
-    _git(repo, "fetch", "origin", f"+refs/heads/fubala/{story_id}:{tracking}")
+    _git(repo, "fetch", "origin", _fetch_refspec(f"fubala/{story_id}"))
     _git(repo, "worktree", "prune")
     # -B resets the branch: commits the remote copy lacks are saved first
     local = find_sha(str(repo), f"refs/heads/fubala/{story_id}")
@@ -1522,7 +1522,7 @@ def realign_pushed_worktree(
             repo,
             "fetch",
             "origin",
-            f"+refs/heads/{branch}:{tracking}",
+            _fetch_refspec(branch),
             extra_env=extra_env,
         )
         _git(repo, "rev-parse", "--verify", "--quiet", f"{tracking}^{{commit}}")
@@ -1634,6 +1634,11 @@ def tracking(branch: str) -> str:
     return f"refs/remotes/origin/{branch}"
 
 
+def _fetch_refspec(branch: str, remote: str = "origin") -> str:
+    """The forced fetch refspec from <branch> to its remote-tracking ref."""
+    return f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}"
+
+
 def fetch_branch(
     project_root: str,
     branch: str,
@@ -1651,7 +1656,7 @@ def fetch_branch(
             root,
             "fetch",
             "origin",
-            f"+refs/heads/{branch}:refs/remotes/origin/{branch}",
+            _fetch_refspec(branch),
             extra_env=extra_env,
         )
         return True
@@ -1686,7 +1691,7 @@ def fetch_target_strict(
             root,
             "fetch",
             "origin",
-            f"+refs/heads/{branch}:refs/remotes/origin/{branch}",
+            _fetch_refspec(branch),
             extra_env=extra_env,
         ),
     )
@@ -2968,7 +2973,7 @@ def push(
                 repo,
                 "fetch",
                 remote,
-                f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}",
+                _fetch_refspec(branch, remote),
                 extra_env=extra_env,
             ),
         )
@@ -3023,7 +3028,7 @@ def push_round(
         return
     lease: tuple[str, ...] = ()
     if tip:
-        remote("fetch", "fetch", "origin", f"+refs/heads/{ref}:{tracking(ref)}")
+        remote("fetch", "fetch", "origin", _fetch_refspec(ref))
         if not _is_ancestor(root, tip, head):
             if tip not in known:
                 raise ForeignCommitsError(
@@ -3155,19 +3160,24 @@ def snapshot_bundle(
         _unlink_quietly(bundle)
 
 
+def _pod_target_tip(wt: Path, story_id: str) -> str:
+    """The story's target as origin's tracking ref, "" without a target."""
+    tip = _target_tip(wt, story_id)
+    if tip == "HEAD":
+        return ""
+    if tip.startswith("refs/heads/"):
+        return tracking(tip.removeprefix("refs/heads/"))
+    return tip
+
+
 def pod_target_ref(worktree: Path | str, story_id: str) -> str | None:
     """refs/remotes/origin/<t> of the story's target when it resolves in the
     worktree's repo, else None. The pod checkout has no remote, so this ref is
     shipped in the bundle."""
     wt = Path(worktree)
+    tip = _pod_target_tip(wt, story_id)
     try:
-        tip = _git(wt, "config", "--get", f"fubala.{story_id}.target").strip()
-    except WorkspaceError:
-        tip = ""
-    try:
-        if tip.startswith("refs/heads/"):
-            ref = f"refs/remotes/origin/{tip.removeprefix('refs/heads/')}"
-        elif tip.startswith("refs/remotes/origin/"):
+        if tip.startswith("refs/remotes/origin/"):
             ref = tip
         else:
             ref = _git(wt, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD").strip()
@@ -3183,16 +3193,14 @@ def pod_default_ref(worktree: Path | str, story_id: str) -> str | None:
     bundle next to the target ref. No network: pod sync must not depend on the
     remote."""
     wt = Path(worktree)
+    tip = _pod_target_tip(wt, story_id)
+    if not tip:
+        return None
     try:
-        tip = _git(wt, "config", "--get", f"fubala.{story_id}.target").strip()
-        if not tip:
-            return None
         ref = _git(wt, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD").strip()
         _git(wt, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
     except WorkspaceError:
         return None
-    if tip.startswith("refs/heads/"):
-        tip = f"refs/remotes/origin/{tip.removeprefix('refs/heads/')}"
     return ref if ref != tip else None
 
 
@@ -3229,11 +3237,7 @@ def working_tree_hash(worktree: Path | str) -> str:
 
 def merge_in_progress(worktree: Path | str) -> bool:
     """True while a merge (MERGE_HEAD) is pending in the worktree."""
-    try:
-        _git(Path(worktree), "rev-parse", "-q", "--verify", "MERGE_HEAD")
-    except WorkspaceError:
-        return False
-    return True
+    return merge_head_sha(worktree) is not None
 
 
 def merge_head_sha(worktree: Path | str) -> str | None:

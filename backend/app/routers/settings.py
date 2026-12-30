@@ -46,6 +46,8 @@ class AppSettingsOut(BaseModel):
     owner_name: str
     model_slots: int
     test_slots: int
+    # None = 2 x test_slots, 0 = off
+    max_waiting_for_tests: int | None
     # deprecated alias of model_slots (one release): same value
     max_parallel_stories: int
     story_poll_interval: float
@@ -131,6 +133,12 @@ class AppSettingsUpdate(BaseModel):
     )
     test_slots: int | None = Field(
         default=None, ge=1, le=16, description="max verify runs at once"
+    )
+    max_waiting_for_tests: int | None = Field(
+        default=None,
+        ge=0,
+        description="start no new normal coder run while this many stories wait for a "
+        "test slot; 0 = off, null = 2 x test_slots",
     )
     max_parallel_stories: int | None = Field(
         default=None, ge=1, le=16, description="deprecated alias of model_slots"

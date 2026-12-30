@@ -912,11 +912,16 @@ def test_an_aged_urgent_story_goes_before_an_older_aged_normal_one(tmp_path, mon
 
 
 @pytest.mark.parametrize("how", ["dependency", "disabled project", "freeze", "project cap"])
-def test_blocked_or_capped_aged_story_holds_nobody(tmp_path, monkeypatch, how):
+@pytest.mark.parametrize("why", ["aged", "restart turn"])
+def test_blocked_or_capped_aged_story_holds_nobody(tmp_path, monkeypatch, how, why):
     r = _setup(tmp_path, monkeypatch, FakeKube(node="dev1"))
     r.registry.seed_if_empty()
     _add_story(r, "u1", StoryPriority.NORMAL)
-    _clock(r, "u1", SLOT_WAIT_LIMIT_S + 1)
+    if why == "aged":
+        _clock(r, "u1", SLOT_WAIT_LIMIT_S + 1)
+    else:
+        with session_scope(r.engine) as db:
+            db.get(Story, "u1").resumed_turn = utcnow()
     if how == "project cap":
         with session_scope(r.engine) as db:
             db.add(Project(id="p1", name="p", root="/tmp", max_slots=1))

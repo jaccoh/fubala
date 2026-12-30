@@ -3,21 +3,24 @@
 import ast
 import json
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlmodel import Session, SQLModel
 
-from app import finish, forge_errors, runner, train, workspaces
+from app import finish, forge_errors, runner, secretbox, train, workspaces
 from app.db import session_scope
 from app.main import _add_missing_columns, create_app
 from app.models import (
     Epic,
     Project,
     ProjectDelivery,
+    Repo,
+    RepoCredKind,
     Story,
     StoryKind,
     StoryStatus,
@@ -725,6 +728,111 @@ def test_close_no_code_without_an_origin(client, world):
     assert response.status_code == 409 and "not on main" in response.text
     git(root, "merge", "-q", "--no-ff", f"fubala/{sid}", "-m", "by hand")
     assert close(client, sid, reason="r").status_code == 200
+
+
+def test_close_no_code_runs_git_without_a_session(quiet, client, world, monkeypatch):
+    root, _ = world
+    sid = seed(client, root, work=False)
+    held: dict[int, int] = {}  # connection record -> the thread that took it
+    calls: list[tuple[str, bool]] = []
+
+    def checkout(conn, record, proxy):
+        held[id(record)] = threading.get_ident()
+
+    def checkin(conn, record):
+        held.pop(id(record), None)
+
+    def watch(name):
+        real = getattr(workspaces, name)
+
+        def wrapped(*args, **kwargs):
+            calls.append((name, threading.get_ident() in held.values()))
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(workspaces, name, wrapped)
+
+    watch("fetch_branch")
+    watch("current_branch")
+    engine = client.app.state.engine
+    event.listen(engine, "checkout", checkout)
+    event.listen(engine, "checkin", checkin)
+    try:
+        response = close(client, sid, reason="r")
+    finally:
+        event.remove(engine, "checkout", checkout)
+        event.remove(engine, "checkin", checkin)
+    assert response.status_code == 200, response.text
+    assert {name for name, _ in calls} == {"fetch_branch", "current_branch"}
+    assert not any(holding for _, holding in calls), calls
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "detail"),
+    [
+        ("status", StoryStatus.SUPERSEDED, "only stories in human review"),
+        ("base_ref", "f" * 40, "the story changed during the check"),
+    ],
+)
+def test_close_no_code_refuses_a_story_changed_during_the_check(
+    quiet, client, world, monkeypatch, field, value, detail
+):
+    root, _ = world
+    sid = seed(client, root, work=False)
+    real = workspaces.fetch_branch
+
+    def fetch(*args, **kwargs):
+        with session_scope(client.app.state.engine) as db:
+            setattr(db.get(Story, sid), field, value)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(workspaces, "fetch_branch", fetch)
+    response = close(client, sid, reason="r")
+    assert response.status_code == 409 and detail in response.text, response.text
+    story = get(client, sid)
+    assert story["status"] == (value if field == "status" else "human_review")
+    assert not story["no_code_reason"]
+
+
+def test_close_no_code_with_repo_credentials(quiet, client, world, monkeypatch):
+    root, bare = world
+    sid = seed(client, root, work=False)
+    with session_scope(client.app.state.engine) as db:
+        repo = Repo(name="r", clone_url=str(bare), cred_kind=RepoCredKind.TOKEN,
+                    cred_blob=secretbox.encrypt("tok"))
+        db.add(repo)
+        db.flush()
+        db.get(Project, db.get(Story, sid).project_id).primary_repo_id = repo.id
+    real, askpass = workspaces._git, []
+
+    def spy(path, *args, **kwargs):
+        if args[0] == "fetch":
+            askpass.append("GIT_ASKPASS" in (kwargs.get("env") or {}))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(workspaces, "_git", spy)
+    response = close(client, sid, reason="r")
+    assert response.status_code == 200, response.text
+    assert askpass and all(askpass)
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_close_no_code_with_an_unreadable_token(client, world, tmp_path, lost):
+    root, _ = world
+    sid = seed(client, root, work=False)
+    with session_scope(client.app.state.engine) as db:
+        project = db.get(Project, db.get(Story, sid).project_id)
+        project.pr_token_file = str(tmp_path / "missing")
+    if lost:
+        patches = runner.data_dir_for_artifacts() / "headless" / sid
+        patches.mkdir(parents=True)
+        (patches / "1-lost-work.patch").write_text("x\n")
+    response = close(client, sid, reason="r")
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"].startswith(
+        "cannot close as no code: a lost-work patch exists"
+        if lost
+        else "cannot close as no code: the remote cannot be read: cannot read token file"
+    )
 
 
 def test_retry_landing_needs_an_approved_commit(pr):

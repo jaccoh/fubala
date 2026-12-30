@@ -1,4 +1,5 @@
-"""Turn recorded events into candidate facts (Postgres only, no model).
+"""Turn recorded events into facts (Postgres only, no model): a landing is
+current at once, everything else a candidate.
 
 It only reads what the pipeline wrote. The `memory_captures` ledger makes each
 event count once, so events can be read again: the stored position only passes
@@ -35,6 +36,7 @@ PAGE = 500
 SETTLE = timedelta(minutes=15)
 POSITION_KEY = "memory_capture"  # its own AppSetting row
 TEXT_LIMIT = 400
+LANDING_PAGE = 100  # landing candidates per transaction of the start step
 # the prefixes of the notes runner.py writes when it parks a rejected story
 CODE_PARK = re.compile(r"code review rejected \d+ times in a row: ")
 SPEC_PARK = re.compile(r"spec rejected \d+ times by AI review: ")
@@ -431,3 +433,28 @@ def sweep(engine: Engine) -> None:
             if len(rows) < PAGE:
                 break
             after = rows[-1].id
+
+
+def accept_landings(engine: Engine) -> int:
+    """Make one page of untouched landing candidates current; returns how many."""
+    columns = [col for col in memory_facts.c if col.name != "tsv"]
+    query = (
+        select(*columns)
+        .where(memory_facts.c.state == "candidate", memory.IS_LANDING, ~memory.PROCESSED)
+        .order_by(memory_facts.c.id)
+        .limit(LANDING_PAGE)
+        .with_for_update()
+    )
+    with memory.transaction(engine) as conn:
+        facts = [dict(row) for row in conn.execute(query).mappings()]
+        for fact in facts:
+            memory._save(
+                conn,
+                "accept",
+                fact,
+                "memory-capture",
+                "system",
+                state="current",
+                reason="a landing is a fact at once",
+            )
+    return len(facts)

@@ -25,6 +25,7 @@ from .db import init_db, make_engine, make_ready_engine
 from .looplag import watch_loop_lag
 from .maintenance_epic import get_or_create_maintenance_epic
 from .mcp_tools import build_mcp_server, streamable_http_asgi
+from .memwatch import watch_memory
 from .models import AppSetting, HumanToken, utcnow
 from .providers import LiteLLMGateway, ProviderGateway
 from .registry import ProviderRegistry
@@ -259,12 +260,14 @@ def create_app(
         app.state.story_runner = runner
         await runner.start()
         lag_task = asyncio.create_task(watch_loop_lag())
+        memory_task = asyncio.create_task(watch_memory())
         try:
             # the MCP session manager must stay open for the whole app lifespan
             async with app.state.mcp_session_manager.run():
                 yield
         finally:
             lag_task.cancel()
+            memory_task.cancel()
             await runner.stop()
 
     app = FastAPI(title="Fubala", version=__version__, lifespan=lifespan)
@@ -438,6 +441,8 @@ def _migrate(engine) -> None:
             conn.execute(text(f"ALTER TABLE stories ADD COLUMN queued_at {dt}"))
         if "startable_since" not in story_cols:
             conn.execute(text(f"ALTER TABLE stories ADD COLUMN startable_since {dt}"))
+        if "resumed_turn" not in story_cols:
+            conn.execute(text(f"ALTER TABLE stories ADD COLUMN resumed_turn {dt}"))
         # queue priority (normal|urgent); legacy rows read the default
         if "priority" not in story_cols:
             conn.execute(
@@ -1371,8 +1376,8 @@ def _rebuild_stories(engine) -> None:
     # have just received it via ALTER above, so it is always present here
     wanted = [
         "id", "title", "description", "acceptance", "status", "model", "skill",
-        "queued_at", "startable_since", "priority", "change_type", "created_by", "filed_by",
-        "schedule_id", "tier",
+        "queued_at", "startable_since", "resumed_turn", "priority", "change_type", "created_by",
+        "filed_by", "schedule_id", "tier",
         "tier_reason",
         "tier_decided_by", "proposal_grows", "proposal_why", "proposal_unlocks",
         "execution", "gate_spec", "gate_code",
@@ -1410,6 +1415,7 @@ def _rebuild_stories(engine) -> None:
             skill VARCHAR,
             queued_at DATETIME,
             startable_since DATETIME,
+            resumed_turn DATETIME,
             priority VARCHAR NOT NULL DEFAULT 'normal',
             change_type VARCHAR NOT NULL DEFAULT 'normal',
             created_by VARCHAR NOT NULL,

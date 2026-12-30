@@ -2,6 +2,7 @@
 
 import json
 import logging
+import threading
 import time
 from contextlib import contextmanager
 from datetime import timedelta
@@ -9,14 +10,14 @@ from datetime import timedelta
 import pytest
 from conftest import MINIMAL_SPEC, FakeGateway
 from fastapi.testclient import TestClient
-from sqlalchemy import select, text
+from sqlalchemy import insert, select, text, update
 from sqlmodel import Session
 from test_respec_flow import ScriptedGateway, make_client
 from test_story_gates import GateScriptedGW, gate_client, wait_status
 
 from app import memory_capture
 from app.main import create_app
-from app.memory_models import memory_captures, memory_facts, memory_log
+from app.memory_models import memory_captures, memory_facts, memory_log, memory_runs
 from app.models import DiscardRecord, Epic, Project, Story, utcnow
 from app.providers import Delta, Usage
 from app.runner import record_event
@@ -515,3 +516,78 @@ def test_the_scheduler_runs_the_sweep(monkeypatch):
         while not _facts(client):
             assert time.monotonic() < deadline
             time.sleep(0.05)
+
+
+def _done(client):
+    with Session(client.app.state.engine) as db:
+        db.get(Story, "s1").status = "done"
+        db.commit()
+
+
+def test_a_landing_is_current_at_once(client):
+    _done(client)
+    _event(client, "status", {"to": "done", "merged": True})
+    _sweep(client)
+    (hit,) = _search(client, "export")
+    assert (hit["state"], hit["trust"], hit["text"]) == (
+        "current",
+        "pipeline",
+        "Landed: Order export",
+    )
+    assert _rows(client, memory_runs) == []
+
+
+def _start_step(client):
+    """The start step as a fresh process runs it, one page per tick."""
+    runner = client.app.state.story_runner
+    runner._memory_landings_done = False
+    deadline = time.monotonic() + 30
+    while not runner._memory_landings_done:
+        assert time.monotonic() < deadline
+        client.portal.call(runner._drain_wake.set)
+        time.sleep(0.05)
+
+
+def test_the_start_step_accepts_untouched_landing_candidates(client, monkeypatch):
+    _done(client)
+    for _ in range(6):
+        _event(client, "land_reconciled", {"to": "done"})
+    _sweep(client)
+    ids = [f["id"] for f in _facts(client)]
+    touched = ids[0]
+    with client.app.state.engine.begin() as conn:
+        conn.execute(update(memory_facts).values(state="candidate"))
+        conn.execute(
+            insert(memory_log).values(
+                fact_id=touched, action="propose", by="x", role="system", at=utcnow()
+            )
+        )
+    monkeypatch.setattr(memory_capture, "LANDING_PAGE", 2)
+    _start_step(client)
+    states = {f["id"]: f["state"] for f in _facts(client)}
+    assert states == {i: "candidate" if i == touched else "current" for i in ids}
+    log = _rows(client, memory_log)
+    accepted = [r for r in log if r["action"] == "accept"]
+    assert sorted(r["fact_id"] for r in accepted) == sorted(ids[1:])
+    assert {(r["by"], r["role"]) for r in accepted} == {("memory-capture", "system")}
+    assert accepted[0]["before"]["state"] == "candidate"
+    _start_step(client)
+    assert len(_rows(client, memory_log)) == len(log)
+
+
+def test_health_answers_while_the_start_step_is_blocked(monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+
+    def blocked(engine):
+        entered.set()
+        release.wait(30)
+        return 0
+
+    monkeypatch.setattr(memory_capture, "accept_landings", blocked)
+    with _app() as client:
+        try:
+            assert entered.wait(30)
+            assert client.get("/api/v1/health").status_code == 200
+            assert not release.is_set()
+        finally:
+            release.set()

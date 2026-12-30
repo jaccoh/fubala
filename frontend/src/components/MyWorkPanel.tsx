@@ -10,6 +10,7 @@ const REFRESH_MS = 60_000;
 const KIND_LABELS: Record<string, string> = {
   owner_wait: "Question",
   doubtful_facts: "Doubtful facts",
+  memory_question: "Question",
 };
 
 export function formatAge(ageH: number | null): string {
@@ -43,11 +44,21 @@ export function MyWorkRow({ item }: { item: MyWorkItem }) {
             <li key={f.id}>
               <span className="mr-2 text-zinc-500">{f.kind}</span>
               <span className="mr-2">{f.text}</span>
-              {f.story_id && (
-                <a href={`/board?story=${f.story_id}`} className="text-sky-400 hover:underline">
+              {f.source !== undefined && (
+                <span className="mr-2 text-zinc-500">
+                  {f.id}, {f.source}, {f.date ?? "no date"}
+                </span>
+              )}
+              {f.quote && <span className="mr-2">&ldquo;{f.quote}&rdquo;</span>}
+              {(f.story_ids ?? (f.story_id ? [f.story_id] : [])).map((id) => (
+                <a
+                  key={id}
+                  href={`/board?story=${id}`}
+                  className="mr-2 text-sky-400 hover:underline"
+                >
                   source story
                 </a>
-              )}
+              ))}
             </li>
           ))}
         </ul>

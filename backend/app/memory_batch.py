@@ -19,10 +19,18 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import and_, exists, func, insert, not_, or_, select, update
 from sqlalchemy.engine import Connection, Engine
 
-from . import headless, memory
+from . import headless, memory, memory_contradictions
 from .brief import approx_tokens
 from .guardrails import redact_secrets, secret_pattern_name
-from .memory_models import memory_captures, memory_facts, memory_log, memory_runs
+from .memory_models import (
+    memory_budgets,
+    memory_captures,
+    memory_facts,
+    memory_runs,
+)
+from .memory_models import (
+    memory_contradictions as pairs,
+)
 from .providers import claude_code
 
 log = logging.getLogger(__name__)
@@ -35,6 +43,7 @@ RETRY_AFTER = timedelta(hours=1)
 MAX_CANDIDATES = 40
 MAX_REFUSALS = 3  # a candidate this many runs refused is left to the coordinator
 TEXT_LIMIT = 400
+FULL_TEXT_LIMIT = 2000  # of a long candidate's uncut text in the prompt
 EARLIER_WEEKS = 8
 SHOWN_RUNS = 20
 BY = "memory-batch"
@@ -104,13 +113,17 @@ class Plan:
 
 def _selectable(conn: Connection) -> list:
     """The conditions of a candidate the batch still takes."""
-    c, entry = memory_facts.c, memory_log.c
+    c = memory_facts.c
     refusals = Counter(i for ids in conn.scalars(select(memory_runs.c.refused)) for i in ids)
-    processed = exists().where(entry.fact_id == c.id, entry.action.not_in(("create", "renew")))
+    contradicted = exists().where(
+        pairs.c.state != "settled", or_(pairs.c.first_id == c.id, pairs.c.second_id == c.id)
+    )
     return [
+        ~contradicted,  # the batch never answers a contradiction
         c.state == "candidate",
         c.kind != "owner_rule",
-        ~processed,
+        ~memory.IS_LANDING,
+        ~memory.PROCESSED,
         c.id.not_in([i for i, n in refusals.items() if n >= MAX_REFUSALS]),
     ]
 
@@ -127,9 +140,10 @@ def waiting(conn: Connection) -> int:
 
 
 def for_coordinator(conn: Connection, model_set: bool) -> list[dict]:
-    """The candidates no batch will take, newest first, lessons before the rest."""
+    """The candidates no batch will take, newest first, lessons before the rest.
+    Without the landings the start step has yet to make current."""
     c = memory_facts.c
-    where = [c.state == "candidate"]
+    where = [c.state == "candidate", not_(and_(memory.IS_LANDING, ~memory.PROCESSED))]
     if model_set:
         where.append(not_(and_(*_selectable(conn))))
     order = (c.kind != "lesson", c.created_at.desc(), c.id)
@@ -156,7 +170,8 @@ def _candidates(conn: Connection, selectable: list) -> list[dict]:
 
 
 def _similar(conn: Connection, fact: dict, selectable: list) -> list[dict]:
-    """Never another selectable candidate: two could then merge into each other."""
+    """Never another selectable candidate: two could then merge into each other.
+    Never a landing: a model could replace it."""
     c = memory_facts.c
     scopes = [c.scope == "general"]
     if fact["scope"] == "project":
@@ -169,7 +184,8 @@ def _similar(conn: Connection, fact: dict, selectable: list) -> list[dict]:
     )
     doc = fact["doc"]
     phrasings = [p for p in (doc["text"], doc.get("words")) if p]
-    hits = memory.search(conn, phrasings, [or_(*scopes), states], None, memory.MAX_SIMILAR)
+    filters = [or_(*scopes), states, ~memory.IS_LANDING]
+    hits = memory.search(conn, phrasings, filters, None, memory.MAX_SIMILAR)
     keys = ("id", "kind", "scope", "state", "text", "why")
     return [{key: hit.get(key) for key in keys} for hit in hits]
 
@@ -190,6 +206,11 @@ def _build(conn: Connection) -> tuple[list[dict], list[dict], dict[str, set[str]
                 "kind": fact["kind"],
                 "scope": fact["scope"],
                 **{key: fact["doc"].get(key) or "" for key in ("text", "why", "words")},
+                **(
+                    {"text": full[:FULL_TEXT_LIMIT]}
+                    if (full := fact["doc"].get("full_text"))
+                    else {}
+                ),
                 "similar": similar,
             }
         )
@@ -214,6 +235,15 @@ def _used(conn: Connection, week: datetime) -> tuple[int, int]:
     ).where(r.started_at >= week, r.started_at < week + timedelta(weeks=1))
     tokens_in, tokens_out = conn.execute(query).one()
     return int(tokens_in), int(tokens_out)
+
+
+def _extra(conn: Connection, week: datetime) -> int:
+    """Tokens granted in that week on top of the cap (memory_budgets)."""
+    b = memory_budgets.c
+    query = select(func.coalesce(func.sum(b.tokens), 0)).where(
+        b.at >= week, b.at < week + timedelta(weeks=1)
+    )
+    return int(conn.scalar(query))
 
 
 # -- one run -----------------------------------------------------------------
@@ -250,6 +280,8 @@ def prepare(engine: Engine, model: str, cap: int) -> Plan | None:
     at = now()
     week = week_start(at)
     with memory.transaction(engine) as conn:
+        if cap:  # 0 stops the batch, whatever was granted
+            cap += _extra(conn, week)
         used = sum(_used(conn, week))
         if used >= cap and waiting(conn):
             raise CapReached(week)
@@ -370,6 +402,7 @@ def _shorten(conn: Connection, item: dict, fact: dict, target: dict | None) -> l
         and target["doc"]["trust"] == "pipeline"
         and target["kind"] in CURRENT_KINDS
         and all(target[k] == fact[k] for k in ("scope", "project_id", "epic_id"))
+        and not memory_contradictions.unsettled(conn, target["id"])
     )
     memory._save(
         conn,
@@ -418,7 +451,9 @@ def _apply_item(conn: Connection, item: dict, fact: dict, target: dict | None) -
         memory._save(conn, "retire", fact, BY, "agent", state="retired", reason=reason)
         return ["retired"]
     if relation == "contradiction":
-        _note(conn, "contradict", fact, f"contradicts {target['id']}")
+        if not memory_contradictions.report(conn, fact, target, BY, "agent"):
+            # a known pair: the row still marks the candidate as processed
+            _note(conn, "contradict", fact, f"contradicts {target['id']}")
         return ["contradiction"]
     if target["kind"] == "owner_rule":
         _note(conn, "propose", fact, f"same as owner rule {target['id']}")
@@ -459,6 +494,10 @@ def apply(engine: Engine, plan: Plan, accepted: dict[str, dict], refused: list[s
             stale = fact_id in changed or target_id in changed
             # an earlier item of this run may have replaced the target
             if stale or (target and target["state"] not in memory.LIVE_STATES):
+                counts["skipped"] += 1
+                continue
+            # opened during the model call: it changes no updated_at of an ordinary fact
+            if memory_contradictions.unsettled(conn, fact_id):
                 counts["skipped"] += 1
                 continue
             counts.update(_apply_item(conn, item, rows[fact_id], target))
@@ -535,12 +574,14 @@ def status(engine: Engine, settings: dict) -> dict:
         count = waiting(conn)
         running = conn.scalar(select(r.id).where(r.state == "running").limit(1)) is not None
         used = this_week["tokens_in"] + this_week["tokens_out"]
+        extra = _extra(conn, week)
+        limit = cap + extra if cap else 0
         state = "on"
         if not model:
             state = "off"
         elif running:
             state = "running"
-        elif used >= cap or (count and used + _estimate(_build(conn)[0]) >= cap):
+        elif used >= limit or (count and used + _estimate(_build(conn)[0]) >= limit):
             state = f"cap reached, continues {(week + timedelta(weeks=1)).date()}"
         query = select(memory_runs).order_by(r.id.desc()).limit(SHOWN_RUNS)
         runs = [dict(row) for row in conn.execute(query).mappings()]
@@ -550,6 +591,7 @@ def status(engine: Engine, settings: dict) -> dict:
         "week": this_week,
         "weeks": earlier,
         "cap": cap,
+        "extra": extra,
         "waiting": count,
         "runs": runs,
     }

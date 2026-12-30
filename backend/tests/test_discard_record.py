@@ -200,7 +200,6 @@ def test_only_a_human_or_the_coordinator(client, world, monkeypatch, role, by, s
     with session_scope(client.app.state.engine) as db:
         db.get(Project, db.get(Story, sid).project_id).coordinator = "boss"
     monkeypatch.setattr(auth, "caller_role", lambda request: role)
-    monkeypatch.setattr(discards, "caller_role", lambda request: role)
     res = call(client, "discard", sid, by=by, reason="r")
     assert res.status_code == status, res.text
     assert bool(records(client, sid)) == (status == 200)

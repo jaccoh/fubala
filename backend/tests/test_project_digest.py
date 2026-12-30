@@ -163,3 +163,41 @@ def test_epic_story_and_agent_scope_writes(tmp_path, monkeypatch):
 
         text = _digest_text(d)
         assert f"epic scope writes:\n- {epic['id']} E2: updated in_scope at " in text
+
+
+def test_gate_decisions_of_the_last_week(env, tmp_path):
+    pid = _project(env, tmp_path, "p")
+    a = _story(env, pid, "A")
+    b = _story(env, pid, "B")
+
+    def decision(role, **kw):
+        return {"decision": "approve", "gate": "code", "by": "x", "actor_role": role, **kw}
+
+    events = [
+        (a, "status", {"to": "done", "approved_by": "old"}, 3),
+        (a, "gate_decision", decision("human", override_verify=True), 3),
+        (a, "gate_decision", decision("agent"), 8),
+        (b, "gate_decision", decision("auto", review_skipped=True), 0),
+        (b, "gate_decision", decision("agent"), 0),
+    ]
+    with Session(env.app.state.engine) as db:
+        for sid, kind, data, age_days in events:
+            at = utcnow() - timedelta(days=age_days)
+            db.add(StoryEvent(story_id=sid, kind=kind, data=json.dumps(data), created_at=at))
+        db.commit()
+
+    # the week does not follow `since`
+    d = _digest(env, pid, since=utcnow().isoformat()).json()
+    g = d["gate_decisions"]
+    assert g["roles"] == {"human": 1, "agent": 1, "auto": 1, "legacy": 0, "not_recorded": 1}
+    assert (g["overrides"], g["review_skipped"]) == (1, 1)
+    assert [(r["story_id"], r["title"]) for r in g["decisions"] if r["override_verify"]] == [
+        (a, "A")
+    ]
+    assert [r["story_id"] for r in g["decisions"] if r["review_skipped"]] == [b]
+
+    from app.mcp_tools import _digest_text
+
+    text = _digest_text(d)
+    assert "human 1, agent 1, auto 1, legacy 0, not_recorded 1; overrides 1" in text
+    assert f"- {b} approved (automatic), review skipped" in text

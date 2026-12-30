@@ -1,5 +1,6 @@
 import { useState } from "react";
 
+import { api } from "@/api";
 import { useStore } from "@/store";
 import type { Project, Story } from "@/types";
 
@@ -17,6 +18,13 @@ export interface AcceptForm {
   title: string;
   description: string;
   acceptance: string;
+}
+
+/** The list row holds no long texts: Accept fetches the story it edits. */
+export async function loadAccept(id: string): Promise<{ story: Story; form: AcceptForm }> {
+  const story = await api.getStory(id);
+  const { title, description = "", acceptance = "" } = story;
+  return { story, form: { title, description, acceptance } };
 }
 
 /** Only the non-blank fields that differ from the story; blanks never erase. */
@@ -77,6 +85,53 @@ export function DeclineForm({
   );
 }
 
+export function AcceptFields({
+  form,
+  onForm,
+  onSubmit,
+  onCancel,
+  busy,
+}: {
+  form: AcceptForm;
+  onForm: (v: AcceptForm) => void;
+  onSubmit: () => void;
+  onCancel: () => void;
+  busy?: boolean;
+}) {
+  return (
+    <div className="space-y-2">
+      <input
+        value={form.title}
+        onChange={(e) => onForm({ ...form, title: e.target.value })}
+        placeholder="Title"
+        className={INPUT}
+      />
+      <textarea
+        value={form.description}
+        onChange={(e) => onForm({ ...form, description: e.target.value })}
+        placeholder="Description"
+        rows={3}
+        className={INPUT}
+      />
+      <textarea
+        value={form.acceptance}
+        onChange={(e) => onForm({ ...form, acceptance: e.target.value })}
+        placeholder="Acceptance criteria"
+        rows={2}
+        className={INPUT}
+      />
+      <div className="flex gap-2">
+        <button type="button" disabled={busy} onClick={onSubmit} className={SUBMIT}>
+          Accept
+        </button>
+        <button type="button" onClick={onCancel} className={GHOST}>
+          Cancel
+        </button>
+      </div>
+    </div>
+  );
+}
+
 type Mode = "accept" | "decline" | "merge" | null;
 
 /** Accept / Decline / Merge into controls for one unrefined Intake card.
@@ -92,11 +147,8 @@ export function IntakeTriage({
   const declineStory = useStore((s) => s.declineStory);
   const mergeIntoStory = useStore((s) => s.mergeIntoStory);
   const [mode, setMode] = useState<Mode>(null);
-  const [form, setForm] = useState<AcceptForm>({
-    title: story.title,
-    description: story.description,
-    acceptance: story.acceptance,
-  });
+  const [fetched, setFetched] = useState<Story | null>(null);
+  const [form, setForm] = useState<AcceptForm>({ title: "", description: "", acceptance: "" });
   const [reason, setReason] = useState("");
   const [target, setTarget] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -119,58 +171,44 @@ export function IntakeTriage({
     setError(null);
     setMode(m);
   };
+  const openAccept = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const loaded = await loadAccept(story.id);
+      setFetched(loaded.story);
+      setForm(loaded.form);
+      setMode("accept");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   return (
     <div className="mt-1.5 space-y-2 text-xs">
       {mode === null && (
         <div className="flex flex-wrap gap-2">
-          <button type="button" onClick={() => open("accept")} className={GHOST}>
+          <button type="button" disabled={busy} onClick={openAccept} className={GHOST}>
             Accept
           </button>
-          <button type="button" onClick={() => open("decline")} className={GHOST}>
+          <button type="button" disabled={busy} onClick={() => open("decline")} className={GHOST}>
             Decline
           </button>
-          <button type="button" onClick={() => open("merge")} className={GHOST}>
+          <button type="button" disabled={busy} onClick={() => open("merge")} className={GHOST}>
             Merge into
           </button>
         </div>
       )}
-      {mode === "accept" && (
-        <div className="space-y-2">
-          <input
-            value={form.title}
-            onChange={(e) => setForm({ ...form, title: e.target.value })}
-            placeholder="Title"
-            className={INPUT}
-          />
-          <textarea
-            value={form.description}
-            onChange={(e) => setForm({ ...form, description: e.target.value })}
-            placeholder="Description"
-            rows={3}
-            className={INPUT}
-          />
-          <textarea
-            value={form.acceptance}
-            onChange={(e) => setForm({ ...form, acceptance: e.target.value })}
-            placeholder="Acceptance criteria"
-            rows={2}
-            className={INPUT}
-          />
-          <div className="flex gap-2">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => run(() => acceptStory(story.id, by, acceptEdits(story, form)))}
-              className={SUBMIT}
-            >
-              Accept
-            </button>
-            <button type="button" onClick={() => open(null)} className={GHOST}>
-              Cancel
-            </button>
-          </div>
-        </div>
+      {mode === "accept" && fetched && (
+        <AcceptFields
+          form={form}
+          onForm={setForm}
+          busy={busy}
+          onSubmit={() => run(() => acceptStory(story.id, by, acceptEdits(fetched, form)))}
+          onCancel={() => open(null)}
+        />
       )}
       {mode === "decline" && (
         <DeclineForm

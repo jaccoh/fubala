@@ -13,7 +13,15 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, StringConstraints
 from sqlmodel import Session, select
 
-from .. import memory, memory_batch, memory_export, memory_pack, memory_sources
+from .. import (
+    memory,
+    memory_batch,
+    memory_brief,
+    memory_contradictions,
+    memory_export,
+    memory_pack,
+    memory_sources,
+)
 from ..auth import caller_role
 from ..db import session_scope
 from ..guardrails import secret_pattern_name
@@ -103,13 +111,23 @@ class FactIn(BaseModel):
     valid_from: date_ | None = None
     carried_by: str | None = None
     tags: list[str] = []
-    relation: Annotated[str, StringConstraints(pattern=r"^(same|addition|replaces:.+)$")] | None = (
-        None
-    )
+    relation: (
+        Annotated[str, StringConstraints(pattern=r"^(same|addition|(replaces|contradicts):.+)$")]
+        | None
+    ) = None
 
 
 class StateIn(BaseModel):
     action: Literal["accept", "confirm", "doubt", "retire", "restore"]
+    by: NonBlank
+    reason: NonBlank
+    quote: str | None = None
+    date: date_ | None = None
+
+
+class SettleIn(BaseModel):
+    action: Literal["replace", "retire", "keep_both", "ask_owner"]
+    loser: str | None = None
     by: NonBlank
     reason: NonBlank
     quote: str | None = None
@@ -125,6 +143,79 @@ class SearchIn(BaseModel):
     since: datetime | None = None
     limit: int = Field(default=10, ge=1, le=50)
     sources: Literal["facts", "texts"] | None = None
+
+
+class MigrateIn(BaseModel):
+    project: NonBlank
+    by: NonBlank
+    mode: Literal["preview", "apply"]
+    extra_tokens: int | None = Field(default=None, ge=1, le=10_000_000)
+
+
+class AcceptRulesIn(BaseModel):
+    project: NonBlank
+    by: NonBlank
+    list_id: NonBlank
+    quote: NonBlank
+    date: date_
+    exceptions: list[str] = []
+    also_accept: list[str] = []
+
+
+def _privileged_project(conn, role: str, by: str, project: str) -> str:
+    """The project's id; 403 unless a human or its coordinator asks."""
+    with Session(bind=conn) as db:
+        project_id = _resolve_project_ref(db, project)
+    if not memory._is_privileged(conn, role, by, "project", project_id, None):
+        raise HTTPException(403, "needs a human or the project's coordinator")
+    return project_id
+
+
+@router.post("/migrate-brief")
+def migrate_brief(payload: MigrateIn, request: Request) -> dict:
+    apply = payload.mode == "apply"
+    if payload.extra_tokens is not None and not apply:
+        raise HTTPException(422, "extra_tokens goes with mode apply")
+    engine = request.app.state.engine
+    owner_name = load_settings(engine)["owner_name"] or ""
+    role = caller_role(request)
+    with memory.transaction(engine) as conn:
+        return memory_brief.migrate(
+            conn,
+            project_id=_privileged_project(conn, role, payload.by, payload.project),
+            by=payload.by,
+            role=role,
+            apply=apply,
+            extra_tokens=payload.extra_tokens,
+            owner_name=owner_name,
+        )
+
+
+@router.get("/owner-rules")
+def list_owner_rules(request: Request, project: str) -> dict:
+    with memory.transaction(request.app.state.engine) as conn:
+        with Session(bind=conn) as db:
+            found, _ = _scope(db, project, None)
+        if not found:
+            raise HTTPException(422, "Unknown or ambiguous project")
+        return memory_brief.owner_rules(conn, found[0])
+
+
+@router.post("/owner-rules/accept")
+def accept_owner_rules(payload: AcceptRulesIn, request: Request) -> dict:
+    role = caller_role(request)
+    with memory.transaction(request.app.state.engine) as conn:
+        return memory_brief.accept_owner_rules(
+            conn,
+            project_id=_privileged_project(conn, role, payload.by, payload.project),
+            by=payload.by,
+            role=role,
+            list_id=payload.list_id,
+            quote=payload.quote,
+            day=payload.date.isoformat(),
+            exceptions=payload.exceptions,
+            also_accept=payload.also_accept,
+        )
 
 
 @router.post("/facts", status_code=201)
@@ -187,6 +278,14 @@ def set_fact_state(fact_id: str, payload: StateIn, request: Request) -> dict:
     with memory.transaction(request.app.state.engine) as conn:
         return memory.set_state(
             conn, fact_id, role=caller_role(request), **payload.model_dump(mode="json")
+        )
+
+
+@router.post("/contradictions/{contradiction_id}")
+def settle_contradiction(contradiction_id: str, payload: SettleIn, request: Request) -> dict:
+    with memory.transaction(request.app.state.engine) as conn:
+        return memory_contradictions.settle(
+            conn, contradiction_id, role=caller_role(request), **payload.model_dump(mode="json")
         )
 
 

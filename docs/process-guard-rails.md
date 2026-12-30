@@ -30,6 +30,24 @@ Every request resolves to one role (`resolve_caller` in `backend/app/auth.py`):
 `GET /auth/whoami` (tool `whoami`) returns `{role, bootstrap}`. Story and epic events record
 the caller as `actor_role`.
 
+### Gate decisions
+
+Every approval, rejection, discard, retry to `human_review` and train force-merge adds a
+`gate_decision` event (`backend/app/gate_decisions.py`): `decision`, `gate`, `by`,
+`actor_role`, `actor_label` (human token only), `reason`, `override_verify` and
+`review_skipped` (a code approval with no AI review verdict since the story last went to
+`executing`). The role comes from the request, never from the body; automatic approvals are
+`auto`. A conflict round is no approval and records none. This only records: it adds no
+gate and no permission.
+
+MCP forwards the caller's identity to the in-process API **for recording only**: a human
+token through `/mcp` is recorded as `human` and still authorised as `agent`. The role shows
+which token was used, so an agent holding a human token is recorded as the owner.
+
+`get_story` and the story page show each decision in plain words, for example "approved by
+<label> (owner)", "(agent)", "(automatic)". An older event without a role reads
+"(role not recorded)".
+
 A refused action returns 403 with
 `human-only action <action>: agents are refused; <hint>`. `require_human` allows `human`
 and `legacy`; `require_human_token` allows only `human`.
@@ -159,7 +177,10 @@ All three are human-only, and their events carry `actor_role`.
 - `tier_moves`: tier raises after spec and vetoes, with their reasons;
 - `epic_scope_writes`: epic scope and status writes made by agents;
 - `scope_verdicts`: a count per diff verdict;
-- `proposals`: every `proposed` story, whatever its age, with its `proposal` fields.
+- `proposals`: every `proposed` story, whatever its age, with its `proposal` fields;
+- `gate_decisions`: the gate decisions of the last 7 days, whatever `since` says: counts per
+  role (including `not_recorded`), verify overrides, skipped reviews and one row per
+  decision with its story.
 
 ## Review cadence
 

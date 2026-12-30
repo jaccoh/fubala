@@ -12,6 +12,7 @@ from sqlalchemy import (
     and_,
     case,
     cast,
+    exists,
     func,
     insert,
     literal,
@@ -27,7 +28,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import OperationalError
 
-from . import memory_sources
+from . import memory_contradictions, memory_sources
 from .guardrails import redact_secrets
 from .memory_index import source_body
 from .memory_models import (
@@ -50,6 +51,15 @@ SNIPPET_CHARS = 240
 TEXT_PROJECT = case(
     (memory_texts.c.source_type == "brief", memory_texts.c.project_id),
     else_=Story.project_id,
+)
+# a landing is what the capture ledger says it is, never what the text says
+IS_LANDING = exists().where(
+    memory_captures.c.fact_id == memory_facts.c.id, memory_captures.c.moment == "landed"
+)
+# something other than a capture or a repeat happened to the fact
+PROCESSED = exists().where(
+    memory_log.c.fact_id == memory_facts.c.id,
+    memory_log.c.action.not_in(("create", "renew")),
 )
 LIVE_STATES = ("current", "doubtful", "candidate")
 STATE_ORDER = {"current": 0, "doubtful": 1, "candidate": 2, "replaced": 3, "retired": 3}
@@ -147,6 +157,8 @@ def _save(
         .values({k: changed[k] for k in ("kind", "state", "doc", "updated_at")})
     )
     _log(conn, action, fact, changed, by, role, reason, owner)
+    if changed["state"] in ("replaced", "retired") and changed["state"] != fact["state"]:
+        memory_contradictions.on_gone(conn, changed, by, role, reason)
     return changed
 
 
@@ -190,8 +202,12 @@ def capture(
     *,
     fact: dict | None = None,
     skipped: str | None = None,
+    tags: list[str] | None = None,
+    by: str = "memory-capture",
+    role: str = "agent",
 ) -> bool:
-    """Ledger one event and store its candidate; False when already ledgered.
+    """Ledger one event and store its fact, current for a landing, else a
+    candidate; False when already ledgered.
     No similarity check: repeats stay separate, to be counted later."""
     now = datetime.now(UTC)
     fact_id = f"m-{secrets.token_hex(6)}" if fact else None
@@ -207,12 +223,12 @@ def capture(
         stored = {
             **fact,
             "id": fact_id,
-            "state": "candidate",
+            "state": "current" if moment == "landed" else "candidate",
             "doc": {
                 **fact["doc"],
                 "trust": "pipeline",
                 "carried_by": None,
-                "tags": [],
+                "tags": tags or [],
                 "confirmed_at": now.isoformat(),
                 "replaced_by": None,
                 "doubt_reason": None,
@@ -221,7 +237,7 @@ def capture(
             "updated_at": now,
         }
         conn.execute(insert(memory_facts).values(stored))
-        _log(conn, "create", None, stored, "memory-capture", "agent")
+        _log(conn, "create", None, stored, by, role)
     return True
 
 
@@ -276,6 +292,22 @@ def remember(
         renewed = _save(conn, "renew", fact, by, role, doc={"confirmed_at": now.isoformat()})
         return "renewed", present(renewed)
 
+    contradicted = None
+    if relation and relation.startswith("contradicts:"):
+        contradicted = _locked(conn, relation.removeprefix("contradicts:"))
+        if (
+            contradicted is None
+            or contradicted["state"] not in LIVE_STATES
+            or (
+                "general" not in (scope, contradicted["scope"])
+                and (scope, project_id, epic_id)
+                != tuple(contradicted[k] for k in ("scope", "project_id", "epic_id"))
+            )
+        ):
+            raise HTTPException(
+                422, "contradicts needs a live fact in the same scope, or one side general"
+            )
+
     replaced = None
     if relation and relation.startswith("replaces:"):
         wanted = relation.removeprefix("replaces:")
@@ -300,6 +332,13 @@ def remember(
             elif overlap >= SIMILAR_OVERLAP:
                 similar.append((overlap, fact))
         similar.sort(key=lambda pair: -pair[0])
+        if equal and contradicted:
+            if equal[0]["id"] == contradicted["id"]:
+                raise HTTPException(422, "a fact cannot contradict itself")
+            doc = {"confirmed_at": now.isoformat()}
+            renewed = _save(conn, "renew", equal[0], by, role, doc=doc)
+            memory_contradictions.report(conn, renewed, contradicted, by, role)
+            return "renewed", present(renewed)
         if equal:
             return renew(equal[0])
         if relation == "same":
@@ -309,12 +348,12 @@ def remember(
             if fact["kind"] == "owner_rule" and not privileged:
                 raise HTTPException(403, "renewing an owner_rule needs a human or a coordinator")
             return renew(fact)
-        if similar and relation != "addition":
+        if similar and relation != "addition" and not contradicted:
             raise HTTPException(
                 409,
                 {
-                    "message": "similar facts exist: repeat with relation same, addition "
-                    "or replaces:<id>",
+                    "message": "similar facts exist: repeat with relation same, addition, "
+                    "replaces:<id> or contradicts:<id>",
                     "facts": [
                         {
                             "id": f["id"],
@@ -358,6 +397,8 @@ def remember(
             state="replaced",
             doc={"replaced_by": fact["id"]},
         )
+    if contradicted:
+        memory_contradictions.report(conn, fact, contradicted, by, role)
     return "created", present(fact)
 
 
@@ -386,6 +427,8 @@ def set_state(
     unshorten = action == "restore" and fact["state"] in LIVE_STATES
     if fact["state"] not in sources or (unshorten and not fact["doc"].get("shortened_by")):
         raise HTTPException(409, f"cannot {action} a {fact['state']} fact")
+    if action in ("accept", "confirm"):
+        memory_contradictions.guard(conn, fact)
     owner = None
     if fact["kind"] == "owner_rule" and action in ("retire", "restore"):
         if not (quote or "").strip() or not date:
@@ -416,6 +459,8 @@ def set_state(
     changed = _save(
         conn, action, fact, by, role, state=target, doc=doc, reason=reason, owner=owner
     )
+    if action == "accept" and changed["kind"] == "owner_rule":
+        memory_contradictions.reapply(conn, changed, by, role)
     return present(changed)
 
 
@@ -629,8 +674,8 @@ def _relevance(
 def _facts(conn: Connection, ids: list[str]) -> dict[tuple, dict]:
     if not ids:
         return {}
-    rows = conn.execute(select(memory_facts).where(memory_facts.c.id.in_(ids))).mappings()
-    return {("fact", row["id"]): dict(row) for row in rows}
+    query = select(memory_facts, IS_LANDING.label("landing")).where(memory_facts.c.id.in_(ids))
+    return {("fact", row["id"]): dict(row) for row in conn.execute(query).mappings()}
 
 
 def _fact_hit(row: dict) -> dict:
@@ -707,11 +752,47 @@ def _repeats_story(fact: dict, story_ids: set[str]) -> bool:
     or owner_rule says more than its story and always stays."""
     source = fact["doc"].get("source") or {}
     return (
-        fact["state"] == "candidate"
+        not fact["landing"]
+        and fact["state"] == "candidate"
         and fact["kind"] in ("fact", "decision")
         and source.get("type") == "story"
         and source.get("id") in story_ids
     )
+
+
+def _one_per_story(
+    keys: list[tuple], facts: dict[tuple, dict], story_ids: dict[tuple, str | None]
+) -> tuple[list[tuple], dict[tuple, dict], set[tuple]]:
+    """A story with a matching landing appears once, at the place of its highest
+    hit among its landings and texts. Returns the keys, for each text kept the
+    landing whose state it carries, and the landings that stand in for a text."""
+
+    def story_of(key: tuple) -> str | None:
+        if key[0] != "fact":
+            return story_ids.get(key)
+        return facts[key]["doc"]["source"]["id"] if facts[key]["landing"] else None
+
+    landings = [key for key in keys if key[0] == "fact" and facts[key]["landing"]]
+    landings.sort(key=lambda key: facts[key]["doc"]["source"]["at"], reverse=True)
+    best: dict[str, tuple] = {}  # best state, then newest
+    for key in sorted(landings, key=lambda key: STATE_ORDER[facts[key]["state"]]):
+        best.setdefault(story_of(key), key)
+    with_text = {story_of(key) for key in keys if key[0] != "fact"}
+    kept, marks, stand_ins, seen = [], {}, set(), set()
+    for key in keys:
+        story = story_of(key)
+        if story not in best:
+            kept.append(key)
+        elif story not in seen:
+            seen.add(story)
+            if key[0] == "fact":
+                kept.append(best[story])
+                if story in with_text:
+                    stand_ins.add(best[story])
+            else:
+                kept.append(key)
+                marks[key] = facts[best[story]]
+    return kept, marks, stand_ins
 
 
 def search(
@@ -721,35 +802,53 @@ def search(
     text_filters: list | None,
     limit: int,
 ) -> list[dict]:
-    """Checked facts (current, then doubtful), then candidates and texts in one
-    order, then replaced and retired facts; a None filter list leaves that kind
-    out. Checked facts take at most half of `limit` unless texts leave places
-    unused. A candidate that repeats a story in the answer is left out."""
+    """Facts and texts in one order: more matched words first; at equal words
+    current, then doubtful, then candidates, landings and texts; then the rank
+    score. Replaced and retired facts are last; a None filter list leaves that
+    kind out. Checked facts take at most half of `limit` unless texts leave
+    places unused. A candidate that repeats a story in the answer is left out,
+    and a landed story appears once."""
     word_lists = [words for p in phrasings if (words := _search_words(conn, p))]
     relevance, story_ids = _relevance(conn, word_lists, fact_filters, text_filters)
     facts = _facts(conn, [key[1] for key in relevance if key[0] == "fact"])
-    checked, rest, old = [], [], []
-    for key in sorted(relevance, key=relevance.get):
-        if key[0] != "fact":
-            rest.append(key)
-        elif key in facts:
-            state = facts[key]["state"]
-            group = {"current": checked, "doubtful": checked, "candidate": rest}.get(state, old)
-            group.append(key)
-    checked.sort(key=lambda key: STATE_ORDER[facts[key]["state"]])  # stable
-    checked = checked[: max((limit + 1) // 2, limit - len(story_ids))]
-    rest += old
+
+    def order(key):
+        state = facts[key]["state"] if key in facts else "candidate"  # texts too
+        old = state in ("replaced", "retired")
+        # a landing competes by relevance, or it would take a decision's place
+        if not old and key in facts and facts[key]["landing"]:
+            state = "candidate"
+        coverage, score, _ = relevance[key]
+        return old, coverage, STATE_ORDER[state], score, key
+
+    ranked = sorted((key for key in relevance if key[0] != "fact" or key in facts), key=order)
+    ranked, marks, stand_ins = _one_per_story(ranked, facts, story_ids)
+    checked = [
+        key
+        for key in ranked
+        if key in facts
+        and not facts[key]["landing"]
+        and facts[key]["state"] in ("current", "doubtful")
+    ]
+    # a landing that stands in for its story's text keeps that text's place
+    texts_left = sum(key[0] != "fact" or key in stand_ins for key in ranked)
+    dropped = set(checked[max((limit + 1) // 2, limit - texts_left) :])
+    ranked = [key for key in ranked if key not in dropped]
     # a freed place can bring in a text that repeats another candidate
     while True:
-        shown = rest[: limit - len(checked)]
-        stories = {story_ids[key] for key in shown if story_ids.get(key)}
-        repeats = {key for key in shown if key in facts and _repeats_story(facts[key], stories)}
+        keys = ranked[:limit]
+        stories = {story_ids[key] for key in keys if story_ids.get(key)}
+        repeats = {key for key in keys if key in facts and _repeats_story(facts[key], stories)}
         if not repeats:
             break
-        rest = [key for key in rest if key not in repeats]
-    keys = checked + shown
+        ranked = [key for key in ranked if key not in repeats]
     words = [word for words in word_lists for word in words]
     texts = _text_hits(conn, [key for key in keys if key[0] != "fact"], words)
     hits = {(hit["type"], hit["id"]): hit for hit in texts}
+    for key, fact in marks.items():
+        if key in hits:
+            hits[key] |= {"fact_id": fact["id"], "fact_state": fact["state"]}
+            if reason := fact["doc"].get("doubt_reason"):
+                hits[key]["doubt_reason"] = reason
     hits |= {key: _fact_hit(facts[key]) for key in keys if key in facts}
     return [hits[key] for key in keys if key in hits]

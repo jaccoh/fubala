@@ -1,14 +1,14 @@
 import { useState } from "react";
 
 import { useStore } from "@/store";
-import type { StoryDetail, StoryEvent } from "@/types";
+import { lightStory, type StoryDetail, type StoryEvent } from "@/types";
 import { parseServerTime } from "@/utils/parseServerTime";
 
 /**
  * One history row: timestamp + kind + a best-effort detail pulled out of the
  * event's JSON payload (reason / error / status transition).
  */
-function EventRow({ event }: { event: StoryEvent }) {
+function EventRow({ event, decision }: { event: StoryEvent; decision?: string }) {
   let detail = "";
   try {
     const parsed = JSON.parse(event.data) as Record<string, unknown>;
@@ -32,6 +32,7 @@ function EventRow({ event }: { event: StoryEvent }) {
   } catch {
     /* non-json data */
   }
+  if (event.kind === "gate_decision" && decision) detail = decision;
   return (
     <li className="flex gap-2 text-[11px]">
       <span className="w-16 shrink-0 text-right font-mono text-zinc-600">
@@ -90,7 +91,7 @@ export function StoryNotes({ detail }: { detail: StoryDetail }) {
             const fresh = await liveApi.getStory(detail.id);
             useStore.setState((st) => ({
               stories: st.stories.map((s) =>
-                s.id === fresh.id ? { ...s, ...fresh } : s,
+                s.id === fresh.id ? { ...s, ...lightStory(fresh) } : s,
               ),
             }));
           }}
@@ -111,7 +112,11 @@ export function StoryHistory({ detail }: { detail: StoryDetail }) {
       </h3>
       <ul className="space-y-1">
         {detail.events.map((e) => (
-          <EventRow key={e.id} event={e} />
+          <EventRow
+            key={e.id}
+            event={e}
+            decision={detail.decisions?.find((d) => d.event_id === e.id)?.text}
+          />
         ))}
       </ul>
     </section>

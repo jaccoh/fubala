@@ -1257,6 +1257,31 @@ class PodExecutor:
             self._delete_pod(reason="ended_in_wait")
             return True
 
+    def return_in_wait(
+        self, tree: str, still_waiting: Callable[[], bool]
+    ) -> tuple[bool, str]:
+        """Give the pod back during a long test-slot wait: (returned, reason).
+        A synced `pod` mode pod can hold work of its own, so it must show
+        exactly `tree`, no stash and no other worktree; any error keeps it."""
+        with self._lock:
+            if self._closed or self.disabled or self.pod_name is None or self._kube is None:
+                return False, "no live pod"
+            try:
+                if self.mode == "pod" and self._synced_sha is not None:
+                    if self._tree_of(REPO_DIR) != tree:
+                        return False, "the pod's files differ from the story branch"
+                    if self.git("stash", "list").strip():
+                        return False, "the pod holds a stash"
+                    listing = self.git("worktree", "list", "--porcelain").splitlines()
+                    if sum(x.startswith("worktree ") for x in listing) != 1:
+                        return False, "the pod holds another worktree"
+                if not still_waiting():
+                    return False, "the wait ended"
+                self._delete_pod(reason="returned_in_wait")
+            except Exception as e:  # noqa: BLE001 - when in doubt the pod stays
+                return False, f"check failed: {e}"
+            return True, "returned"
+
     def _setting(self, key: str) -> str:
         return self.settings.get(key) or DEFAULTS[key]
 

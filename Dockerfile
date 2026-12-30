@@ -154,6 +154,9 @@ USER 10003
 ENV HOME=/data/home FUBALA_HOST=0.0.0.0 FUBALA_PORT=8000 \
     FUBALA_DATABASE_PATH=/data/fubala.db UV_CACHE_DIR=/data/cache/uv \
     npm_config_cache=/data/cache/npm
+# glibc keeps freed memory per thread arena and the server has many threads:
+# 4.2 of its 4.7 GB sat in 87 arenas of 64 MB. Two arenas stop the growth.
+ENV MALLOC_ARENA_MAX=2
 EXPOSE 8000
 # tini reaps orphans of detached children (git, verify subprocesses)
 ENTRYPOINT ["tini", "--", "/usr/local/bin/fubala-entrypoint"]

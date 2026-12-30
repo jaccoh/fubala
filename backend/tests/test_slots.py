@@ -30,7 +30,7 @@ from app import runner as runner_mod
 from app.config import Settings
 from app.db import init_db, make_engine
 from app.events import bus
-from app.models import Project, Story, StoryStatus
+from app.models import Project, Story, StoryEvent, StoryStatus
 from app.providers import Delta, GatewayError, Usage
 from app.registry import ProviderRegistry
 from app.runner import SlotPool, StoryRunner
@@ -1685,5 +1685,101 @@ def test_a_short_run_at_max_slots_is_skipped():
         assert pool.holders() == ["p1", "full"] and pool.waiting() == ["capped"]
         capped.cancel()
         await asyncio.gather(capped, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+# ---- backpressure and the order at the test slots --------------------------
+
+
+def _held_setup(tmp_path, monkeypatch, waiting, **settings):
+    """A runner whose test pool reports `waiting` and whose launches are only
+    recorded."""
+    runner = make_runner(tmp_path, SlotGateway(), **{"test_slots": 1, **settings})
+    monkeypatch.setattr(runner._test_pool, "waiting", lambda: list(waiting))
+    launched: list[str] = []
+    monkeypatch.setattr(runner, "_launch", lambda payload, coder: launched.append(payload["id"]))
+    return runner, launched
+
+
+def _story(runner: StoryRunner, story_id: str) -> Story:
+    with Session(runner.engine) as db:
+        return db.get(Story, story_id)
+
+
+def _hold_notes(runner: StoryRunner, story_id: str) -> int:
+    with Session(runner.engine) as db:
+        events = db.exec(select(StoryEvent).where(StoryEvent.story_id == story_id)).all()
+    return sum("test_queue_hold" in e.data for e in events)
+
+
+def test_a_long_test_queue_holds_new_normal_coder_runs_and_says_why(tmp_path, monkeypatch):
+    waiting = ["w1", "w2", "postmerge:p"]
+    runner, launched = _held_setup(tmp_path, monkeypatch, waiting)
+    approved = add_story(runner, "approved", StoryStatus.EXECUTING, spec=MINIMAL_SPEC)
+    rejected = add_story(
+        runner, "rejected", StoryStatus.QUEUED, spec=MINIMAL_SPEC, base_ref="abc"
+    )
+    urgent = add_story(
+        runner, "urgent", StoryStatus.EXECUTING, spec=MINIMAL_SPEC, priority="urgent"
+    )
+    spec_run = add_story(runner, "spec", StoryStatus.QUEUED)
+    interrupted = add_story(
+        runner, "interrupted", StoryStatus.EXECUTING, spec=MINIMAL_SPEC, base_ref="abc"
+    )
+    before = _story(runner, approved).updated_at
+
+    asyncio.run(runner._tick(8))
+    asyncio.run(runner._tick(8))
+
+    assert set(launched) == {urgent, spec_run, interrupted}
+    for sid, status in ((approved, StoryStatus.EXECUTING), (rejected, StoryStatus.QUEUED)):
+        story = _story(runner, sid)
+        assert (story.status, story.error) == (status, "waits: 2 stories queue for tests")
+        assert _hold_notes(runner, sid) == 1
+    assert _story(runner, approved).updated_at == before
+    with Session(runner.engine) as db:
+        assert not runner._could_be_picked_up(db, db.get(Story, rejected))
+
+    waiting.remove("w2")  # below the limit again
+    launched.clear()
+    asyncio.run(runner._tick(8))
+    assert {approved, rejected} <= set(launched)
+    assert _story(runner, approved).error is None
+    assert _story(runner, rejected).error is None
+
+
+@pytest.mark.parametrize(
+    ("settings", "held"),
+    [
+        ({}, True),  # 2 x test_slots = 2
+        ({"test_slots": 2}, False),  # the default follows: 4
+        ({"max_waiting_for_tests": 0}, False),
+        ({"max_waiting_for_tests": 3}, False),
+        ({"max_waiting_for_tests": 1}, True),
+    ],
+)
+def test_the_queue_limit_setting(tmp_path, monkeypatch, settings, held):
+    runner, launched = _held_setup(tmp_path, monkeypatch, ["w1", "w2"], **settings)
+    sid = add_story(
+        runner, "s", StoryStatus.EXECUTING, spec=MINIMAL_SPEC,
+        error="waits: 9 stories queue for tests",
+    )
+    asyncio.run(runner._tick(8))
+    assert (launched == []) == held
+    assert (_story(runner, sid).error is not None) == held
+
+
+def test_the_test_pool_grants_urgent_first_then_the_longest_waiting():
+    async def scenario() -> None:
+        sig, granted = Signal(), []
+        pool = SlotPool("test", 1, sig.poke)
+        await pool.acquire("holder", project_id="p")
+        for sid, urgent in (("old", False), ("new", False), ("urgent", True)):
+            await _queue(pool, sig, sid, granted, project_id="p", urgent=urgent)
+        for holder, count in (("holder", 1), ("urgent", 2), ("old", 3)):
+            pool.release(holder)
+            await sig.until(lambda count=count: len(granted) == count)
+        assert granted == ["urgent", "old", "new"]
 
     asyncio.run(scenario())

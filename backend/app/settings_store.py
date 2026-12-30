@@ -42,6 +42,9 @@ DEFAULTS: dict[str, Any] = {
     # model_slots for one release (DEPRECATED_ALIASES below).
     "model_slots": 2,
     "test_slots": 2,
+    # no new normal coder run while this many stories wait for a test slot;
+    # None = 2 x test_slots, 0 = off
+    "max_waiting_for_tests": None,
     "story_poll_interval": 0.5,
     "auto_approve_after_ai_review": False,
     "project_root": None,  # enables read-only filesystem tools when set

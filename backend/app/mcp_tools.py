@@ -36,6 +36,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import Field
 
+from .auth import ACTOR_SCOPE_KEY, actor_fields
 from .brief import approx_tokens, extract_section
 from .workspaces import diff_file_stats
 
@@ -48,6 +49,11 @@ WAIT_MAX_S = 1500
 _APP = None
 _CURRENT_TOOL: contextvars.ContextVar[str] = contextvars.ContextVar(
     "mcp_current_tool", default="-"
+)
+
+# who made the running tool call; forwarded to the REST API for the record
+_ACTOR: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "mcp_actor", default=None
 )
 
 # every function registered by build_mcp_server, in definition order
@@ -75,8 +81,16 @@ def _tool(fn):
                 kwargs[param] = kwargs.pop(word)
         token = _CURRENT_TOOL.set(fn.__name__)
         try:
+            request = kwargs["ctx"].request_context.request
+        except (KeyError, AttributeError, ValueError):  # no ctx, or no request
+            request = None
+        # a nested tool call gets no ctx and keeps the outer caller
+        actor = _ACTOR.set(actor_fields(request)) if request is not None else None
+        try:
             return await fn(*args, **kwargs)
         finally:
+            if actor is not None:
+                _ACTOR.reset(actor)
             _CURRENT_TOOL.reset(token)
 
     TOOLS.append(wrapper)
@@ -86,8 +100,14 @@ def _tool(fn):
 def _client(timeout: float) -> httpx.AsyncClient:
     if _APP is None:
         raise RuntimeError("MCP tools are not bound to an app (call bind_app)")
+    app = _APP
+    if (actor := _ACTOR.get()) is not None:
+
+        async def app(scope, receive, send, inner=_APP):
+            await inner({**scope, ACTOR_SCOPE_KEY: actor}, receive, send)
+
     return httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=_APP, client=("127.0.0.1", 0)),
+        transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 0)),
         base_url="http://fubala" + API_PREFIX,
         timeout=timeout,
     )
@@ -372,7 +392,9 @@ def _render_my_work(data: dict) -> str:
         + f" ({i.get('story_id')})"
         + "".join(
             f"\n    {f['id']} [{f['kind']}] {' '.join(f['text'].split())}"
-            f" (story {f['story_id'] or '-'})"
+            f" (story {', '.join(f.get('story_ids') or []) or f['story_id'] or '-'})"
+            + (f" source: {f['source']}, {f['date'] or '-'}" if "source" in f else "")
+            + (f' quote: "{f["quote"]}"' if f.get("quote") else "")
             for f in i.get("facts") or []
         )
         + (
@@ -809,6 +831,7 @@ async def list_stories(
     updated_since: str | None = None,
     raw: bool = False,
     merged: str | None = None,
+    light: bool = False,
 ) -> str:
     """List stories, filtered by status
     (unrefined|backlog|queued|in_progress|ai_review|executing|human_review|landing|done|failed|blocked|superseded|proposed|waiting),
@@ -818,18 +841,20 @@ async def list_stories(
     (yes|no|discarded|no_code|not_checked|unmerged; unmerged = no, discarded or
     not_checked). The text output shows at most 25 stories: use raw=true for
     the full list. An unfiltered call returns
-    every story with its full text: always filter, or use get_story for one id."""
+    every story with its full text: always filter, or use get_story for one id.
+    light=true returns the light list (GET /stories?view=light) as JSON: every
+    matching story without its long texts, null fields left out."""
     params = {
         k: v
         for k, v in (
             ("status", status), ("project", project), ("updated_since", updated_since),
-            ("merged", merged),
+            ("merged", merged), ("view", "light" if light else None),
         )
         if v
     }
     path = "/stories" + (f"?{urlencode(params)}" if params else "")
     stories = await _get(path)
-    if raw:
+    if raw or light:
         return _raw(stories)
     if not stories:
         return "no stories" + (f" with status {status}" if status else "")
@@ -866,6 +891,15 @@ def _coder_note_block(story: dict) -> str | None:
     return None
 
 
+def _decisions_section(story: dict) -> str | None:
+    rows = story.get("decisions")
+    if not rows:
+        return None
+    return "\n## Decisions\n" + "\n".join(
+        f"- {d['at']} {d['gate']} gate: {d['text']}" for d in rows
+    )
+
+
 def _compact_text(story: dict) -> str:
     """Text render of the compact gate view (GET ?view=compact)."""
     parts = [
@@ -889,6 +923,8 @@ def _compact_text(story: dict) -> str:
         cut = " [truncated]" if story.get("spec_truncated") else ""
         parts.append(f"\n## Spec{cut}\n" + story["spec"])
     if section := _coordinator_lines_section(story):
+        parts.append(section)
+    if section := _decisions_section(story):
         parts.append(section)
     verify = story.get("verify")
     if verify:
@@ -960,6 +996,8 @@ async def get_story(
     if story.get("spec"):
         parts.append(f"\n## Spec (v{story['spec_version']})\n" + story["spec"])
     if section := _coordinator_lines_section(story):
+        parts.append(section)
+    if section := _decisions_section(story):
         parts.append(section)
     verify_result = story.get("verify_result")
     evidence = story.get("evidence")
@@ -1098,6 +1136,7 @@ async def story_action(
     consumer_story_id: str = "",
     no_consumer_reason: str = "",
     raw: bool = False,
+    ctx: Context | None = None,
 ) -> str:
     """Act on a story: "queue" (backlog/failed -> queued; starts the pipeline),
     "unqueue", "approve" (the human gate — human_review -> done/merged in
@@ -1231,6 +1270,7 @@ async def approve_story(
     consumer_story_id: str = "",
     no_consumer_reason: str = "",
     raw: bool = False,
+    ctx: Context | None = None,
 ) -> str:
     """Approve a story at the human gate (human_review -> done/merged, or
     -> landing under push+PR delivery). Use only when explicitly instructed by
@@ -1268,7 +1308,9 @@ async def approve_story(
 
 
 @_tool
-async def reject_story(story_id: str, reason: str, raw: bool = False) -> str:
+async def reject_story(
+    story_id: str, reason: str, raw: bool = False, ctx: Context | None = None
+) -> str:
     """Reject a story at the human gate; the reason is fed into the next spec
     run."""
     if not reason:
@@ -1450,7 +1492,12 @@ async def supersede_story(
 
 @_tool
 async def discard_story(
-    story_id: str, by: str, reason: str = "", replaced_by: str = "", raw: bool = False
+    story_id: str,
+    by: str,
+    reason: str = "",
+    replaced_by: str = "",
+    raw: bool = False,
+    ctx: Context | None = None,
 ) -> str:
     """DESTRUCTIVE: discard the worktree and branch of an executed story in
     human_review or failed; it returns to backlog. Requires `by`, the actor
@@ -1508,6 +1555,7 @@ async def retry_story(
     reason: str = "",
     replaced_by: str = "",
     raw: bool = False,
+    ctx: Context | None = None,
 ) -> str:
     """Resume a failed/backlog/queued story at a chosen pipeline stage:
     "ai_review" (code review only — the coder's worktree is reused),
@@ -2126,7 +2174,12 @@ async def land_train_batch_now(
 
 @_tool
 async def force_merge_train_batch(
-    project_id: str, batch_id: str, by: str, reason: str, raw: bool = False
+    project_id: str,
+    batch_id: str,
+    by: str,
+    reason: str,
+    raw: bool = False,
+    ctx: Context | None = None,
 ) -> str:
     """DESTRUCTIVE: merge a green OPEN batch PR even when it touches the forge's CI
     paths, .gitea/ on Gitea (land-now refuses those). Requires `by` and a `reason`; the PR, sha and
@@ -2613,7 +2666,9 @@ async def patch_settings(values: dict, by: str, raw: bool = False) -> str:
     """Change runtime settings. `values` is the PATCH body (e.g.
     {"model_slots": 2, "test_slots": 1}: at most model_slots LLM calls and
     test_slots verify runs at once; max_parallel_stories is a deprecated alias
-    of model_slots; worker_fallback_parallel is the max coder runs on the backend
+    of model_slots; max_waiting_for_tests holds new normal coder runs while that
+    many stories wait for a test slot, default 2 x test_slots, 0 = off;
+    worker_fallback_parallel is the max coder runs on the backend
     node at once when the dev node is full, default 2, 0 = never: stories wait
     for the dev node, only valid with run_executor=pod; worker_pending_limit_s is
     how long such a pod may stay Pending on the dev node before it requeues,
@@ -2908,6 +2963,16 @@ async def update_project_brief(
                 + (", OVER BUDGET" if d.get("over_budget") else "") + ")")
 
 
+def _digest_decision_lines(g: dict | None) -> list[str]:
+    if not g:
+        return []
+    counts = ", ".join(f"{k} {n}" for k, n in g["roles"].items())
+    return [
+        f"gate decisions (7 days): {counts}; overrides {g['overrides']},"
+        f" review skipped {g['review_skipped']}"
+    ] + [f"- {r['story_id']} {r['text']}" for r in g["decisions"]]
+
+
 def _digest_text(d: dict) -> str:
     def row(s: dict) -> str:
         return (
@@ -2938,6 +3003,7 @@ def _digest_text(d: dict) -> str:
         ]
         + ["proposals:"]
         + ([row(s) for s in d["proposals"]] or ["- none"])
+        + _digest_decision_lines(d.get("gate_decisions"))
     )
 
 
@@ -3124,9 +3190,11 @@ def _hit_line(h: dict) -> str:
     if h["type"] == "fact":
         return _fact_line(h)
     story = f" story {h['story_id']} [{h['status']}]" if h["story_id"] else ""
+    fact = f" (fact {h['fact_id']} [{h['fact_state']}])" if h.get("fact_id") else ""
     return (
         f"- {h['type']} {h['id']}{story} {h['date']} project {h['project'] or '-'}:"
-        f" {h['title']}\n  {h['snippet']}"
+        f" {h['title']}{fact}\n  {h['snippet']}"
+        + (f"\n  doubtful: {h['doubt_reason']}" if h.get("doubt_reason") else "")
     )
 
 
@@ -3174,9 +3242,11 @@ async def remember_fact(
     `by`; other agents' facts are stored as candidate. trust: owner |
     coordinator | pipeline | outside. A 409 lists similar facts in the same
     scope: repeat the call with relation "same" (renews the most similar one),
-    "addition" (stores a new fact) or "replaces:<id>" (the old one becomes
-    replaced). Equal text only renews the existing fact. Never put secrets in
-    any field."""
+    "addition" (stores a new fact), "replaces:<id>" (the old one becomes
+    replaced) or "contradicts:<id>" (stores the fact and opens a contradiction
+    with that live fact, of the same scope or with one side general; no 409).
+    Equal text only renews the existing fact. Never put secrets in any
+    field."""
     body = _drop_none(
         by=by,
         kind=kind,
@@ -3237,6 +3307,38 @@ async def set_fact_state(
 
 
 @_tool
+async def settle_contradiction(
+    contradiction_id: str,
+    action: str,
+    by: str,
+    reason: str,
+    loser: str | None = None,
+    owner_quote: str | None = None,
+    owner_date: str | None = None,
+    raw: bool = False,
+) -> str:
+    """Answer a memory contradiction (c-..., see my_work). action: replace (the
+    fact `loser` becomes replaced by the other), retire (retires `loser`),
+    keep_both, or ask_owner (two owner rules only: makes it a question to the
+    owner). Needs a human or a coordinator of both facts' scopes as `by`. An
+    owner_rule loses only with owner_quote and owner_date (YYYY-MM-DD) and is
+    replaced only by an owner_rule. Of two owner rules only the older quote may
+    lose, unless the owner was asked; then every answer needs the quote."""
+    body = _drop_none(
+        action=action, by=by, reason=reason, loser=loser, quote=owner_quote, date=owner_date
+    )
+    path = f"/memory/contradictions/{quote(contradiction_id, safe='')}"
+    data, err = await _call("POST", path, body, "settle contradiction failed")
+    return err or _out(
+        raw,
+        data,
+        lambda d: "\n".join(
+            [f"{d['id']} {d['state']} {d['outcome'] or ''}".rstrip(), *map(_fact_line, d["facts"])]
+        ),
+    )
+
+
+@_tool
 async def search_memory(
     phrasings: list[str],
     scope: str | None = None,
@@ -3251,11 +3353,15 @@ async def search_memory(
     """Search the shared memory (Postgres only). Pass 1 to 6 phrasings of at
     most 200 characters, both in Dutch and in English. Filters only narrow:
     scope, project, epic, kinds, since (updated since, ISO time). limit:
-    default 10, at most 50. Checked facts come first (current, then
-    doubtful); then candidates and stories, specs, notes and current briefs
-    (with their story's live status) in one order, most words of the question
-    first; replaced and retired facts last. A fact or decision candidate is
-    left out when its story, spec or note is in the answer.
+    default 10, at most 50. Facts and stories, specs, notes and current briefs
+    (with their story's live status) come in one order, most words of the
+    question first; at equal words current facts, then doubtful ones, then
+    candidates and texts; replaced and retired facts last. When texts match,
+    checked facts take at most half of limit unless places stay unused. A fact
+    or decision candidate is left out when its story, spec or note is in the
+    answer. A landing (the fact of a landed story) ranks with candidates and
+    texts and does not count against that half; its story appears once, and a
+    text kept for it carries (fact m-... [state]).
     A candidate is marked "not yet checked":
     nobody has confirmed it, e.g. one captured from a gate rejection.
     sources: "facts" or "texts" for one of the two; scope and kinds apply to
@@ -3288,7 +3394,8 @@ async def get_start_pack(
     """The memory a session starts with (Postgres only): Markdown with owner
     rules, open ends, decisions, lessons and facts, general plus the project
     (id, id prefix or name) and epic. A story supplies both and ranks what
-    shares its words first. Only a coordinator gets open ends: landed but not
+    shares its words first. A coordinator also gets the facts of the project's
+    other epics where room is left. Only a coordinator gets open ends: landed but not
     live, coordinator tasks and deliberate fails (as in my_work), decisions not
     carried out and open points. role: coordinator (default, 8000 tokens) |
     spec_writer | coder | reviewer (1500). budget overrides the token limit;
@@ -3308,7 +3415,7 @@ async def export_memory(
 ) -> str:
     """Download the memory as Markdown (Postgres only), to work offline: the
     start pack, then all current and doubtful facts of general, the project
-    (id, id prefix or name) and epic. Line 1 gives the copy time for
+    (id, id prefix or name), its epics and epic. Line 1 gives the copy time for
     memory_changes. A cut download ends with the call for the next part."""
     params = _drop_none(project=project, epic=epic, offset=offset)
     try:
@@ -3339,7 +3446,8 @@ async def memory_changes(
     """What changed in the memory since an ISO 8601 time (Postgres only), such
     as the time on line 1 of export_memory: new, replaced, doubtful, retired,
     restored and confirmed facts, newest first, with who and why. project and
-    epic narrow to general plus those; with neither, every scope. The answer
+    epic narrow to general plus those, a project with the facts of its epics;
+    with neither, every scope. The answer
     gives the next `since`, and the next call when it was cut."""
     params = _drop_none(since=since, project=project, epic=epic, offset=offset)
     data, err = await _call(
@@ -3376,7 +3484,8 @@ async def memory_batch(raw: bool = False) -> str:
         lines = [
             f"state: {d['state']}; model: {d['model'] or '-'}; waiting: {d['waiting']}",
             f"week of {week['start']}: {week['tokens_in']} tokens in,"
-            f" {week['tokens_out']} out; cap {d['cap']}",
+            f" {week['tokens_out']} out; cap {d['cap']}"
+            + (f" + {d['extra']} extra this week" if d["extra"] else ""),
             "earlier weeks:",
         ]
         lines += [
@@ -3390,6 +3499,103 @@ async def memory_batch(raw: bool = False) -> str:
             for r in d["runs"]
         ]
         return "\n".join(lines)
+
+    return err or _out(raw, data, render)
+
+
+@_tool
+async def migrate_brief(
+    project: str,
+    by: str,
+    mode: str,
+    extra_tokens: int | None = None,
+    raw: bool = False,
+) -> str:
+    """Split a project's current brief into memory candidates (Postgres only).
+    No brief version changes. mode preview writes nothing; apply stores the
+    candidates, and a repeat adds only new lines. Order: preview, apply, the
+    owner's check (list_owner_rules), accept_owner_rules; smallest brief first.
+    extra_tokens (apply only) raises this week's memory batch cap, once per
+    brief version. `by` must be a human or the project's coordinator."""
+    body = _drop_none(project=project, by=by, mode=mode, extra_tokens=extra_tokens)
+    data, err = await _call("POST", "/memory/migrate-brief", body, "migrate brief failed")
+
+    def render(d: dict) -> str:
+        counts, facts = d["lines"], d["facts"]
+        lines = [
+            f"brief v{d['version']}: {counts['total']} lines = {counts['fact']} fact,"
+            f" {counts['hand_written']} hand-written, {counts['skipped']} skipped,"
+            f" {counts['not_placed']} not placed",
+            f"facts: {facts['owner_rule']} owner_rule, {facts['fact']} fact,"
+            f" {facts['open_point']} open_point; duplicates: {d['duplicates']}",
+        ]
+        if "added" in d:
+            lines.append(f"added: {d['added']}; existing: {d['existing']}")
+            if budget := d["budget"]:
+                lines.append(
+                    f"extra budget: {budget['tokens']} tokens by {budget['by']} at {budget['at']}"
+                )
+        lines += [f"skipped (secret): line {s['line']} in {s['section']!r}" for s in d["skipped"]]
+        lines += [
+            f"not placed: line {n['line']} in {n['section']!r}: {n['text']}"
+            for n in d["not_placed"]
+        ]
+        return "\n".join(lines)
+
+    return err or _out(raw, data, render)
+
+
+@_tool
+async def list_owner_rules(project: str, raw: bool = False) -> str:
+    """The owner rules migrated from a project's brief that wait for the owner's
+    check (Postgres only): Markdown, incident reports apart, newest first, with
+    the list_id that accept_owner_rules needs."""
+    path = f"/memory/owner-rules?{urlencode({'project': project})}"
+    data, err = await _call("GET", path, None, "list owner rules failed")
+
+    def render(d: dict) -> str:
+        c = d["counts"]
+        return (
+            f"list_id: {d['list_id']}; rules: {c['rules']}; incidents: {c['incidents']};"
+            f" no quote: {c['no_quote']}\n\n{d['markdown']}"
+        )
+
+    return err or _out(raw, data, render)
+
+
+@_tool
+async def accept_owner_rules(
+    project: str,
+    by: str,
+    list_id: str,
+    quote: str,
+    date: str,
+    exceptions: list[str] | None = None,
+    also_accept: list[str] | None = None,
+    raw: bool = False,
+) -> str:
+    """Accept the list from list_owner_rules after the owner's check (Postgres
+    only): all rules except `exceptions`, plus the incident reports in
+    `also_accept`; the rest stay candidates. quote and date (YYYY-MM-DD) are
+    the owner's words and day of that check. 409: the list changed, read it
+    again. `by` must be a human or the project's coordinator."""
+    body = _drop_none(
+        project=project,
+        by=by,
+        list_id=list_id,
+        quote=quote,
+        date=date,
+        exceptions=exceptions,
+        also_accept=also_accept,
+    )
+    path = "/memory/owner-rules/accept"
+    data, err = await _call("POST", path, body, "accept owner rules failed")
+
+    def render(d: dict) -> str:
+        return (
+            f"accepted {len(d['accepted'])}: {', '.join(d['accepted'])}\n"
+            f"left as candidates {len(d['left'])}: {', '.join(d['left'])}"
+        )
 
     return err or _out(raw, data, render)
 
@@ -3570,10 +3776,14 @@ ROUTE_TOOLS: dict[str, str] = {
     "GET /api/v1/memory/facts/{fact_id}": "get_fact",
     "POST /api/v1/memory/facts/{fact_id}/state": "set_fact_state",
     "POST /api/v1/memory/search": "search_memory",
+    "POST /api/v1/memory/contradictions/{contradiction_id}": "settle_contradiction",
     "GET /api/v1/memory/pack": "get_start_pack",
     "GET /api/v1/memory/export": "export_memory",
     "GET /api/v1/memory/changes": "memory_changes",
     "GET /api/v1/memory/batch": "memory_batch",
+    "POST /api/v1/memory/migrate-brief": "migrate_brief",
+    "GET /api/v1/memory/owner-rules": "list_owner_rules",
+    "POST /api/v1/memory/owner-rules/accept": "accept_owner_rules",
     # stories
     "POST /api/v1/stories": "create_story",
     "POST /api/v1/stories/tasks": "create_task",

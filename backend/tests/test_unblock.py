@@ -122,12 +122,18 @@ def test_approve_site_stories_approve_resumes_queued_and_backlog_and_grandchild(
     _assert_resumed(engine, grand, "queued", title="q")
 
 
-def test_retry_path_adds_no_second_status_event(client):
+def test_retry_path_adds_no_second_status_event(client, monkeypatch):
     """After POST /retry the existing restore already ran; the done hook in
     routers/stories.py:_commit_and_publish finds nothing to do."""
-    engine = client.app.state.engine
+    ticked = threading.Event()
+
+    async def _idle_tick(max_parallel):
+        ticked.set()
+
     # Park the scheduler so it cannot pick the restored story up mid-test.
-    client.patch("/api/v1/settings", json={"story_poll_interval": 3600})
+    monkeypatch.setattr(client.app.state.story_runner, "_tick", _idle_tick)
+    assert ticked.wait(5), "stubbed scheduler tick was never observed"
+    engine = client.app.state.engine
     dep = _add(engine, "dep", StoryStatus.FAILED, kind=StoryKind.INFO, spec="s")
     queued = _add(engine, "q", StoryStatus.QUEUED, [dep])
     _block(engine, queued, "queued", dep)

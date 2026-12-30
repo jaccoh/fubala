@@ -37,6 +37,7 @@ export function StoryActions({
   onDelete,
   onSupersede,
   onRetryLanding,
+  detailPending,
 }: {
   live: Story;
   rejecting: boolean;
@@ -45,6 +46,8 @@ export function StoryActions({
   onDelete: (id: string, reason: string) => void;
   onSupersede: () => void;
   onRetryLanding?: () => void;
+  /** The detail is not loaded: `verify_result` is unknown, so no approve. */
+  detailPending?: boolean;
 }) {
   const retryFresh = useStore((s) => s.retryFresh);
   /** Draft of the spec-gate tool-budget bump; null = input idle. */
@@ -59,6 +62,7 @@ export function StoryActions({
       ? `${budgetProposed}${live.proposed_max_tool_calls_reason ? ` (${live.proposed_max_tool_calls_reason})` : ""}`
       : null;
   const approve = () => {
+    if (detailPending) return;
     if (budgetActive) {
       const n = Number(budgetDraft.trim());
       if (!Number.isInteger(n) || n < BUDGET_MIN || n > BUDGET_MAX) {
@@ -160,12 +164,13 @@ export function StoryActions({
           <button
             onClick={approve}
             disabled={
+              detailPending ||
               // {"applicable": false} (info/prep) has no `passed` — checked
               // first so it never reads as a failure
-              live.verify_result?.applicable !== false &&
-              live.execution !== "external" &&
-              !!live.verify_result &&
-              !live.verify_result.passed
+              (live.verify_result?.applicable !== false &&
+                live.execution !== "external" &&
+                !!live.verify_result &&
+                !live.verify_result.passed)
             }
             className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-40"
           >

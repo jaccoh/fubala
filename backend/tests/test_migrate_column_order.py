@@ -276,3 +276,23 @@ def test_migrate_adds_startable_since_and_the_rebuild_keeps_it(tmp_path):
     _rebuild_stories(engine)
     with engine.connect() as conn:
         assert before and conn.execute(query).scalar_one() == before
+
+
+def test_migrate_adds_resumed_turn_and_the_rebuild_keeps_it(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'old.db'}")
+    SQLModel.metadata.create_all(engine)
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE stories DROP COLUMN resumed_turn"))
+
+    _migrate(engine)
+    assert "resumed_turn" in _columns(engine, "stories")
+
+    with Session(engine) as db:
+        db.add(models.Story(id="s1", title="t", resumed_turn=models.utcnow()))
+        db.commit()
+    query = text("SELECT resumed_turn FROM stories WHERE id='s1'")
+    with engine.connect() as conn:
+        before = conn.execute(query).scalar_one()
+    _rebuild_stories(engine)
+    with engine.connect() as conn:
+        assert before and conn.execute(query).scalar_one() == before

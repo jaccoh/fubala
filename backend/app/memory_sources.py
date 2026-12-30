@@ -65,6 +65,14 @@ def _status_became(obj, status: str) -> bool:
     return obj.status == status and sa_inspect(obj).attrs.status.history.has_changes()
 
 
+def _taken_from_done(obj) -> bool:
+    """A story left `done`, or its landing was disproved."""
+    attrs = sa_inspect(obj).attrs
+    if StoryStatus.DONE in (attrs.status.history.deleted or ()):
+        return True
+    return obj.merged is False and True in (attrs.merged.history.deleted or ())
+
+
 def _discards(obj) -> bool:
     if not isinstance(obj, StoryEvent) or obj.kind != "status":
         return False
@@ -75,6 +83,7 @@ def _discards(obj) -> bool:
 def _note_change(session, context) -> None:
     changed = any(isinstance(o, (Story, Epic)) for o in session.deleted) or any(
         (isinstance(o, Story) and _status_became(o, StoryStatus.SUPERSEDED))
+        or (isinstance(o, Story) and _taken_from_done(o))
         or (isinstance(o, Epic) and _status_became(o, "archived"))
         or _discards(o)
         for o in (*session.new, *session.dirty)
@@ -155,7 +164,12 @@ class _World:
 
     def __init__(self, db: Session, docs: list[dict], git: bool):
         stories = select(
-            Story.id, Story.title, Story.status, Story.landed_sha, Story.project_id
+            Story.id,
+            Story.title,
+            Story.status,
+            Story.merged,
+            Story.landed_sha,
+            Story.project_id,
         )
         self.stories = {row.id: row for row in db.exec(stories)}
         self.epics = {
@@ -185,8 +199,10 @@ class _World:
             .order_by(col(StoryEvent.id))
         )
         discards: dict[str, list] = {}  # story id -> times of its discards
+        self.newest_status: dict[str, int] = {}  # story id -> event id
         for row in _rows(db, query, StoryEvent.story_id, sorted(found)):
             data = _data(row.data)
+            self.newest_status[row.story_id] = row.id
             if data.get("to") == StoryStatus.SUPERSEDED:
                 self.superseded[row.story_id] = data.get("reason")
             if data.get("discarded"):
@@ -283,7 +299,7 @@ class _World:
         landed = self.stories[story_id].landed_sha
         return next((sha for sha in reverts.get(landed, []) if holds(sha)), None)
 
-    def causes(self, doc: dict) -> dict[str, str]:
+    def causes(self, doc: dict, landing: bool = False) -> dict[str, str]:
         """Stable cause key -> sentence."""
         out: dict[str, str] = {}
         for ref, is_source in _story_refs(doc):
@@ -300,6 +316,7 @@ class _World:
             def say(verb, reason=None, story=story):
                 return _sentence("Story", story.id, story.title, verb, reason)
 
+            before = len(out)
             if story.status == StoryStatus.SUPERSEDED:
                 out[f"superseded:{story.id}"] = say(
                     "was superseded", self.superseded.get(story.id)
@@ -311,6 +328,15 @@ class _World:
                 out[f"taken_back:{story.id}:{sha}"] = say(
                     f"had its landed work taken back by revert {sha[:8]}"
                 )
+            # merged None is unknown, so it says nothing
+            if (
+                landing
+                and is_source
+                and len(out) == before
+                and (story.status != StoryStatus.DONE or story.merged is False)
+            ):
+                event_id = self.newest_status.get(story.id, 0)
+                out[f"not_landed:{story.id}:{event_id}"] = say("is no longer landed")
 
         source = fubala_source(doc.get("source") or {})
         if source and source[0] == "epic":
@@ -377,19 +403,19 @@ def sweep(engine: Engine, git: bool) -> None:
     """Judge every current fact; `git` also looks for reverted landings."""
     _changed.clear()  # first: a change during the sweep asks for another one
     with engine.connect() as conn:
-        query = select(memory_facts.c.id, memory_facts.c.doc).where(
-            memory_facts.c.state == "current"
-        )
+        query = select(
+            memory_facts.c.id, memory_facts.c.doc, memory.IS_LANDING.label("landing")
+        ).where(memory_facts.c.state == "current")
         facts = conn.execute(query).all()
     if not facts:
         return
     with Session(engine) as db:
-        world = _World(db, [doc for _, doc in facts], git)
+        world = _World(db, [doc for _, doc, _ in facts], git)
     world.settings = load_settings(engine)
     world.read_git()
-    for fact_id, doc in facts:
+    for fact_id, doc, landing in facts:
         try:
-            if causes := world.causes(doc):
+            if causes := world.causes(doc, landing):
                 _mark(engine, fact_id, causes)
         except Exception:  # noqa: BLE001 - one fact must not stop the others
             log.exception("memory sources: fact %s not judged", fact_id)

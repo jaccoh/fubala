@@ -264,13 +264,13 @@ def test_on_postgres_empty_then_seeded(client, tmp_path, capsys):
     assert code == 0
     assert tables["memory_facts"] and tables["memory_log"] and tables["memory_texts"]
     lines = out.splitlines()
-    assert lines[0] == "2 of 3 found"
+    assert lines[0] == "3 of 3 found"
     assert lines[1].startswith("1: in pack, search rank 1, ")
     assert lines[2].startswith("2: not in pack, search rank 1, ")
-    assert lines[3].startswith("3: not in pack, search rank 7, ")
-    assert lines[4] == "Search only: first 1: 2, first 5: 2, first 20: 3"
+    assert lines[3].startswith("3: not in pack, search rank 1, ")
+    assert lines[4] == "Search only: first 1: 3, first 5: 3, first 20: 3"
     assert lines[5].startswith("Texts alone: 2 of 3 in the first five; first 1: 2, ")
-    assert lines[-2:] == ["Missed:", f"- 3: {questions[2]['nl']}"]
+    assert lines[-1] == "Missed: none"
 
     pack = client.get("/api/v1/memory/pack", params={"project": "webshop"}).json()["pack"]
     assert memory_quality.full_lines(pack) == [(fact_id, "c-42")]

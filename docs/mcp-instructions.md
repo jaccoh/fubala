@@ -11,7 +11,7 @@ First call `get_start_pack` with your `project`. Before you ask the owner or ass
 A story run takes minutes to hours: never poll in a loop.
 - One story: `wait_for_story` with a long timeout (up to 1500 s).
 - Anything that needs you (a gate, a failure, a landing, a red train batch): `wait_for_events`, and pass its `cursor` back on the next call. Otherwise use your client's sleep/wake or scheduled-wakeup mechanism every 20-30 min.
-- Never re-read `list_stories` to find changes: filter it (`status`, `project`, `updated_since`, `merged`) or call `get_story` for one id.
+- Never re-read `list_stories` to find changes: filter it (`status`, `project`, `updated_since`, `merged`, `light`) or call `get_story` for one id.
 
 ## 3. Roles and scope
 

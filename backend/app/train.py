@@ -38,7 +38,15 @@ from typing import Any
 
 from sqlmodel import Session, select
 
-from . import finish, forge_errors, promote, review_trigger, unblock, workspaces
+from . import (
+    finish,
+    forge_errors,
+    gate_decisions,
+    promote,
+    review_trigger,
+    unblock,
+    workspaces,
+)
 from .events import bus
 from .forge import ForgeUnsupported, forge_for, latest_context_states, touches_ci_paths
 from .models import (
@@ -200,6 +208,9 @@ INFRA_RETRY_MAX_S = 1800
 INFRA_RETRY_CAP = 3
 INFRA_LOG_TAIL_CHARS = 4000
 _INFRA_RE = re.compile(r"timeout waiting for (test|land) pod", re.IGNORECASE)
+# the dev node had no room for the test pod; matched on output lines only
+_NO_ROOM_RE = re.compile(r"no room on the dev node", re.IGNORECASE)
+NO_ROOM_RETRY_S = 900
 _HARD_INFRA_RE = re.compile(
     r"\d+/\d+ nodes are available|ImagePullBackOff|ErrImagePull|Evicted|OOMKilled"
 )
@@ -252,7 +263,7 @@ def _classify_ci_failure(failure: str, logs: str) -> str:
     """'pytest', 'infra', 'code' or 'unknown' from the failure text and job log.
 
     Order: a pytest failure; a hard infra phrase (scheduling, image pull,
-    eviction); the runner's timeout phrase on an OUTPUT line (xtrace lines and
+    eviction); the runner's timeout or no-room phrase on an OUTPUT line (xtrace lines and
     lines containing the word echo are dropped first, so a script that merely
     echoes the phrase does not count); a started container that exited
     non-zero is a code failure; otherwise unknown."""
@@ -261,7 +272,8 @@ def _classify_ci_failure(failure: str, logs: str) -> str:
     text = f"{failure}\n{logs}"
     if _HARD_INFRA_RE.search(text):
         return "infra"
-    if _INFRA_RE.search(_output_lines(text)):
+    printed = _output_lines(text)
+    if _INFRA_RE.search(printed) or _NO_ROOM_RE.search(printed):
         return "infra"
     if _CONTAINER_STARTED_RE.search(logs) and any(
         int(m.group(1)) != 0 for m in _EXIT_CODE_RE.finditer(logs)
@@ -693,7 +705,7 @@ def _flush(db: Session, project: Project, batch: TrainBatch, red_runs: int = 0) 
     from .runner import record_event, start_conflict_round
 
     project_root = project.root
-    base = batch.target_branch or project.pr_base_branch or "main"
+    base = _lane(project, batch)
     members = json.loads(batch.story_ids or "[]")
     if not members:
         batch.state = TrainBatchState.RED
@@ -1345,12 +1357,14 @@ def _infra_retry(
 
     After INFRA_RETRY_CAP retries the batch goes back to the human gate."""
     members = json.loads(batch.story_ids or "[]")
+    no_room = bool(_NO_ROOM_RE.search(_output_lines(f"{failure}\n{logs}")))
+    cause = "no room on the dev node" if no_room else "CI pod timeout"
     if batch.infra_retries >= INFRA_RETRY_CAP:
         batch.state = TrainBatchState.RED
         db.add(batch)
         db.commit()
         message = (
-            "land failed: merge train CI pod timeout, "
+            f"land failed: merge train {cause}, "
             f"infra retry cap ({INFRA_RETRY_CAP}) reached"
         )
         for sid in members:
@@ -1370,7 +1384,7 @@ def _infra_retry(
                         "ci_failure": failure,
                         "log_tail": logs[-INFRA_LOG_TAIL_CHARS:],
                         "reason": (
-                            f"CI pod timeout, infra retry cap ({INFRA_RETRY_CAP}) "
+                            f"{cause}, infra retry cap ({INFRA_RETRY_CAP}) "
                             "reached"
                         ),
                     },
@@ -1381,7 +1395,11 @@ def _infra_retry(
         )
         _retire(project, batch, "infra retry cap reached")
         return
-    delay = min(INFRA_RETRY_BASE_S * (2**batch.infra_retries), INFRA_RETRY_MAX_S)
+    delay = (
+        NO_ROOM_RETRY_S
+        if no_room
+        else min(INFRA_RETRY_BASE_S * (2**batch.infra_retries), INFRA_RETRY_MAX_S)
+    )
     not_before = train_now() + timedelta(seconds=delay)
     batch.state = TrainBatchState.RED
     db.add(batch)
@@ -1414,7 +1432,7 @@ def _infra_retry(
                 "infra_retry_cap": INFRA_RETRY_CAP,
                 "next_attempt_at": as_utc_iso(not_before),
                 "reason": (
-                    f"merge train: CI pod timeout on batch {batch.id}, "
+                    f"merge train: {cause} on batch {batch.id}, "
                     f"retrying as {replacement.id} after {delay}s "
                     f"(infra retry {replacement.infra_retries}/{INFRA_RETRY_CAP}), "
                     f"next attempt at {as_utc_iso(not_before)}"
@@ -2236,6 +2254,7 @@ def _merge_batch(
     by: str,
     *,
     force_reason: str | None,
+    actor: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     forced = force_reason is not None
     with _TRAIN_LOCK:
@@ -2303,6 +2322,12 @@ def _merge_batch(
             note.update({"force_merge": True, "reason": force_reason})
         else:
             note["land_now"] = True
+        if forced and actor is not None:
+            # the merge succeeded; committed with the members' notes
+            for sid in json.loads(batch.story_ids or "[]"):
+                gate_decisions.record(
+                    db, sid, "force_merge", "code", by, actor, reason=force_reason
+                )
         _note_members(db, batch, note)
         return _batch_dict(db, batch)
 
@@ -2315,8 +2340,13 @@ def land_batch_now(
 
 
 def force_merge_batch(
-    db: Session, project: Project, batch_id: str, by: str, reason: str
+    db: Session,
+    project: Project,
+    batch_id: str,
+    by: str,
+    reason: str,
+    actor: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Like land-now but skips the CI-paths refusal. Operator only: no
     code path in the pipeline calls this."""
-    return _merge_batch(db, project, batch_id, by, force_reason=reason)
+    return _merge_batch(db, project, batch_id, by, force_reason=reason, actor=actor)

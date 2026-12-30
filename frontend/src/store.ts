@@ -2,7 +2,7 @@ import { create } from "zustand";
 
 import { api, isUnauthorized } from "@/api";
 import { playReviewDing } from "@/utils/softDing";
-import { parseActivityEvent } from "@/types";
+import { lightStory, parseActivityEvent } from "@/types";
 import { parseLocation } from "@/url";
 import type {
   AppSettings,
@@ -95,13 +95,14 @@ function scheduleDetailRefresh(id: string): void {
         if (useStore.getState().openStoryId !== target) return;
         useStore.setState((st) => ({
           storyDetail: detail,
+          storyDetailError: null,
           // replay the run from persisted events (dedupes live SSE additions)
           storyActivity: {
             ...st.storyActivity,
             [target]: activityFromEvents(detail.events),
           },
           stories: st.stories.some((s) => s.id === detail.id)
-            ? st.stories.map((s) => (s.id === detail.id ? { ...s, ...detail } : s))
+            ? st.stories.map((s) => (s.id === detail.id ? { ...s, ...lightStory(detail) } : s))
             : st.stories,
         }));
       })
@@ -131,6 +132,8 @@ interface FubalaState {
   stories: Story[];
   openStoryId: string | null;
   storyDetail: StoryDetail | null;
+  /** why the open story's detail could not be loaded */
+  storyDetailError: string | null;
   /** live runner output per story id */
   storyLogs: Record<string, string>;
   /** latest budget snapshot per story id (from story_progress round events) */
@@ -330,7 +333,8 @@ function runningToolsOf(stories: Story[]): Record<string, RunningTool[]> {
   return out;
 }
 
-function upsertStory(stories: Story[], story: Story): Story[] {
+function upsertStory(stories: Story[], incoming: Story): Story[] {
+  const story = lightStory(incoming);
   const idx = stories.findIndex((s) => s.id === story.id);
   if (idx === -1) return [story, ...stories];
   const existing = stories[idx];
@@ -367,6 +371,7 @@ export const useStore = create<FubalaState>()((set, get) => ({
   openStoryId: null,
   storyDetail: null,
   storyLogs: {},
+  storyDetailError: null,
   storyProgress: {},
   storyRunningTools: {},
   storyActivity: {},
@@ -408,7 +413,7 @@ export const useStore = create<FubalaState>()((set, get) => ({
     if (models.status === "fulfilled") patch.models = models.value as ModelsResponse;
     if (stories.status === "fulfilled") {
       const list = stories.value as Story[];
-      patch.stories = list;
+      patch.stories = list.map(lightStory);
       patch.storyRunningTools = runningToolsOf(list);
     }
     if (providers.status === "fulfilled") patch.providers = providers.value as ProviderInfo[];
@@ -456,21 +461,26 @@ export const useStore = create<FubalaState>()((set, get) => ({
 
   refreshStories: async () => {
     const stories = await api.listStories();
-    set({ stories, storyRunningTools: runningToolsOf(stories) });
+    set({ stories: stories.map(lightStory), storyRunningTools: runningToolsOf(stories) });
+    // the list holds no long texts: the open panel reads them from the detail
+    const open = get().openStoryId;
+    if (open) scheduleDetailRefresh(open);
   },
 
   openStory: async (id) => {
     clearDetailRefresh(); // drop any pending refresh for the previously open story
-    set({ openStoryId: id });
+    set({ openStoryId: id, storyDetailError: null });
     try {
       const detail = await api.getStory(id);
+      if (get().openStoryId !== id) return; // another story was opened meanwhile
       set({
         storyDetail: detail,
         // replay the run from persisted events (refresh mid-run)
         storyActivity: { ...get().storyActivity, [id]: activityFromEvents(detail.events) },
       });
-    } catch {
-      set({ storyDetail: null });
+    } catch (e) {
+      if (get().openStoryId !== id) return;
+      set({ storyDetail: null, storyDetailError: (e as Error).message });
     }
   },
 

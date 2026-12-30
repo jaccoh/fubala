@@ -1,13 +1,47 @@
 import { useCallback, useEffect, useState } from "react";
 
 import { api } from "@/api";
-import type { DigestStory, Project, ProjectDigest as Digest } from "@/types";
+import type {
+  DigestGateDecisions,
+  DigestStory,
+  Project,
+  ProjectDigest as Digest,
+} from "@/types";
+import { buildUrl } from "@/url";
 
 const BUTTON =
   "rounded-lg border border-zinc-700 px-2 py-1 text-[11px] text-zinc-300 transition hover:bg-zinc-800 disabled:opacity-30";
 const LABEL = "text-[10px] font-semibold tracking-wide text-zinc-500 uppercase";
 
 const tier = (t: number | null) => (t == null ? "t?" : `t${t}`);
+
+/** Who decided at the gates this week: counts and one linked row each. */
+export function GateDecisions({ data }: { data: DigestGateDecisions }) {
+  const { roles } = data;
+  return (
+    <section>
+      <p className={LABEL}>Gate decisions (7 days)</p>
+      <p>
+        owner {roles.human}, agent {roles.agent}, automatic {roles.auto}, shared token{" "}
+        {roles.legacy}, role not recorded {roles.not_recorded}; verify overridden{" "}
+        {data.overrides}, review skipped {data.review_skipped}
+      </p>
+      {data.decisions.map((d) => (
+        <p key={d.event_id}>
+          <a
+            className="underline hover:text-zinc-100"
+            href={buildUrl("board", d.story_id, null, null)}
+          >
+            {d.title}
+          </a>{" "}
+          <span className="text-zinc-500">
+            {d.gate} gate: {d.text}, {new Date(d.at).toLocaleString()}
+          </span>
+        </p>
+      ))}
+    </section>
+  );
+}
 
 /** What happened in a project over the last 24 h, plus the batched list of
  *  proposed stories. Release and decline are human-only on the server; an
@@ -109,6 +143,7 @@ export function ProjectDigest({ project }: { project: Project }) {
               {digest.scope_verdicts.scope_growth}
             </p>
           </section>
+          {digest.gate_decisions && <GateDecisions data={digest.gate_decisions} />}
           <section>
             <p className={LABEL}>Proposals</p>
             {proposals.length === 0 && <p className="text-zinc-500">none</p>}

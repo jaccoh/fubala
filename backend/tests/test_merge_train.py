@@ -2300,3 +2300,51 @@ def test_mcp_train_text_keeps_batch_line_fields(monkeypatch):
         assert part in text
     out["data"] = []
     assert asyncio.run(mcp_tools.get_project_train("p1")) == "(empty)"
+
+
+def test_no_room_on_the_dev_node_is_retried_after_15_minutes(tmp_path, monkeypatch):
+    server = _fake_train_gitea()
+    client = None
+    try:
+        client, project, _repo, _bare = _make_train(
+            tmp_path, monkeypatch, server, window=1
+        )
+        t = Train(client, server, project["id"])
+        sid = _run_story(client, project["id"])
+        original = _depart(t, 1, what="the batch to open")
+        _fail_job_log(server, original["head_sha"], "gave up: No room on the dev node\n")
+        t.seed_batch_pr("failure", "Failing after 1050s")
+
+        def replacements() -> list[dict]:
+            return [
+                b
+                for b in t.batches()
+                if b["state"] == "forming" and b["id"] != original["id"]
+            ]
+
+        wait_for(lambda: replacements(), what="the infra replacement")
+        repl = replacements()[0]
+        assert repl["infra_retries"] == 1 and repl["red_runs"] == 0
+        ahead = datetime.fromisoformat(repl["not_before"]) - datetime.now(UTC)
+        assert 840 < ahead.total_seconds() <= 900
+        notes = t.story(sid)["_notes"]
+        note = next(n for n in notes if n.get("infra_retry") == 1)
+        assert "no room on the dev node" in note["reason"]
+    finally:
+        if client:
+            _close_clients(client)
+        _stop_server(server)
+
+
+@pytest.mark.parametrize(
+    ("logs", "want"),
+    [
+        ("12:00 No room on the dev node\n", "infra"),
+        ("+ echo 'no room on the dev node'\n", "unknown"),
+        ("2026-12-29T00:00:00Z + msg='no room on the dev node'\n", "unknown"),
+    ],
+)
+def test_classify_no_room_only_on_output_lines(logs, want):
+    from app import train
+
+    assert train._classify_ci_failure("f", logs) == want

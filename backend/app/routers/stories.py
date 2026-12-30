@@ -41,6 +41,7 @@ from .. import (
     discards,
     finish,
     forge_errors,
+    gate_decisions,
     post_merge,
     promote,
     review_freeze,
@@ -51,6 +52,7 @@ from .. import (
 )
 from .. import refs as story_refs
 from ..auth import (
+    actor_fields,
     caller_role,
     require_human,
     require_human_or_coordinator,
@@ -118,6 +120,7 @@ from ..schemas import (
     DiscardOut,
     DropAsk,
     EvidenceOut,
+    GateDecisionOut,
     LiveWhenBody,
     MergeIntoBody,
     ProposalDeclineBody,
@@ -133,6 +136,7 @@ from ..schemas import (
     StoryCreate,
     StoryDetailOut,
     StoryEventOut,
+    StoryLightOut,
     StoryNoteCreate,
     StoryNoteOut,
     StoryOut,
@@ -147,6 +151,7 @@ from ..schemas import (
     one_line_or_400,
 )
 from ..settings_store import load_settings
+from ..story_light import ERROR_START, light_options, light_row
 from ..target_branch import epic_targets, story_target_branch
 from ..verify_counts import parse_summaries
 
@@ -362,7 +367,9 @@ def _queue_annotations(db: Session) -> tuple[dict[str, int], int]:
     return positions, busy
 
 
-def _annotate(out: StoryOut, positions: dict[str, int], busy: int) -> StoryOut:
+def _annotate(
+    out: StoryOut | StoryLightOut, positions: dict[str, int], busy: int
+) -> StoryOut | StoryLightOut:
     """Fill queue_position/waiting_behind; leave None for non-queued stories
     (SSE payloads from story_payload never carry these fields, so the
     frontend guards on null)."""
@@ -751,7 +758,8 @@ def list_stories(
     project: str | None = None,
     updated_since: str | None = None,
     merged: str | None = None,
-) -> list[StoryOut]:
+    view: Literal["full", "light"] = "full",
+) -> list[StoryOut] | Response:
     # `status` is an alias of `status_filter` (it used to be silently ignored)
     status_filter = status_filter if status_filter is not None else status
     if merged is not None and merged not in MERGED_FILTERS:
@@ -767,7 +775,10 @@ def list_stories(
         if since.tzinfo is not None:
             since = since.astimezone(UTC).replace(tzinfo=None)
     with session_scope(request.app.state.engine) as db:
-        query = select(Story).order_by(Story.updated_at.desc())
+        columns = [Story]
+        if view == "light":
+            columns.append(func.substr(Story.error, 1, ERROR_START))
+        query = select(*columns).order_by(Story.updated_at.desc())
         if status_filter is not None:
             if status_filter not in StoryStatus.ALL:
                 raise HTTPException(status_code=400, detail=f"unknown status: {status_filter}")
@@ -778,6 +789,9 @@ def list_stories(
             query = query.where(Story.project_id == project)
         if since is not None:
             query = query.where(Story.updated_at > since)
+        if view == "light":
+            # bypasses response_model, like view=compact on the detail route
+            return JSONResponse(_light_list(db, query, merged))
         stories = db.exec(query).all()
         if merged is not None:
             wanted = MERGED_FILTERS[merged]
@@ -806,6 +820,38 @@ def list_stories(
             if cycles is not None and out.status == StoryStatus.QUEUED:
                 out.freeze_reason = review_freeze.freeze_reason(db, by_id[out.id], cycles)
         return outs
+
+
+def _light_list(db: Session, query, merged: str | None) -> list[dict]:
+    """The `view=light` rows of the list `query`: null fields and an empty
+    `running_tools` left out, no freeze_reason."""
+    rows = db.exec(
+        query.options(light_options())
+    ).all()
+    if merged is not None:
+        wanted = MERGED_FILTERS[merged]
+        rows = [row for row in rows if finish.merged_state(row[0]) in wanted]
+    positions: dict[str, int] = {}
+    busy = 0
+    if any(s.status == StoryStatus.QUEUED for s, _ in rows):
+        positions, busy = _queue_annotations(db)
+    running = _running_tools(db, [s.id for s, _ in rows if s.status == StoryStatus.EXECUTING])
+    executors = dict(db.exec(select(Project.id, Project.executor)).all())
+    outs = []
+    for story, error in rows:
+        executor = None
+        if story.project_id in executors:
+            executor = executors[story.project_id] or StoryExecution.INTERNAL
+        out = _annotate(light_row(story, error, executor), positions, busy)
+        out.running_tools = running.get(out.id, [])
+        outs.append(
+            {
+                key: value
+                for key, value in out.model_dump(mode="json").items()
+                if value is not None and not (key == "running_tools" and not value)
+            }
+        )
+    return outs
 
 
 # -- registered before /{story_id} so "events" is not captured as an id --
@@ -1110,6 +1156,16 @@ def _compact_story(request: Request, story_id: str) -> StoryCompactOut:
         tasks = _tasks_of(db, story_id)
         lines = gate_coordinator_lines(db, story)
         thrown = _discards_of(db, story_id)
+        decided = gate_decisions.decisions(
+            db.exec(
+                select(StoryEvent)
+                .where(
+                    StoryEvent.story_id == story_id,
+                    StoryEvent.kind.in_(gate_decisions.SOURCE_KINDS),
+                )
+                .order_by(StoryEvent.id)
+            ).all()
+        )
     code_diff: str | None = None
     project_root = story_project_root(engine, payload["project_id"])
     if base_ref and project_root:
@@ -1153,6 +1209,7 @@ def _compact_story(request: Request, story_id: str) -> StoryCompactOut:
         ai_review_truncated=review is not None and len(review) > 1500,
         coder_note=payload["coder_note"],
         discards=thrown,
+        decisions=decided,
         diffstat=[
             StoryCompactDiffstat(path=path, added=added, removed=removed)
             for path, added, removed in workspaces.diff_file_stats(code_diff or "")
@@ -1239,6 +1296,7 @@ def get_story(
         out.coordinator_lines = gate_coordinator_lines(db, story)
         out.discards = _discards_of(db, story_id)
         project_id, base_ref, evidence = story.project_id, story.base_ref, story.evidence
+    out.decisions = [GateDecisionOut(**d) for d in gate_decisions.decisions(events)]
     out.events = [StoryEventOut.model_validate(e, from_attributes=True) for e in events]
     out.notes = [StoryNoteOut.model_validate(n, from_attributes=True) for n in notes]
     feedback_ids: set[int] = set()
@@ -1998,6 +2056,9 @@ def approve_story(
                         ),
                     )
             finish.set_final(db, story, StoryStatus.DONE)
+            gate_decisions.record(
+                db, story.id, "approve", "spec", payload.by, actor_fields(request)
+            )
             return _commit_and_publish(
                 db,
                 story,
@@ -2041,6 +2102,7 @@ def approve_story(
                 payload.by,
                 payload.override_verify,
                 payload.justification,
+                actor=actor_fields(request),
             )
 
         from ..guardrails import ToolPolicy
@@ -2058,6 +2120,9 @@ def approve_story(
         story.spec_rejects = 0  # a human approved the spec: reject loop over
         record_event(db, story.id, "spec_approved", {"by": payload.by})
         story.status = StoryStatus.EXECUTING
+        gate_decisions.record(
+            db, story.id, "approve", "spec", payload.by, actor_fields(request)
+        )
         return _commit_and_publish(
             db,
             story,
@@ -2077,6 +2142,7 @@ def _land_executed_story(
     justification: str | None = None,
     *,
     conflict_round: bool = False,
+    actor: dict[str, str] | None = None,
 ) -> StoryOut:
     """The code gate's landing branch, shared by the HTTP endpoint and the
     auto gate (which passes approved_by="auto (gate)" and never an override).
@@ -2086,7 +2152,10 @@ def _land_executed_story(
     paused" when the project has landing_paused and delivery is not PUSH
     (merge delivery only); the red-verify guard (409, or 422 when
     override_verify has no justification). Then merge (with the self-update
-    hook) or push+PR delivery."""
+    hook) or push+PR delivery.
+
+    With an `actor` the approval is recorded as a gate decision, after those
+    checks and before merge or push; a conflict round passes none."""
     story_id = story.id
     provides = provides_of(story.spec)
     if provides and not (story.consumer_story_id or (story.no_consumer_reason or "").strip()):
@@ -2113,6 +2182,7 @@ def _land_executed_story(
     # The one exception is an explicit operator override with a
     # justification — that path stamps the override into verify_result
     # and the event log so it is auditable forever.
+    overridden = False
     if story.verify_result:
         verify = json.loads(story.verify_result)
         # {"applicable": false} (info/prep) has no `passed` — it must
@@ -2140,6 +2210,7 @@ def _land_executed_story(
                         "why the failed verification is acceptable to merge"
                     ),
                 )
+            overridden = True
             prior_output = str(verify.get("output") or "")
             tail = prior_output[-2000:]
             story.verify_result = json.dumps(
@@ -2159,6 +2230,7 @@ def _land_executed_story(
                     "override": True,
                     "by": approved_by,
                     "justification": justification[:2000],
+                    **(actor or {}),
                 },
             )
             record_event(
@@ -2171,6 +2243,18 @@ def _land_executed_story(
                 },
             )
             db.add(story)
+    if actor is not None:
+        gate_decisions.record(
+            db,
+            story_id,
+            "approve",
+            "code",
+            approved_by,
+            actor,
+            reason=justification[:2000] if overridden else None,
+            override_verify=overridden,
+            review_skipped=gate_decisions.review_skipped(db, story_id),
+        )
     # The merge/discard root comes from the STORY'S project (the
     # worktree was created there by the runner), with the global
     # project_root setting as fallback — they only coincide in
@@ -3059,6 +3143,10 @@ def discard_story(
                     "feedback": False,
                 },
             )
+        gate_decisions.record(
+            db, story_id, "discard", "code", payload.by, actor_fields(request),
+            reason=payload.reason,
+        )  # fmt: skip
         out = _commit_and_publish(
             db,
             story,
@@ -3129,6 +3217,10 @@ def reject_story(story_id: str, payload: RejectBody, request: Request) -> StoryO
         # update_story never writes this column).
         story.human_rejected = True
         finish.clear_approval(story)
+        gate_decisions.record(
+            db, story.id, "reject", gate, payload.by, actor_fields(request),
+            reason=payload.reason,
+        )  # fmt: skip
         _commit_and_publish(db, story, "status", {"from": prev, "to": story.status})
         # the gate marker rides as a SEPARATE event: the reason event must
         # stay exactly {reason, by} so `_reject_feedback` / `prev_feedback`
@@ -3528,6 +3620,11 @@ def retry_story(story_id: str, payload: RetryBody, request: Request) -> StoryOut
             )
         if story.status == StoryStatus.QUEUED:
             story.queued_at = utcnow()
+        if stage == "human_review":
+            gate_decisions.record(
+                db, story.id, "retry", "code" if story.base_ref else "spec", payload.by,
+                actor_fields(request), reason=payload.reason,
+            )  # fmt: skip
         out = _commit_and_publish(
             db, story, "status", {"from": prev, "to": story.status, "retry": True}
         )
@@ -4090,6 +4187,7 @@ def close_no_code(story_id: str, payload: CloseNoCodeBody, request: Request) -> 
     reason = redact_secrets(payload.reason).strip()
     if not reason:
         raise HTTPException(status_code=422, detail="a reason is required")
+    not_in_review = "only stories in human review can be closed (story is {})"
     with session_scope(request.app.state.engine) as db:
         story = _get_story(db, story_id)
         if (story.kind or StoryKind.CODE) != StoryKind.CODE:
@@ -4097,7 +4195,7 @@ def close_no_code(story_id: str, payload: CloseNoCodeBody, request: Request) -> 
         if story.status != StoryStatus.HUMAN_REVIEW:
             raise HTTPException(
                 status_code=409,
-                detail=f"only stories in human review can be closed (story is {story.status})",
+                detail=not_in_review.format(story.status),
             )
         project = db.get(Project, story.project_id) if story.project_id else None
         require_human_or_coordinator(
@@ -4106,9 +4204,21 @@ def close_no_code(story_id: str, payload: CloseNoCodeBody, request: Request) -> 
             payload.by,
             [project.coordinator if project else ""],
         )
-        problem = finish.unlanded_work(db, story)
-        if problem:
-            raise HTTPException(status_code=409, detail=f"cannot close as no code: {problem}")
+        ctx = finish.no_code_context(db, story)
+        base_ref = story.base_ref
+    # git runs with no session open (pool rule)
+    problem = finish.unlanded(story_id, ctx)
+    if problem:
+        raise HTTPException(status_code=409, detail=f"cannot close as no code: {problem}")
+    with session_scope(request.app.state.engine) as db:
+        story = _get_story(db, story_id)
+        if story.status != StoryStatus.HUMAN_REVIEW:
+            raise HTTPException(status_code=409, detail=not_in_review.format(story.status))
+        if story.base_ref != base_ref:
+            raise HTTPException(
+                status_code=409,
+                detail="cannot close as no code: the story changed during the check; try again",
+            )
         prev = story.status
         finish.set_final(db, story, StoryStatus.DONE, no_code=reason)
         story.error = None

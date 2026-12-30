@@ -14,8 +14,9 @@ from fastapi.testclient import TestClient
 from mcp.client import Client
 from sqlalchemy import insert, select, update
 from sqlmodel import Session
+from test_memory import _landing
 
-from app import headless, memory, memory_batch, memory_capture
+from app import headless, memory, memory_batch, memory_capture, memory_contradictions
 from app.main import create_app
 from app.mcp_tools import build_mcp_server
 from app.memory_models import memory_facts, memory_log, memory_runs
@@ -187,6 +188,12 @@ def _my_work(client, name="Kim"):
     res = client.get("/api/v1/my_work", params={"as": name})
     assert res.status_code == 200, res.text
     return [i for i in res.json()["items"] if i["kind"] == "memory_candidates"]
+
+
+def _contradict(client, first, second):
+    with memory.transaction(client.app.state.engine) as conn:
+        facts = [memory._locked(conn, i) for i in (first, second)]
+        assert memory_contradictions.report(conn, *facts, "Kim", "human")
 
 
 def _answer(cli, relation, **over):
@@ -480,6 +487,47 @@ def test_a_fact_changed_during_the_run_is_skipped(client, cli):
     assert _get(client, fact_id)["state"] == "retired"
 
 
+@pytest.mark.parametrize("relation", ["addition", "same", "nothing worth keeping"])
+def test_a_candidate_contradicted_during_the_run_is_left_alone(client, cli, clock, relation):
+    target = _post(client, "Exports are built in memory")
+    fact_id = _decision(client, "Exports are never built in memory")
+
+    def answer(found):
+        _contradict(client, fact_id, target)
+        fields = {"fact_id": target} if relation == "same" else {}
+        return [_item(c, relation, **fields) for c in found]
+
+    cli.answer = answer
+    before = _get(client, fact_id)
+    assert _run(client)["counts"] == {"refused": 0, "skipped": 1}
+    after = _get(client, fact_id)
+    assert (after["state"], after["text"]) == ("candidate", before["text"])
+    assert not _get(client, target).get("sources")
+    clock[0] += timedelta(days=1)
+    _run(client)
+    assert len(cli.calls) == 1
+
+
+def test_a_candidate_in_an_unsettled_pair_is_not_selected(client, cli):
+    target = _post(client, "Exports are built in memory")
+    fact_id = _decision(client, "Exports are never built in memory")
+    # the log row goes to the first fact, so only the pair keeps the candidate out
+    _contradict(client, target, fact_id)
+    _run(client)
+    assert cli.calls == []
+
+
+def test_replacement_leaves_a_contradicted_target(client, cli):
+    target = _post(client, "Exports are built in memory", by="agent")
+    _state(client, target, "accept")
+    _contradict(client, target, _post(client, "Invoices are sent on Fridays"))
+    fact_id = _decision(client, "Exports are built as a stream, not in memory")
+    _answer(cli, "replacement", fact_id=target)
+    _run(client)
+    assert _get(client, target)["state"] == "current"
+    assert _get(client, fact_id)["state"] == "current"
+
+
 def test_drain_does_not_wait_and_a_restart_marks_the_run_interrupted(client, cli):
     fact_id = _decision(client)
     before = _get(client, fact_id)
@@ -662,3 +710,37 @@ def test_lessons_first_newest_first_and_at_most_forty(client, cli):
         order = [f["id"] for f in memory_batch._build(conn)[1]]
     assert order[:5] == [f"m-{n:03}" for n in (44, 43, 42, 41, 40)]
     assert order[5:] == [f"m-{n:03}" for n in range(35)]
+
+
+def test_a_cut_candidate_is_sent_whole_up_to_a_limit(client):
+    at, full = datetime(2026, 1, 1, tzinfo=UTC), "word " * 600
+    row = {
+        "id": "m-long",
+        "scope": "general",
+        "kind": "fact",
+        "state": "candidate",
+        "doc": {"text": full[:400], "full_text": full, "source": {}, "confirmed_at": "x"},
+        "created_at": at,
+        "updated_at": at,
+    }
+    row["doc"]["trust"] = "pipeline"
+    with client.app.state.engine.begin() as conn:
+        conn.execute(insert(memory_facts), [row])
+        (sent,) = _sent(memory_batch._build(conn)[0])
+    assert sent["text"] == full[: memory_batch.FULL_TEXT_LIMIT]
+
+
+def test_no_landing_reaches_the_batch(client, cli):
+    candidate = _landing(client, "Landed: Order export goes first", state="candidate")
+    current = _landing(client, "Landed: Order export goes second")
+    assert client.get(f"{BASE}/batch").json()["waiting"] == 0
+    assert _my_work(client) == []
+    _settings(client, memory_model="")
+    assert _my_work(client) == []
+    _settings(client, memory_model=MODEL)
+    decision = _decision(client, "Order export goes through a pull request")
+    assert _run(client)["state"] == "done"
+    prompt = cli.calls[-1][0][1]["content"]
+    assert [c["id"] for c in _sent(cli.calls[-1][0])] == [decision]
+    for hidden in (candidate, current, "Landed:"):
+        assert hidden not in prompt

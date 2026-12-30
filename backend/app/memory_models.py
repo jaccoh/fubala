@@ -16,6 +16,7 @@ from sqlalchemy import (
     MetaData,
     String,
     Table,
+    UniqueConstraint,
 )
 from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR
 
@@ -126,4 +127,34 @@ memory_runs = Table(
     Column("counts", JSONB, nullable=False),
     Column("refused", JSONB, nullable=False),  # candidate ids
     Column("error", String),
+)
+
+# two facts that contradict each other (memory_contradictions.py)
+memory_contradictions = Table(
+    "memory_contradictions",
+    memory_metadata,
+    Column("id", String, primary_key=True),
+    Column("first_id", String, nullable=False),  # the two fact ids, sorted
+    Column("second_id", String, nullable=False),
+    Column("state", String, nullable=False),  # open | owner | settled
+    Column("reporter", String, nullable=False),
+    Column("outcome", String),
+    Column("reason", String),
+    Column("by", String),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("settled_at", DateTime(timezone=True)),
+    # an answered pair never returns
+    UniqueConstraint("first_id", "second_id"),
+)
+
+# extra batch tokens, at most one grant per brief version (memory_brief.py)
+memory_budgets = Table(
+    "memory_budgets",
+    memory_metadata,
+    Column("project_id", String, primary_key=True),
+    Column("version", Integer, primary_key=True),
+    Column("tokens", Integer, nullable=False),
+    Column("by", String, nullable=False),
+    Column("role", String, nullable=False),
+    Column("at", DateTime(timezone=True), nullable=False),
 )

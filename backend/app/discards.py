@@ -12,7 +12,7 @@ from fastapi import HTTPException, Request
 from sqlmodel import Session, select
 
 from . import workspaces
-from .auth import caller_role, require_human_or_coordinator
+from .auth import actor_fields, require_human_or_coordinator
 from .db import session_scope
 from .guardrails import redact_secrets
 from .models import (
@@ -303,7 +303,7 @@ def record(
                     action=action,
                     reason=reason,
                     by=by or "",
-                    actor_role=caller_role(request),
+                    actor_role=actor_fields(request)["actor_role"],
                     branch=branch,
                     replaced_by=replaced_by or None,
                     **row,

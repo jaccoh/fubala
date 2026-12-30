@@ -114,8 +114,10 @@ export type MergedFilter = (typeof MERGED_FILTERS)[number];
 export interface Story {
   id: string;
   title: string;
-  description: string;
-  acceptance: string;
+  // the long texts (HEAVY_KEYS) are absent on list rows and SSE snapshots:
+  // only a fetched detail has them
+  description?: string;
+  acceptance?: string;
   status: StoryStatus;
   live_at?: string | null;
   live_state?: "live" | "shadow" | "off" | "not_live" | "unknown" | null;
@@ -179,12 +181,12 @@ export interface Story {
   proposed_max_tool_calls_reason?: string | null;
   claimed_by: string | null;
   claimed_at: string | null;
-  spec: string | null;
+  spec?: string | null;
   spec_version: number;
   base_ref: string | null;
   promote_of_epic?: string | null;
-  verify_result: VerifyResult | null;
-  ai_review: string | null;
+  verify_result?: VerifyResult | null;
+  ai_review?: string | null;
   ai_verdict: AiVerdict | null;
   coder_note?: string | null;
   /** Diff scope verdict of the last code review, with its reason and time. */
@@ -219,6 +221,28 @@ export interface Story {
   slot_state?: SlotState | null;
   /** open coder tool calls, oldest first; list/detail fetches only */
   running_tools?: RunningTool[];
+}
+
+/** The long texts the board never keeps in its story list (the server's
+ * HEAVY_KEYS); `error` is kept, cut to ERROR_START. */
+const HEAVY_KEYS = [
+  "description",
+  "acceptance",
+  "spec",
+  "spec_history",
+  "verify_result",
+  "ai_review",
+  "coder_note",
+];
+const ERROR_START = 300;
+
+/** A story as the list holds it: without the long texts. */
+export function lightStory(story: Story): Story {
+  const row = Object.fromEntries(
+    Object.entries(story).filter(([key]) => !HEAVY_KEYS.includes(key)),
+  ) as unknown as Story;
+  if (row.error) row.error = row.error.slice(0, ERROR_START);
+  return row;
 }
 
 /** A coder tool call that has started and not yet finished. */
@@ -351,7 +375,23 @@ interface StoryEvidence {
   summary: string | null;
 }
 
+/** One gate decision; `actor_role` is null on events from before roles. */
+export interface GateDecision {
+  event_id: number;
+  at: string;
+  decision: string;
+  gate: string;
+  by: string | null;
+  actor_role: string | null;
+  actor_label: string | null;
+  reason: string | null;
+  override_verify: boolean;
+  review_skipped: boolean;
+  text: string;
+}
+
 export interface StoryDetail extends Story {
+  decisions?: GateDecision[];
   events: StoryEvent[];
   notes: StoryNote[];
   code_diff: string | null;
@@ -574,6 +614,15 @@ export interface DigestTierMove {
   at: string;
 }
 
+/** The gate decisions of the last 7 days (independent of `since`). */
+export interface DigestGateDecisions {
+  since: string;
+  roles: Record<"human" | "agent" | "auto" | "legacy" | "not_recorded", number>;
+  overrides: number;
+  review_skipped: number;
+  decisions: (GateDecision & { story_id: string; title: string })[];
+}
+
 /** Stories added and tier moves since `since`, plus every proposed story. */
 export interface ProjectDigest {
   since: string;
@@ -582,6 +631,7 @@ export interface ProjectDigest {
   /** Diff scope verdicts stored since `since`, per verdict. */
   scope_verdicts: { in_scope: number; out_of_scope: number; scope_growth: number };
   proposals: DigestStory[];
+  gate_decisions?: DigestGateDecisions;
 }
 
 /** One review window of a project: from_sha..to_sha, open until done. */
@@ -765,8 +815,21 @@ export interface MyWorkItem {
   detail: string | null;
   stage: string | null;
   waiting_on: string | null;
-  /** memory_candidates items only: at most 20 of them. */
-  facts?: { id: string; kind: string; text: string; story_id: string | null }[];
+  /** memory items only: at most 20 candidates, or the two contradicting facts. */
+  facts?: {
+    id: string;
+    kind: string;
+    text: string;
+    story_id: string | null;
+    /** proposed lessons only: every story that was rejected for the reason. */
+    story_ids?: string[];
+    /** contradiction facts only; `quote` for owner rules only. */
+    source?: string;
+    date?: string | null;
+    quote?: string | null;
+  }[];
+  /** memory_contradiction and memory_question items only. */
+  contradiction_id?: string;
 }
 
 export interface AskRow {
