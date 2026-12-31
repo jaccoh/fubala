@@ -2,7 +2,6 @@
 gate is the tree verify passed."""
 
 import subprocess
-import time
 from pathlib import Path
 
 import pytest
@@ -11,6 +10,7 @@ from headless_helpers import (
     TakeInGW,
     _takein_story_to_review_gate,
     use_script_fake,
+    wait_for_condition,
 )
 from test_execution import init_repo
 
@@ -233,16 +233,16 @@ def test_rerun_after_a_refused_merge_abort_takes_main_in_and_reaches_the_coder(
         wt = workspaces.worktree_path(repo, sid)
         _half_merge_with_unstaged(repo, wt)
         client.post(f"/api/v1/stories/{sid}/reject", json={"reason": "rerun"})
-        deadline = time.time() + 60
-        story, rounds = {}, []
-        while time.time() < deadline:
+        def rerun_parked():
             story = client.get(f"/api/v1/stories/{sid}").json()
             rounds = [e for e in story["events"] if e["kind"] == "round"]
             if story["status"] == "failed" or (
                 len(rounds) >= 2 and story["status"] == "human_review"
             ):
-                break
-            time.sleep(0.1)
+                return story, rounds
+            return None
+
+        story, rounds = wait_for_condition(rerun_parked, "the rerun to park")
         assert story["status"] == "human_review", story.get("error")
         assert len(rounds) >= 2
         assert (wt / "other.txt").read_text() == "from main\n"  # main taken in

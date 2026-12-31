@@ -298,7 +298,7 @@ def test_verify_command_timeout_kills_child(tmp_path):
     ws.mkdir(parents=True)
 
     start = time.monotonic()
-    rc, output = _run_verify_command(ws, "sleep 5", 0.5, str(repo))
+    rc, output = _run_verify_command(ws, "sleep 5", 0.5, str(repo), allow_local=True)
     elapsed = time.monotonic() - start
 
     assert rc == 124
@@ -315,6 +315,6 @@ def test_run_verify_command_stays_sync_with_tested_rc_mapping(tmp_path):
     ws.mkdir(parents=True)
 
     assert not inspect.iscoroutinefunction(_run_verify_command)
-    rc, out = _run_verify_command(ws, "echo hi && exit 3", 10, str(repo))
+    rc, out = _run_verify_command(ws, "echo hi && exit 3", 10, str(repo), allow_local=True)
     assert rc == 3
     assert "hi" in out

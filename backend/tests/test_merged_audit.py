@@ -1,19 +1,14 @@
 """Merged or discarded is visible (merged_state, filter, discard_reason), and
 `python -m app.merged_audit` stores only what git proves."""
 
-# the fixtures are imported from test_finish_guard
-# ruff: noqa: F811
-
 import asyncio
 import json
 from datetime import timedelta
 
 import pytest
+from finish_guard_helpers import call, commit_file, get, git, story_with_code, update
 from sqlalchemy import create_engine, text
 from sqlmodel import Session, SQLModel
-from test_code_never_lost import no_scheduler  # noqa: F401
-from test_discard_record import call, story_with_code, update
-from test_finish_guard import client, commit_file, get, git, world  # noqa: F401
 
 from app import finish, mcp_tools, merged_audit
 from app.db import session_scope
@@ -29,6 +24,8 @@ from app.models import (
     StoryStatus,
     utcnow,
 )
+
+pytestmark = pytest.mark.usefixtures("idle_scheduler")
 
 
 @pytest.mark.parametrize(
@@ -59,8 +56,10 @@ def test_merged_state(fields, state):
         ("retry_fresh_branch", "not_checked"),
     ],
 )
-def test_state_and_payload_after_a_throw_away(client, world, monkeypatch, action, state):
-    sid = story_with_code(client, world, StoryStatus.HUMAN_REVIEW
+def test_state_and_payload_after_a_throw_away(
+    guard_client, guard_world, monkeypatch, action, state
+):
+    sid = story_with_code(guard_client, guard_world, StoryStatus.HUMAN_REVIEW
                           if action == "discard" else StoryStatus.FAILED)  # fmt: skip
     sent = []
     publish = bus.publish
@@ -71,12 +70,12 @@ def test_state_and_payload_after_a_throw_away(client, world, monkeypatch, action
         publish(event, data)
 
     monkeypatch.setattr(bus, "publish", capture)
-    res = call(client, action, sid, reason="not wanted")
+    res = call(guard_client, action, sid, reason="not wanted")
     assert res.status_code == 200, res.text
     assert sent[-1]["merged_state"] == state
     assert sent[-1]["discard_reason"] == "not wanted"
     for view in ("full", "compact"):
-        detail = client.get(f"/api/v1/stories/{sid}", params={"view": view}).json()
+        detail = guard_client.get(f"/api/v1/stories/{sid}", params={"view": view}).json()
         assert (detail["merged_state"], detail["discard_reason"]) == (state, "not wanted")
     text_view = asyncio.run(mcp_tools.get_story(sid))
     assert "discard_reason: not wanted" in text_view
@@ -109,7 +108,7 @@ def test_migration_fills_the_newest_reason_once(tmp_path):
     assert reasons() == [("a", "kept"), ("b", None)]
 
 
-def test_rest_and_mcp_filter(client):
+def test_rest_and_mcp_filter(guard_client):
     rows = {
         "yes": {"merged": True},
         "no": {"merged": False},
@@ -117,7 +116,7 @@ def test_rest_and_mcp_filter(client):
         "no_code": {"no_code_reason": "r"},
         "not_checked": {"status": StoryStatus.DONE},
     }
-    with session_scope(client.app.state.engine) as db:
+    with session_scope(guard_client.app.state.engine) as db:
         for title, fields in rows.items():
             db.add(Story(title=title, **fields))
         for kind in (StoryKind.INFO, StoryKind.PREP, StoryKind.TASK):
@@ -125,11 +124,11 @@ def test_rest_and_mcp_filter(client):
     cases = {state: {state} for state in rows}
     cases["unmerged"] = {"no", "discarded", "not_checked"}
     for value, titles in cases.items():
-        res = client.get("/api/v1/stories", params={"merged": value})
+        res = guard_client.get("/api/v1/stories", params={"merged": value})
         assert {s["title"] for s in res.json()} == titles, value
         via_tool = asyncio.run(mcp_tools.list_stories(merged=value, raw=True))
         assert {s["title"] for s in json.loads(via_tool)} == titles, value
-    assert client.get("/api/v1/stories", params={"merged": "maybe"}).status_code == 400
+    assert guard_client.get("/api/v1/stories", params={"merged": "maybe"}).status_code == 400
     with pytest.raises(Exception, match="unknown merged"):
         asyncio.run(mcp_tools.list_stories(merged="maybe"))
 
@@ -190,41 +189,42 @@ def audit(client, capsys, *, apply=False) -> str:
     return capsys.readouterr().out
 
 
-def test_dry_run_and_apply(client, world, capsys):
-    root, _ = world
+def test_dry_run_and_apply(guard_client, guard_world, capsys):
+    root, _ = guard_world
     base = git(root, "rev-parse", "HEAD")
     # fast-forwards: without an approval note they are on main's first parent line
     git(root, "merge", "-q", "--ff-only", side_commit(root, "ff"))
     ff = git(root, "rev-parse", "HEAD")
     approved, pushed = land(root, "approved"), land(root, "pushed")
     noted, off = land(root, "noted"), side_commit(root, "off")
-    pid = add_project(client, root)
+    pid = add_project(guard_client, root)
     proven = [
-        add_done(client, pid, "approved", base_ref=base, approved_sha=approved),
-        add_done(client, pid, "pushed", base_ref=base, pushed_sha=pushed),
-        add_done(client, pid, "confirmed", base_ref=base, approved_sha=ff),
+        add_done(guard_client, pid, "approved", base_ref=base, approved_sha=approved),
+        add_done(guard_client, pid, "pushed", base_ref=base, pushed_sha=pushed),
+        add_done(guard_client, pid, "confirmed", base_ref=base, approved_sha=ff),
     ]
-    add_note(client, proven[2], approval=True, approved_sha=ff)
-    subject = add_done(client, pid, "subject", base_ref=base)
+    add_note(guard_client, proven[2], approval=True, approved_sha=ff)
+    subject = add_done(guard_client, pid, "subject", base_ref=base)
     commit_file(root, "subject.txt")
     git(root, "commit", "-q", "--amend", "-m", f"story {subject[:8]}: by hand")
     by_hand = git(root, "rev-parse", "HEAD")
     git(root, "push", "-q", "origin", "main")
     unproven = [
         subject,
-        add_done(client, pid, "note only", base_ref=base,
+        add_done(guard_client, pid, "note only", base_ref=base,
                  coder_note=f"SECRETWORDS landed as {noted[:10]} in PR #42"),
-        add_done(client, pid, "off target", base_ref=base, approved_sha=off, pushed_sha=pushed),
-        add_done(client, pid, "fast forward", base_ref=base, approved_sha=ff),
+        add_done(guard_client, pid, "off target", base_ref=base, approved_sha=off,
+                 pushed_sha=pushed),
+        add_done(guard_client, pid, "fast forward", base_ref=base, approved_sha=ff),
     ]  # fmt: skip
-    add_done(client, pid, "closed", no_code_reason="nothing to do", merged=False)
-    add_done(client, pid, "already", merged=True)
-    add_done(client, pid, "refused", merged=False)
-    add_done(client, None, "loose")
+    add_done(guard_client, pid, "closed", no_code_reason="nothing to do", merged=False)
+    add_done(guard_client, pid, "already", merged=True)
+    add_done(guard_client, pid, "refused", merged=False)
+    add_done(guard_client, None, "loose")
 
-    before = snapshot(client)
-    out = audit(client, capsys)
-    assert snapshot(client) == before
+    before = snapshot(guard_client)
+    out = audit(guard_client, capsys)
+    assert snapshot(guard_client) == before
     assert "p: merged (stored) 1, proven now 3, no code 1, not merged 1, not checked 4" in out
     assert "(no project): merged (stored) 0, proven now 0" in out
     for sid in proven:
@@ -236,14 +236,14 @@ def test_dry_run_and_apply(client, world, capsys):
     assert "PRs in notes: #42" in out
     assert "SECRETWORDS" not in out
 
-    audit(client, capsys, apply=True)
-    assert merged_of(client, *proven) == [True, True, True]
-    assert merged_of(client, *unproven) == [None] * 4
-    first = get(client, proven[0])
+    audit(guard_client, capsys, apply=True)
+    assert merged_of(guard_client, *proven) == [True, True, True]
+    assert merged_of(guard_client, *unproven) == [None] * 4
+    first = get(guard_client, proven[0])
     assert (first["merged_sha"], first["merged_branch"]) == (approved, "main")
-    stored = snapshot(client)
-    assert "proven now 0" in audit(client, capsys, apply=True)
-    assert snapshot(client) == stored
+    stored = snapshot(guard_client)
+    assert "proven now 0" in audit(guard_client, capsys, apply=True)
+    assert snapshot(guard_client) == stored
 
 
 @pytest.mark.parametrize(
@@ -254,8 +254,10 @@ def test_dry_run_and_apply(client, world, capsys):
         ("token", "not checked"),
     ],
 )
-def test_git_or_token_error_is_not_checked(client, world, capsys, tmp_path, break_it, cause):
-    root, bare = world
+def test_git_or_token_error_is_not_checked(
+    guard_client, guard_world, capsys, tmp_path, break_it, cause
+):
+    root, bare = guard_world
     base = git(root, "rev-parse", "HEAD")
     sha = land(root, "work")
     git(root, "push", "-q", "origin", "main")
@@ -264,23 +266,25 @@ def test_git_or_token_error_is_not_checked(client, world, capsys, tmp_path, brea
         "target": {"pr_base_branch": "nope"},
         "token": {"pr_token_file": str(tmp_path / "missing")},
     }[break_it]
-    pid = add_project(client, root, **fields)
-    sid = add_done(client, pid, "s", base_ref=base, approved_sha=sha)
+    pid = add_project(guard_client, root, **fields)
+    sid = add_done(guard_client, pid, "s", base_ref=base, approved_sha=sha)
     if break_it == "remote":
         bare.rename(bare.with_name("away.git"))
-    out = audit(client, capsys, apply=True)
+    out = audit(guard_client, capsys, apply=True)
     assert f"not checked {sid}" in out and cause in out
-    assert merged_of(client, sid) == [None]
+    assert merged_of(guard_client, sid) == [None]
 
 
-def test_one_failing_project_does_not_stop_the_others(client, world, capsys, monkeypatch):
-    root, _ = world
+def test_one_failing_project_does_not_stop_the_others(
+    guard_client, guard_world, capsys, monkeypatch
+):
+    root, _ = guard_world
     base = git(root, "rev-parse", "HEAD")
     sha = land(root, "work")
     git(root, "push", "-q", "origin", "main")
-    add_project(client, root, "a-broken")
-    pid = add_project(client, root, "b-fine")
-    sid = add_done(client, pid, "s", base_ref=base, approved_sha=sha)
+    add_project(guard_client, root, "a-broken")
+    pid = add_project(guard_client, root, "b-fine")
+    sid = add_done(guard_client, pid, "s", base_ref=base, approved_sha=sha)
     real = merged_audit._audit_project
 
     def flaky(engine, name, *args):
@@ -289,14 +293,14 @@ def test_one_failing_project_does_not_stop_the_others(client, world, capsys, mon
         real(engine, name, *args)
 
     monkeypatch.setattr(merged_audit, "_audit_project", flaky)
-    out = audit(client, capsys, apply=True)
+    out = audit(guard_client, capsys, apply=True)
     assert "a-broken: audit failed: boom" in out
-    assert merged_of(client, sid) == [True]
+    assert merged_of(guard_client, sid) == [True]
 
 
-def test_store_leaves_a_story_that_changed_meanwhile(client):
-    sid = add_done(client, None, "s")
-    update(client, sid, status=StoryStatus.BACKLOG)
-    with Session(client.app.state.engine) as db:
+def test_store_leaves_a_story_that_changed_meanwhile(guard_client):
+    sid = add_done(guard_client, None, "s")
+    update(guard_client, sid, status=StoryStatus.BACKLOG)
+    with Session(guard_client.app.state.engine) as db:
         proof = finish.Proof(True, sha="abc", branch="main")
         assert finish.store_audit_proof(db, sid, proof) is False

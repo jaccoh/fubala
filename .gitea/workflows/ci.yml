@@ -308,6 +308,7 @@ jobs:
         run: |
           set -e
           API="https://git.hoeve.nu/api/v1/repos/hoeve/fubala"
+          GIT_URL="https://git.hoeve.nu/hoeve/fubala.git"
           AUTH="Authorization: token ${GIT_TOKEN}"
           PR="${{ gitea.event.pull_request.number }}"
           BR="${{ gitea.event.pull_request.head.ref }}"  # the source branch (ref_name is the PR ref on PR events)
@@ -584,9 +585,74 @@ jobs:
           [ "${HEADNOW}" = "${TESTED}" ] || { echo "branch moved after the test (${HEADNOW} != ${TESTED}); aborting merge"; exit 1; }
           # "already merged" is success, not a failure (the loop guard): Gitea
           # answers 405 for a merged PR and 409 for a conflicting one.
-          CODE=$(curl -sS -o /tmp/merge-body -w '%{http_code}' -X POST -H "${AUTH}" -H "Content-Type: application/json" \
-            -d '{"Do":"merge","head_commit_id":"'"${TESTED}"'"}' "${API}/pulls/${PR}/merge")
-          echo "merge API returned ${CODE}"
+          merge_pr() {
+            CODE=$(curl -sS -o /tmp/merge-body -w '%{http_code}' -X POST -H "${AUTH}" -H "Content-Type: application/json" \
+              -d '{"Do":"merge","head_commit_id":"'"${TESTED}"'"}' "${API}/pulls/${PR}/merge")
+            echo "merge API returned ${CODE}"
+          }
+          pr_merged() {
+            curl -sS -H "${AUTH}" "${API}/pulls/${PR}" \
+              | tr -d ' \n' | grep -o '"merged":[a-z]*' | cut -d: -f2
+          }
+          # git with the token read from the environment by a credential
+          # helper: it is never an argument and never printed.
+          head_git() {
+            GIT_TERMINAL_PROMPT=0 git -C "${HEAD_DIR}" -c credential.helper= \
+              -c 'credential.helper=!f() { echo username=hoeve; echo "password=${GIT_TOKEN}"; }; f' \
+              -c user.name=fubala-ci -c user.email=ci@hoeve.nu "$@"
+          }
+          # Gitea keeps the pending row of an Actions run next to the success
+          # posted above (docs/runbooks/forges.md, "gitea"), and nothing ends
+          # it. When that is all that blocks the merge, merge a new head with
+          # exactly the tested tree. Any doubt fails the job.
+          merge_new_head() {
+            for TOOL in git python3; do
+              command -v "${TOOL}" >/dev/null 2>&1 || { echo "no new head: ${TOOL} is missing on the runner"; exit 1; }
+            done
+            MESSAGE=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1])).get("message", ""))' /tmp/merge-body)
+            [ "${MESSAGE}" = "Not all required status checks successful" ] || { echo "no new head: the merge was refused for another reason"; exit 1; }
+            ROWS=$(curl -sS -f -H "${AUTH}" "${API}/commits/${TESTED}/status")
+            WHY=$(printf '%s' "${ROWS}" | python3 -I -c '
+          import json, sys
+          rows = json.load(sys.stdin).get("statuses") or []
+          rows = [r for r in rows if r.get("context") == "ci / test (pull_request)"]
+          states = [r.get("status") for r in sorted(rows, key=lambda r: r["id"])]
+          other = sorted(set(map(str, states)) - {"success", "pending"})
+          if other:
+              print("the required check has a row in state " + ", ".join(other))
+          elif not states or states[-1] != "success":
+              print("the newest row of the required check is not success")
+          elif "pending" not in states:
+              print("the required check has no older pending row")
+          ')
+            [ -z "${WHY}" ] || { echo "no new head: ${WHY}"; exit 1; }
+            HEAD_DIR=$(mktemp -d /tmp/land-head.XXXXXX)
+            trap 'rm -rf "${HEAD_DIR}"' EXIT
+            head_git init -q --bare
+            head_git fetch -q "${GIT_URL}" "+refs/heads/${BR}:refs/heads/br" "+refs/heads/${BASE}:refs/heads/base"
+            [ "$(head_git rev-parse br)" = "${TESTED}" ] || { echo "no new head: ${BR} moved after the test"; exit 1; }
+            BASETIP=$(head_git rev-parse base)
+            head_git merge-base --is-ancestor "${BASETIP}" "${TESTED}" || { echo "no new head: ${BASE} moved after the test"; exit 1; }
+            # An empty commit in the one shape the merge proof accepts: a
+            # merge of the target whose tree is git's own merge.
+            TREE=$(head_git rev-parse "${TESTED}^{tree}")
+            NEW=$(head_git commit-tree "${TREE}" -p "${TESTED}" -p "${BASETIP}" -m "merge: ${BASE} (new head for the tested ${TESTED})")
+            [ "$(head_git rev-parse "${NEW}^{tree}")" = "${TREE}" ] || { echo "no new head: the tree differs from the tested tree"; exit 1; }
+            head_git push -q "${GIT_URL}" "${NEW}:refs/heads/${BR}"
+            echo "new head ${NEW} with the tree of ${TESTED}"
+            curl -sS -f -X POST -H "${AUTH}" -H "Content-Type: application/json" \
+              -d '{"state":"success","target_url":"https://git.hoeve.nu/hoeve/fubala/actions","description":"same tree as the tested '"${TESTED}"' (land job)","context":"ci / test (pull_request)"}' \
+              "${API}/statuses/${NEW}"
+            BASENOW=$(head_git ls-remote "${GIT_URL}" "refs/heads/${BASE}" | cut -f1)
+            [ "${BASENOW}" = "${BASETIP}" ] || { echo "${BASE} moved after the new head was made; not merging"; exit 1; }
+            TESTED="${NEW}"
+            merge_pr
+          }
+          merge_pr
+          if [ "${CODE}" = "405" ] && [ "$(pr_merged)" != "true" ]; then
+            head -c 500 /tmp/merge-body; echo
+            merge_new_head
+          fi
           case "${CODE}" in
             200)
               echo "merged (after branch update, tested ${TESTED}, Gitea verified the head)"
@@ -634,8 +700,7 @@ jobs:
             # this job merged nothing, and a coordinator merge of a CI PR
             # triggers build.yaml via the normal push event.
             405|409)
-              MERGED=$(curl -sS -H "${AUTH}" "${API}/pulls/${PR}" \
-                | tr -d ' \n' | grep -o '"merged":[a-z]*' | cut -d: -f2)
+              MERGED=$(pr_merged)
               if [ "${MERGED}" = "true" ]; then
                 echo "PR ${PR} is already merged; body:"; head -c 300 /tmp/merge-body; echo
               else

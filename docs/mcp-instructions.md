@@ -47,7 +47,7 @@ Gate checklist, skipped suites: read the verify output for suites it skipped (Ch
 Actions (`story_action`, `approve_story`, `reject_story` or the dedicated tool):
 - approve: pass the gate. A failed verify needs `override_verify` plus a written `justification`.
 - reject: needs a reason; the reason goes to the next run.
-- retry (`retry_story`): only for failed, backlog or queued stories, with a stage (ai_review, human_review, executing, queued). `fresh_branch=true` (queued or executing only) deletes the story's branch and PR and restarts it from the current tip of its target branch; id, history and gate record stay.
+- retry (`retry_story`): only for failed, backlog or queued stories, with a stage (ai_review, human_review, executing, queued); ai_review also reruns an INCOMPLETE review from human_review (needs `reason`). `fresh_branch=true` (queued or executing) deletes branch and PR and restarts from target tip.
 - respec (`respec_story`): run the spec stage again.
 - supersede: only for failed or human_review stories.
 - cancel: abort an in-flight run; the work stays on its branch.

@@ -98,3 +98,18 @@ export function failKindChip(failKind: string | null | undefined): VerdictBadge 
   }
   return null;
 }
+
+/** True when the code gate offers "Run review again" (retry to `ai_review`). */
+export function canRunReviewAgain(story: {
+  status: StoryStatus;
+  base_ref: string | null;
+  ai_verdict: AiVerdict | null;
+  execution: string;
+}): boolean {
+  return (
+    story.status === "human_review" &&
+    !!story.base_ref &&
+    story.ai_verdict === "incomplete" &&
+    story.execution !== "external"
+  );
+}

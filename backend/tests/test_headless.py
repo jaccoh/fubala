@@ -27,11 +27,12 @@ from headless_helpers import (  # noqa: F401  (re-exported for the other headles
     TakeInGW,
     _headless_client,
     _init_repo,
-    _wait_for_status,
     cli_calls,
     install_fake_claude,
     on_path,
     use_script_fake,
+    wait_for_condition,
+    wait_for_status,
 )
 
 from app import headless as hx
@@ -674,7 +675,7 @@ def test_runner_delivers_rules_in_the_real_prompt(tmp_path, monkeypatch, gateway
             },
         ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
-        _wait_for_status(client, story["id"], "human_review", 60)
+        wait_for_status(client, story["id"], "human_review")
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline and not capture.exists():
@@ -735,7 +736,7 @@ def test_runner_delivers_current_story_description(tmp_path, monkeypatch, gatewa
         )
         assert r.status_code == 200, r.text
         client.post(f"/api/v1/stories/{story['id']}/queue")
-        _wait_for_status(client, story["id"], "human_review", 60)
+        wait_for_status(client, story["id"], "human_review")
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline and not capture.exists():
@@ -783,7 +784,7 @@ def _run_headless_story(client, tmp_path, model, title: str) -> str:
     ).json()
     assert story["execution"] == "headless"
     client.post(f"/api/v1/stories/{story['id']}/queue")
-    _wait_for_status(client, story["id"], "human_review", 60)
+    wait_for_status(client, story["id"], "human_review")
     client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
     return story["id"]
 
@@ -810,9 +811,9 @@ def test_headless_happy_path_traverses_the_pipeline(tmp_path, monkeypatch, gatew
         client.post(f"/api/v1/stories/{story['id']}/queue")
 
         # spec gate first: approve the spec, then the CODE stage runs
-        _wait_for_status(client, story["id"], "human_review", 60)
+        wait_for_status(client, story["id"], "human_review")
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
-        final = _wait_for_status(client, story["id"], "human_review", 120)
+        final = wait_for_status(client, story["id"], "human_review")
         # the code reviewer must have seen a diff and approved it
         assert final["ai_verdict"] == "approved" or final.get("ai_review"), final
 
@@ -913,9 +914,9 @@ def _headless_conflict_story(client, tmp_path) -> tuple[str, str]:
     ).json()
     sid = story["id"]
     client.post(f"/api/v1/stories/{sid}/queue")
-    _wait_for_status(client, sid, "human_review", 60)
+    wait_for_status(client, sid, "human_review")
     client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
-    _wait_for_status(client, sid, "human_review", 120)
+    wait_for_status(client, sid, "human_review")
     (Path(repo) / "feature.py").write_text("VALUE = 'main'\n")
     subprocess.run(["git", "-C", repo, "add", "-A"], check=True, capture_output=True)
     subprocess.run(
@@ -942,7 +943,7 @@ def test_headless_conflict_round_runs_on_the_cli_not_the_gateway(
     )
     try:
         sid, _repo = _headless_conflict_story(client, tmp_path)
-        final = _wait_for_status(client, sid, ("human_review", "failed"), 120)
+        final = wait_for_status(client, sid, ("human_review", "failed"))
         assert final["status"] == "human_review", final.get("error")
         assert "feature.py" in (final.get("error") or "")
         assert not [p for p in gw.prompts if p.startswith(CONFLICT_MARK)], (
@@ -963,17 +964,16 @@ def test_headless_conflict_round_resolved_continues(tmp_path, monkeypatch, gatew
     client = _headless_client(tmp_path, monkeypatch, gateway, "conflict_resolve")
     try:
         sid, _repo = _headless_conflict_story(client, tmp_path)
-        deadline = time.monotonic() + 120
-        statuses: list[str] = []
-        while time.monotonic() < deadline:
+        def reached_ai_review():
             statuses = [e["data"].get("to") for e in _events(client, sid, "status")]
             if "ai_review" in statuses:
-                break
+                return True
             cur = client.get(f"/api/v1/stories/{sid}").json()
             assert cur["status"] != "failed", cur.get("error")
-            time.sleep(0.1)
-        assert "ai_review" in statuses, statuses
-        final = _wait_for_status(client, sid, ("human_review", "failed"), 120)
+            return False
+
+        wait_for_condition(reached_ai_review, "a status event to ai_review")
+        final = wait_for_status(client, sid, ("human_review", "failed"))
         assert final["status"] == "human_review", final.get("error")
         assert "conflicts" not in (final.get("error") or "")
         # the conflict round itself kept a transcript: one lands after the
@@ -1003,7 +1003,7 @@ def test_headless_conflict_round_leaving_markers_parks_with_paths(
     client = _headless_client(tmp_path, monkeypatch, gateway, "conflict_markers")
     try:
         sid, _repo = _headless_conflict_story(client, tmp_path)
-        final = _wait_for_status(client, sid, ("human_review", "failed"), 120)
+        final = wait_for_status(client, sid, ("human_review", "failed"))
         assert final["status"] == "human_review", final.get("error")
         assert "merge with main has conflicts: feature.py" in (final.get("error") or "")
     finally:
@@ -1014,7 +1014,7 @@ def test_headless_conflict_round_crash_parks_never_fails(tmp_path, monkeypatch, 
     client = _headless_client(tmp_path, monkeypatch, gateway, "conflict_crash")
     try:
         sid, _repo = _headless_conflict_story(client, tmp_path)
-        final = _wait_for_status(client, sid, ("human_review", "failed"), 120)
+        final = wait_for_status(client, sid, ("human_review", "failed"))
         assert final["status"] == "human_review", final.get("error")
         assert "conflict round failed" in (final.get("error") or "")
         assert "feature.py" in (final.get("error") or "")
@@ -1036,7 +1036,7 @@ def test_headless_fix_round_crash_parks_never_fails(tmp_path, monkeypatch, gatew
         model = _seed_provider(client)
         client.patch("/api/v1/settings", json={"verify_command": "test -f fixed.txt"})
         sid = _run_headless_story(client, tmp_path, model, "Fix crash")
-        final = _wait_for_status(client, sid, ("human_review", "failed"), 120)
+        final = wait_for_status(client, sid, ("human_review", "failed"))
         assert final["status"] == "human_review", final.get("error")
         assert "fix round" in (final.get("error") or "")
         assert [
@@ -1058,7 +1058,7 @@ def test_headless_fix_round_runs_on_the_cli_not_the_gateway(
         model = _seed_provider(client)
         client.patch("/api/v1/settings", json={"verify_command": "test -f fixed.txt"})
         sid = _run_headless_story(client, tmp_path, model, "Fix ok")
-        final = _wait_for_status(client, sid, ("human_review", "failed"), 120)
+        final = wait_for_status(client, sid, ("human_review", "failed"))
         assert final["status"] == "human_review", final.get("error")
         evs = _events(client, sid)
         assert not [
@@ -1119,7 +1119,7 @@ def test_headless_missing_result_fails_the_story(tmp_path, monkeypatch, gateway)
         model = _seed_provider(client)
         sid = _run_headless_story(client, tmp_path, model, "NoResult")
         # the run left work behind: parked with the error, never failed
-        final = _wait_for_status(client, sid, "human_review", 120)
+        final = wait_for_status(client, sid, "human_review")
         assert final["error"].startswith("failed with unmerged work: ")
         assert "without a result event" in (final.get("error") or "")
         _no_key_anywhere(client, sid)
@@ -1138,7 +1138,7 @@ def test_headless_crash_fails_the_story(tmp_path, monkeypatch, gateway):
     try:
         model = _seed_provider(client)
         sid = _run_headless_story(client, tmp_path, model, "Crashy")
-        final = _wait_for_status(client, sid, "failed", 120)
+        final = wait_for_status(client, sid, "failed")
         assert "headless exit 3" in (final.get("error") or "")
         assert "claude crashed while planning edits" in (final.get("error") or "")
         _no_key_anywhere(client, sid)
@@ -1154,16 +1154,8 @@ def test_headless_rate_limit_requeues_without_burning_a_fix_round(
         model = _seed_provider(client)
         sid = _run_headless_story(client, tmp_path, model, "Limited")
         # the story requeues (backoff) instead of failing or parking
-        deadline = time.monotonic() + 30
-        requeued = False
-        while time.monotonic() < deadline:
-            s = client.get(f"/api/v1/stories/{sid}").json()
-            if s["status"] == "queued":
-                requeued = True
-                break
-            assert s["status"] != "failed", s.get("error")
-            time.sleep(0.1)
-        assert requeued, "429 stderr must requeue the story"
+        s = wait_for_status(client, sid, ("queued", "failed"))
+        assert s["status"] == "queued", "429 stderr must requeue the story"
         # no fix-round feedback note was written
         feedback_notes = [
             e
@@ -1253,17 +1245,10 @@ def test_headless_transient_error_requeues_then_passes(tmp_path, monkeypatch, ga
     try:
         model = _seed_provider(client)
         sid = _run_headless_story(client, tmp_path, model, "Flaky")
-        deadline = time.monotonic() + 60
-        saw_queued = False
-        while time.monotonic() < deadline:
-            status = client.get(f"/api/v1/stories/{sid}").json()["status"]
-            if status == "queued":
-                saw_queued = True
-            if saw_queued and status == "human_review":
-                break
-            assert status != "failed"
-            time.sleep(0.05)
-        assert saw_queued
+        s = wait_for_status(client, sid, ("queued", "failed"))
+        assert s["status"] == "queued", s.get("error")
+        s = wait_for_status(client, sid, ("human_review", "failed"))
+        assert s["status"] == "human_review", s.get("error")
         assert client.get(f"/api/v1/stories/{sid}").json()["status"] == "human_review"
         raw = [e["raw"] for e in _events(client, sid, "note")]
         assert not any("Previous attempt feedback" in r or "fix_round_error" in r for r in raw)
@@ -1280,7 +1265,7 @@ def test_headless_transient_error_stops_at_the_cap(tmp_path, monkeypatch, gatewa
     try:
         model = _seed_provider(client)
         sid = _run_headless_story(client, tmp_path, model, "AlwaysFlaky")
-        final = _wait_for_status(client, sid, "failed", 60)
+        final = wait_for_status(client, sid, "failed")
         assert "transient" in (final.get("error") or "")
     finally:
         client.__exit__(None, None, None)
@@ -1333,20 +1318,12 @@ def test_headless_stream_limit_requeues_holds_provider_and_spares_dependent(
         ).json()
         client.post(f"/api/v1/stories/{main['id']}/queue")
         client.post(f"/api/v1/stories/{dependent['id']}/queue")
-        _wait_for_status(client, main["id"], "human_review", 60)
+        wait_for_status(client, main["id"], "human_review")
         client.post(f"/api/v1/stories/{main['id']}/approve", json={"by": "t"})
 
         # the stream-limit answer requeues the story — never failed
-        deadline = time.monotonic() + 30
-        requeued = False
-        while time.monotonic() < deadline:
-            s = client.get(f"/api/v1/stories/{main['id']}").json()
-            if s["status"] == "queued":
-                requeued = True
-                break
-            assert s["status"] != "failed", s.get("error")
-            time.sleep(0.1)
-        assert requeued, "a stream usage-limit answer must requeue the story"
+        s = wait_for_status(client, main["id"], ("queued", "failed"))
+        assert s["status"] == "queued", "a stream usage-limit answer must requeue the story"
 
         # the dependent is NOT cascaded into failure
         dep = client.get(f"/api/v1/stories/{dependent['id']}").json()
@@ -1441,7 +1418,7 @@ def test_internal_project_provider_hold_gates_code_stage(tmp_path, monkeypatch, 
         assert story["execution"] == "internal"
         sid = story["id"]
         client.post(f"/api/v1/stories/{sid}/queue")
-        _wait_for_status(client, sid, "human_review", 60)
+        wait_for_status(client, sid, "human_review")
         client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
 
         def transient_rounds() -> list[dict]:
@@ -1492,7 +1469,7 @@ def test_headless_timeout_fails_the_story(tmp_path, monkeypatch, gateway):
     try:
         model = _seed_provider(client)
         sid = _run_headless_story(client, tmp_path, model, "Slow")
-        final = _wait_for_status(client, sid, "failed", 180)
+        final = wait_for_status(client, sid, "failed")
         assert "headless timeout" in (final.get("error") or "")
         # the child process group was reaped
         if marker.exists():
@@ -1613,7 +1590,7 @@ def test_headless_fail_block_is_a_deliberate_fail(tmp_path, monkeypatch, gateway
     try:
         model = _seed_provider(client)
         sid = _run_headless_story(client, tmp_path, model, "Fail on purpose")
-        _wait_for_status(client, sid, "failed", 120)
+        wait_for_status(client, sid, "failed")
         assert_deliberate(client, sid, tokens=240, phase="coder")
         rounds = [
             e for e in _events(client, sid, "note")
@@ -1653,9 +1630,9 @@ def test_helper_echo_headless_story_reaches_human_review(tmp_path, monkeypatch):
             },
         ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
-        _wait_for_status(client, story["id"], "human_review", 60)
+        wait_for_status(client, story["id"], "human_review")
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
-        _wait_for_status(client, story["id"], "human_review", 120)
+        wait_for_status(client, story["id"], "human_review")
         results = [
             e for e in _events(client, story["id"], "note") if e["data"].get("headless_result")
         ]
@@ -1681,11 +1658,11 @@ def test_headless_auth_failure_keeps_model_and_retry_reruns_on_same_model(
         ).json()
         sid = story["id"]
         client.post(f"/api/v1/stories/{sid}/queue")
-        approved = _wait_for_status(client, sid, "human_review", 60)
+        approved = wait_for_status(client, sid, "human_review")
         spec_before = approved["spec"]
         client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
 
-        failed = _wait_for_status(client, sid, "failed", 60)
+        failed = wait_for_status(client, sid, "failed")
         assert failed["error"].startswith("infrastructure: ")
         assert "401" in failed["error"]
         assert failed["spec"] == spec_before
@@ -1700,7 +1677,7 @@ def test_headless_auth_failure_keeps_model_and_retry_reruns_on_same_model(
         assert infra_notes[0]["model"] == "echo/dev"
 
         client.post(f"/api/v1/stories/{sid}/retry", json={"stage": "queued"})
-        retried = _wait_for_status(client, sid, "human_review", 60)
+        retried = wait_for_status(client, sid, "human_review")
         assert retried["spec"] == spec_before
         assert retried["spec_version"] == approved["spec_version"]
         assert retried["model"] == "echo/dev"
@@ -1922,16 +1899,8 @@ def test_headless_synthetic_limit_requeues_and_holds_the_provider(
     try:
         model = _seed_provider(client)
         sid = _run_headless_story(client, tmp_path, model, "SyntheticLimited")
-        deadline = time.monotonic() + 30
-        requeued = False
-        while time.monotonic() < deadline:
-            s = client.get(f"/api/v1/stories/{sid}").json()
-            if s["status"] == "queued":
-                requeued = True
-                break
-            assert s["status"] != "failed", s.get("error")
-            time.sleep(0.1)
-        assert requeued, "a synthetic limit event must requeue the story"
+        s = wait_for_status(client, sid, ("queued", "failed"))
+        assert s["status"] == "queued", "a synthetic limit event must requeue the story"
         assert not [
             e for e in _events(client, sid, "status") if e["data"].get("to") == "failed"
         ]
@@ -1971,9 +1940,9 @@ def test_internal_project_story_code_stage_runs_headless(tmp_path, monkeypatch, 
         ).json()
         assert story["execution"] == "internal"
         client.post(f"/api/v1/stories/{story['id']}/queue")
-        _wait_for_status(client, story["id"], "human_review", 60)
+        wait_for_status(client, story["id"], "human_review")
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
-        final = _wait_for_status(client, story["id"], ("human_review", "failed"), 120)
+        final = wait_for_status(client, story["id"], ("human_review", "failed"))
         assert final["status"] == "human_review", final.get("error")
         results = [
             e for e in _events(client, story["id"], "note") if e["data"].get("headless_result")

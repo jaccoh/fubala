@@ -25,7 +25,11 @@ import legacy_schema
 import pytest
 from conftest import MINIMAL_SPEC
 from fastapi.testclient import TestClient
-from headless_helpers import use_script_fake
+from headless_helpers import (
+    use_script_fake,
+    wait_for_condition,
+    wait_for_status,
+)
 
 from app.main import create_app
 
@@ -135,19 +139,6 @@ def make_project(client, repo: str, **fields) -> dict:
     return client.post("/api/v1/projects", json=body).json()
 
 
-def wait_status(client, sid, want, timeout=60.0) -> dict:
-    deadline = time.time() + timeout
-    cur = None
-    while time.time() < deadline:
-        cur = client.get(f"/api/v1/stories/{sid}").json()
-        if cur["status"] in want:
-            return cur
-        time.sleep(0.05)
-    pytest.fail(
-        f"never reached {want}; last: {cur and cur['status']} {cur and cur.get('error')}"
-    )
-
-
 def detail(client, sid) -> dict:
     return client.get(f"/api/v1/stories/{sid}").json()
 
@@ -173,20 +164,19 @@ def held_notes(story_detail: dict) -> list[str]:
     ]
 
 
-def wait_gate(client, sid, gate: str, *, approved=None, timeout=60.0) -> dict:
+def wait_gate(client, sid, gate: str, *, approved=None) -> dict:
     """Poll until a `gate_auto` event for `gate` exists.
 
     Necessary, not just tidy: on a held gate the status flips to
     human_review BEFORE the gate event and note commit, so an immediate
     fetch can legitimately see neither."""
-    deadline = time.time() + timeout
-    last: list[dict] = []
-    while time.time() < deadline:
+    def found():
         last = [g for g in gate_events(detail(client, sid)) if g.get("gate") == gate]
         if last and (approved is None or last[-1]["approved"] is approved):
             return last[-1]
-        time.sleep(0.05)
-    pytest.fail(f"no {gate} gate_auto event (approved={approved}); saw {last}")
+        return None
+
+    return wait_for_condition(found, f"a {gate} gate_auto event (approved={approved})")
 
 
 def assert_held(client, sid, gate, *checks) -> dict:
@@ -266,7 +256,7 @@ def test_gates_patchable_while_editable_locked_after(tmp_path, monkeypatch):
         assert body["gate_spec"] == "human" and body["gate_code"] == "auto"
 
         client.post(f"/api/v1/stories/{story['id']}/queue")
-        parked = wait_status(client, story["id"], ("human_review", "failed"))
+        parked = wait_for_status(client, story["id"], ("human_review", "failed"))
         assert parked["status"] == "human_review", parked.get("error")
         # at the gate the story is no longer editable (same guard as
         # `execution`): only backlog/queued/failed may change
@@ -287,7 +277,7 @@ def test_reject_permanence_survives_patch(tmp_path, monkeypatch):
         ).json()
         sid = story["id"]
         client.post(f"/api/v1/stories/{sid}/queue")
-        wait_status(client, sid, ("human_review", "failed"))
+        wait_for_status(client, sid, ("human_review", "failed"))
         # Park the scheduler BEFORE rejecting: with a 0.05s tick the runner
         # would re-pick the queued story (rejected verdict again -> back to
         # human_review, which is not editable) before the PATCH below could
@@ -402,7 +392,7 @@ def test_auto_spec_gate_passes_without_a_human(tmp_path, monkeypatch):
         sid = story["id"]
         client.post(f"/api/v1/stories/{sid}/queue")
 
-        moved = wait_status(client, sid, ("executing", "human_review", "failed"))
+        moved = wait_for_status(client, sid, ("executing", "human_review", "failed"))
         assert moved["status"] == "executing", moved.get("error")
         assert moved["approved_by"] == "auto (gate)"
         gate = wait_gate(client, sid, "spec", approved=True)
@@ -427,7 +417,7 @@ def test_auto_spec_gate_fails_on_ai_rejection_and_parks(tmp_path, monkeypatch):
         sid = story["id"]
         client.post(f"/api/v1/stories/{sid}/queue")
 
-        wait_status(client, sid, ("human_review", "failed"))
+        wait_for_status(client, sid, ("human_review", "failed"))
         assert_held(client, sid, "spec", "ai_spec_review_approved")
         # it parked at the SPEC gate: no worktree was ever created
         assert not detail(client, sid).get("base_ref")
@@ -445,7 +435,7 @@ def test_auto_spec_gate_blocked_by_prior_human_rejection(tmp_path, monkeypatch):
         ).json()
         sid = story["id"]
         client.post(f"/api/v1/stories/{sid}/queue")
-        wait_status(client, sid, ("human_review", "failed"))
+        wait_for_status(client, sid, ("human_review", "failed"))
         client.post(
             f"/api/v1/stories/{sid}/reject",
             json={"reason": "wrong shape", "by": "owner"},
@@ -453,7 +443,7 @@ def test_auto_spec_gate_blocked_by_prior_human_rejection(tmp_path, monkeypatch):
 
         # the rerun is all-green machine-wise (the reviewer now approves)
         gw.spec_verdict = "approved"
-        wait_status(client, sid, ("human_review", "failed", "done"))
+        wait_for_status(client, sid, ("human_review", "failed", "done"))
         assert_held(client, sid, "spec", "no_human_rejection")
         assert detail(client, sid)["human_rejected"] is True
         assert not detail(client, sid).get("base_ref")
@@ -474,7 +464,7 @@ def test_auto_code_gate_merge_reaches_done(tmp_path, monkeypatch, legacy_review)
         ).json()
         sid = story["id"]
         client.post(f"/api/v1/stories/{sid}/queue")
-        final = wait_status(client, sid, ("done", "failed", "human_review"))
+        final = wait_for_status(client, sid, ("done", "failed", "human_review"))
         assert final["status"] == "done", final.get("error")
         assert final["approved_by"] == "auto (gate)"
         assert [g["gate"] for g in gate_events(detail(client, sid))] == ["spec", "code"]
@@ -527,7 +517,7 @@ def test_auto_code_gate_push_pr_lands_without_a_human(tmp_path, monkeypatch, leg
             ).json()
             sid = story["id"]
             client.post(f"/api/v1/stories/{sid}/queue")
-            final = wait_status(client, sid, ("landing", "done", "failed"))
+            final = wait_for_status(client, sid, ("landing", "done", "failed"))
             assert final["status"] == "landing", final.get("error")
             assert final["approved_by"] == "auto (gate)"
             assert final["pr_url"] == "http://gitea.local/acme/app/pulls/7"
@@ -570,7 +560,7 @@ def code_gate_case(tmp_path, monkeypatch, db_name, *, gateway=None, **project_fi
         ).json()
         sid = story["id"]
         client.post(f"/api/v1/stories/{sid}/queue")
-        first = wait_status(client, sid, ("human_review", "failed"))
+        first = wait_for_status(client, sid, ("human_review", "failed"))
         assert first["status"] == "human_review", first.get("error")
         # the human passes the spec gate; the code gate then decides itself
         client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
@@ -605,7 +595,7 @@ def test_each_failing_code_gate_check_parks(
         gateway=GateScriptedGW(**gateway_kwargs),
         **project_fields,
     ) as (client, sid):
-        wait_status(client, sid, ("human_review", "done", "failed"))
+        wait_for_status(client, sid, ("human_review", "done", "failed"))
         assert_held(client, sid, "code", case)
 
 
@@ -626,10 +616,10 @@ def test_failing_no_human_rejection_at_code_gate_parks(tmp_path, monkeypatch):
         ).json()
         sid = story["id"]
         client.post(f"/api/v1/stories/{sid}/queue")
-        first = wait_status(client, sid, ("human_review", "failed"))
+        first = wait_for_status(client, sid, ("human_review", "failed"))
         assert first["status"] == "human_review", first.get("error")
         client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
-        second = wait_status(client, sid, ("human_review", "done", "failed"))
+        second = wait_for_status(client, sid, ("human_review", "done", "failed"))
         assert second["status"] == "human_review", second.get("error")
         # Park the scheduler BEFORE rejecting: with a 0.05s tick the runner
         # would re-pick the queued story before the gate PATCH below could
@@ -650,7 +640,7 @@ def test_failing_no_human_rejection_at_code_gate_parks(tmp_path, monkeypatch):
         assert flipped.status_code == 200, flipped.text
         released = client.patch("/api/v1/settings", json={"story_poll_interval": 0.05})
         assert released.status_code == 200, released.text
-        wait_status(client, sid, ("human_review", "done", "failed"))
+        wait_for_status(client, sid, ("human_review", "done", "failed"))
         assert_held(client, sid, "code", "no_human_rejection")
 
 
@@ -668,19 +658,19 @@ def test_reject_at_spec_blocks_auto_code_gate_later(tmp_path, monkeypatch):
         ).json()
         sid = story["id"]
         client.post(f"/api/v1/stories/{sid}/queue")
-        wait_status(client, sid, ("human_review", "failed"))
+        wait_for_status(client, sid, ("human_review", "failed"))
         # reject at the SPEC gate (no base_ref yet)
         assert not detail(client, sid).get("base_ref")
         client.post(f"/api/v1/stories/{sid}/reject", json={"reason": "no", "by": "owner"})
 
         # rerun all-green: the spec gate itself is held by the rejection
         gw.spec_verdict = "approved"
-        wait_status(client, sid, ("human_review", "failed", "done"))
+        wait_for_status(client, sid, ("human_review", "failed", "done"))
         assert_held(client, sid, "spec", "no_human_rejection")
         # a human can still push the spec through...
         client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
         # ...but the code gate stays closed to automation for good: wait for
-        # the CODE gate's own decision (wait_status would return the moment
+        # the CODE gate's own decision (wait_for_status would return the moment
         # the status flips to executing, before the gate has even run)
         assert_held(client, sid, "code", "no_human_rejection")
 
@@ -854,3 +844,7 @@ def test_verify_block_names_a_reused_run():
     assert "reused" not in _verify_block(verify)
     block = _verify_block({**verify, "reused": True, "ran_at": "2026-12-22T14:45:00Z"})
     assert "- reused: in-round suite of 2026-12-22T14:45:00Z" in block
+    block = _verify_block(
+        {**verify, "reused": True, "ran_at": "2026-12-22T14:45:00Z", "base": "abc123"}
+    )
+    assert "- reused: in-round suite of 2026-12-22T14:45:00Z on base abc123" in block

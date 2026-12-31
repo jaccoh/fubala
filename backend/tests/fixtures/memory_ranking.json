@@ -126,6 +126,78 @@
       "en": "Week?",
       "as": "accepted",
       "text": "A planting week starts on Wednesday"
+    },
+    {"nl": "Waarom blijft de ciderpers uit nadat de zekering is gesprongen?", "en": "Why does the cider press stay off after the fuse blows?", "as": "story", "title": "Cider press fuse", "text": "A reset is needed by hand"},
+    {"nl": "Hoe kalibreren we de refractometer voor het sap?", "en": "How do we calibrate the refractometer for the juice?", "as": "story", "title": "Refractometer calibration", "text": "Use clean water as the zero point"},
+    {"nl": "Waarom valt de druppelirrigatie uit bij lage druk?", "en": "Why does the drip irrigation drop out at low pressure?", "as": "story", "title": "Drip irrigation stops", "text": "The valve closes below one bar"},
+    {"nl": "Wanneer ontdooit de koelcel van de oogst?", "en": "When does the coldroom for the harvest defrost?", "as": "story", "title": "Coldroom defrost times", "text": "Twice a night"}
+  ],
+  "brief": [
+    "This brief describes how the garden centre works for members, volunteers and customers",
+    "The shop lead may change a price in the till and the report goes to the council",
+    "Members get a reminder email when a loan of a tool or a reservation of a seed packet ends",
+    "The scanner reads a label and the stock page shows every plant on the shelf",
+    "A backup of the member records runs at night and an export of every invoice has a VAT column",
+    "An order can be cancelled from the overview with a button above the list to print",
+    "Login uses the server clock and we send customers a message by email once a week",
+    "De export van facturen en de voorraad staan op de pagina met het rapport voor de gemeente",
+    "Leden krijgen een herinnering per email en klanten een bestelling of reservering",
+    "The press, the juice, the water, the fuse, the valve and the harvest are checked by hand"
+  ],
+  "reviews": [
+    {
+      "title": "Review 1a2b3c..4d5e6f: acceptance lists of the till and the stock",
+      "text": [
+        "Why does the invoice export miss the VAT column when the list is printed",
+        "How long does a reservation for a seed packet stay valid for a member",
+        "Who may change the price of a plant in the till and where is the button",
+        "Why is the stock page slow when an order is cancelled from the overview",
+        "What does the scanner do when a label is damaged after a backup",
+        "Waarom mist de export de kolom en wanneer draait de backup van de leden"
+      ]
+    },
+    {
+      "title": "Review 7a8b9c..0d1e2f: acceptance lists of members and customers",
+      "text": [
+        "Why do members get the reminder email twice after daylight saving",
+        "Which language does the report for the council use for customers",
+        "What is the longest tool loan for a new member of the garden",
+        "Why does login give an error when we send a text message",
+        "When does the harvest week start and how is the juice pressure checked",
+        "Welke taal gebruikt het rapport en hoe wordt een bestelling geannuleerd"
+      ]
+    }
+  ],
+  "notes": [
+    {
+      "question": 0,
+      "bodies": [
+        "Checked the export with a test invoice",
+        "The column order follows the old form",
+        "Released on Monday"
+      ]
+    },
+    {
+      "question": 3,
+      "bodies": [
+        "Members reported the email twice this week",
+        "The second job is now removed"
+      ]
+    },
+    {
+      "question": 6,
+      "bodies": [
+        "The page was measured before and after",
+        "Stock of every plant loads at once",
+        "Why it was slow: one query per row"
+      ]
+    },
+    {
+      "question": 8,
+      "bodies": [
+        "An order with paid plants can be cancelled too",
+        "The customer gets an email when the order is cancelled"
+      ]
     }
   ]
 }

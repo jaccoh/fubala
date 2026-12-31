@@ -28,6 +28,7 @@ from headless_helpers import (
     cli_calls,
     install_fake_claude,
     use_script_fake,
+    wait_for_status,
 )
 
 from app.runner import vendored_guard
@@ -185,17 +186,6 @@ SPEC_OK = (
 )
 
 
-def _wait_status(client, sid, want, timeout=30.0):
-    deadline = time.time() + timeout
-    cur = None
-    while time.time() < deadline:
-        cur = client.get(f"/api/v1/stories/{sid}").json()
-        if cur["status"] in want:
-            return cur
-        time.sleep(0.05)
-    pytest.fail(f"never reached {want}; last: {cur and cur['status']}")
-
-
 def _guard_notes(engine) -> list[str]:
     """All vendored-guard note reasons, oldest first (DB = source of truth)."""
     from sqlmodel import Session, select
@@ -286,7 +276,7 @@ def _run_guard_story(tmp_path, monkeypatch, gw, purge=False) -> tuple[object, st
     ).json()["id"]
     client.post(f"/api/v1/stories/{sid}/queue")
     # spec -> ai review -> human gate -> approved -> coder runs
-    _wait_status(client, sid, ("human_review", "failed"))
+    wait_for_status(client, sid, ("human_review", "failed"))
     client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
     return client, sid, log
 
@@ -310,9 +300,9 @@ def test_guard_first_offense_requeues_clean_retry_proceeds(tmp_path, monkeypatch
         assert ".local-lib/marker.txt" in notes[0]
         # ...and the story went back to the coder (the note becomes
         # prev_feedback on the retry)
-        _wait_status(client, sid, ("queued", "executing", "human_review", "failed"))
+        wait_for_status(client, sid, ("queued", "executing", "human_review", "failed"))
         # clean retry reaches human review through the normal code review
-        final = _wait_status(client, sid, ("human_review", "failed"))
+        final = wait_for_status(client, sid, ("human_review", "failed"))
         assert final["status"] == "human_review", final.get("error")
         diff = final.get("code_diff") or ""
         assert "feature.py" in diff
@@ -339,7 +329,7 @@ def test_guard_repeat_offense_escalates_to_human_review(tmp_path, monkeypatch):
         notes = _wait_guard_note(client.app.state.engine, 2)
         assert ".local-lib/marker.txt" in notes[0]
         assert "node_modules/pkg/index.js" in notes[1]
-        final = _wait_status(client, sid, ("human_review", "failed"))
+        final = wait_for_status(client, sid, ("human_review", "failed"))
         assert final["status"] == "human_review", final.get("error")
         # visible marker on the story: the verify panel names the guard
         vr = final.get("verify_result") or {}

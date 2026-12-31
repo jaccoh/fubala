@@ -582,7 +582,9 @@ class FakeVerify:
         self.model_holders_seen: list[list[str]] = []
         self.runner: StoryRunner | None = None
 
-    def __call__(self, ws, command, timeout, project_root=None, story_id=None, executor=None):
+    def __call__(
+        self, ws, command, timeout, project_root=None, story_id=None, executor=None, **kw
+    ):
         with self.lock:
             self.running += 1
             self.peak = max(self.peak, self.running)
@@ -691,7 +693,9 @@ class GatedVerify(FakeVerify):
         self.fail = fail
         self.gates: dict[str, threading.Event] = {}
 
-    def __call__(self, ws, command, timeout, project_root=None, story_id=None, executor=None):
+    def __call__(
+        self, ws, command, timeout, project_root=None, story_id=None, executor=None, **kw
+    ):
         gate = self.gates.setdefault(story_id, threading.Event())
         with self.lock:
             self.started.append(story_id)
@@ -771,7 +775,7 @@ class PoolClock:
 def test_a_normal_waiter_goes_before_newer_urgent_ones_only_past_the_limit(waited, first):
     async def scenario() -> None:
         sig, clock, granted = Signal(), PoolClock(), []
-        pool = SlotPool("test", 1, sig.poke, clock=clock)
+        pool = SlotPool("model", 1, sig.poke, clock=clock)
         await pool.acquire("holder")
         tasks = [await _queue(pool, sig, "normal", granted)]
         clock.now = 1
@@ -1077,7 +1081,7 @@ def test_a_fourth_suite_request_ends_the_round_as_ok_and_cuts_are_logged(
 
     suites: list[str] = []
 
-    def verify(ws, command, timeout, project_root=None, story_id=None, executor=None):
+    def verify(ws, command, timeout, project_root=None, story_id=None, executor=None, **kw):
         suites.append(story_id)
         return 0, "1 passed in 0.01s\n"
 
@@ -1783,3 +1787,150 @@ def test_the_test_pool_grants_urgent_first_then_the_longest_waiting():
         assert granted == ["urgent", "old", "new"]
 
     asyncio.run(scenario())
+
+
+# ---- urgent and aged normal waiters share the test pool ----------------------
+
+LIMIT = runner_mod.SLOT_WAIT_LIMIT_S
+
+
+def _grant_order(
+    pool: SlotPool,
+    waiters: list[tuple[str, dict]],
+    grants: int,
+    arriving: dict[int, tuple[str, dict]] | None = None,
+) -> list[str]:
+    """Queue `waiters` behind a holder on a one-slot pool, then release
+    `grants` times. `arriving[n]` queues after the n-th grant."""
+
+    async def scenario() -> list[str]:
+        sig, granted = Signal(), []
+        pool.on_change = sig.poke
+        pool.clock = PoolClock()
+        pool.resize(1)
+        await pool.acquire("holder")
+        tasks = [await _queue(pool, sig, sid, granted, **kw) for sid, kw in waiters]
+        holder = "holder"
+        for n in range(1, grants + 1):
+            pool.release(holder)
+            await sig.until(lambda n=n: len(granted) == n)
+            holder = granted[-1]
+            if arriving and n in arriving:
+                sid, kw = arriving[n]
+                tasks.append(await _queue(pool, sig, sid, granted, **kw))
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        return granted
+
+    return asyncio.run(scenario())
+
+
+def _urgent(sid: str, waited_s: float = 0.0, **kw) -> tuple[str, dict]:
+    return sid, {"urgent": True, "waited_s": waited_s, **kw}
+
+
+def _normal(sid: str, waited_s: float = LIMIT, **kw) -> tuple[str, dict]:
+    return sid, {"waited_s": waited_s, **kw}
+
+
+@pytest.mark.parametrize("base", [0.0, LIMIT + 100], ids=["urgent-fresh", "urgent-aged"])
+def test_one_in_four_test_grants_goes_to_an_aged_normal_waiter(tmp_path, base):
+    pool = make_runner(tmp_path, SlotGateway())._test_pool
+    # queue order differs from wait order; the normal ones waited longest
+    waiters = [_normal(f"n{w}", LIMIT + 1000 + w) for w in (1, 3, 2)]
+    waiters += [_urgent(f"u{w}", base + w) for w in (2, 7, 4, 1, 6, 3, 5)]
+    assert _grant_order(pool, waiters, 8) == [
+        "u7", "u6", "u5", "n3", "u4", "u3", "u2", "n2",
+    ]  # fmt: skip
+
+
+def test_without_urgent_waiters_both_pools_grant_in_the_same_order(tmp_path):
+    runner = make_runner(tmp_path, SlotGateway())
+    waiters = [
+        _normal("fresh", 0, project_id="p"),
+        _normal("aged", LIMIT + 1, project_id="p"),
+        _normal("other", 5, project_id="q"),
+        _normal("older", LIMIT + 2, project_id="q"),
+    ]
+    expected = ["older", "aged", "fresh", "other"]
+    assert _grant_order(runner._test_pool, waiters, 4) == expected
+    assert _grant_order(runner._model_pool, waiters, 4) == expected
+
+
+@pytest.mark.parametrize("kw", [{"landing": True}, {"turn": 1.0}], ids=["landing", "turn"])
+def test_a_landing_or_restart_waiter_does_not_count_for_the_share(tmp_path, kw):
+    pool = make_runner(tmp_path, SlotGateway())._test_pool
+    waiters = [_normal("n")] + [_urgent(f"u{i}") for i in range(4)]
+    order = _grant_order(pool, waiters, 5, arriving={2: ("first", kw)})
+    assert order == ["u0", "u1", "first", "u2", "n"]
+
+
+def test_an_aged_normal_waiter_at_max_slots_is_skipped_on_its_turn(tmp_path):
+    pool = make_runner(tmp_path, SlotGateway())._test_pool
+
+    async def scenario() -> None:
+        sig, granted = Signal(), []
+        pool.on_change = sig.poke
+        pool.clock = PoolClock()
+        pool.resize(2)
+        await pool.acquire("p1", project_id="p")
+        await pool.acquire("holder", project_id="q")
+        tasks = [
+            await _queue(
+                pool, sig, "n", granted, project_id="p", max_slots=1, waited_s=LIMIT
+            )
+        ]
+        for i in range(5):
+            sid, kw = _urgent(f"u{i}", project_id="q")
+            tasks.append(await _queue(pool, sig, sid, granted, **kw))
+        holder = "holder"
+        for n in range(1, 5):
+            pool.release(holder)
+            await sig.until(lambda n=n: len(granted) == n)
+            holder = granted[-1]
+        assert granted == ["u0", "u1", "u2", "u3"]
+        pool.release("p1")  # project p is free again: n goes next
+        await sig.until(lambda: len(granted) == 5)
+        assert granted[-1] == "n"
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_with_every_urgent_waiter_capped_the_aged_normal_one_is_granted(tmp_path):
+    pool = make_runner(tmp_path, SlotGateway())._test_pool
+
+    async def scenario() -> None:
+        sig, granted = Signal(), []
+        pool.on_change = sig.poke
+        pool.clock = PoolClock()
+        pool.resize(2)
+        await pool.acquire("p1", project_id="p")
+        await pool.acquire("holder", project_id="q")
+        sid, kw = _urgent("u", project_id="p", max_slots=1)
+        capped = await _queue(pool, sig, sid, granted, **kw)
+        normal = await _queue(pool, sig, "n", granted, project_id="q", waited_s=LIMIT)
+        pool.release("holder")
+        await asyncio.wait_for(normal, WAIT)
+        assert granted == ["n"] and pool.waiting() == ["u"]
+        capped.cancel()
+        await asyncio.gather(capped, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_urgent_short_runs_delay_the_normal_turn_at_most_twice(tmp_path):
+    pool = make_runner(tmp_path, SlotGateway())._test_pool
+    waiters = [_normal("full")] + [_urgent(f"s{i}", short=True) for i in range(7)]
+    order = _grant_order(pool, waiters, 6)
+    assert order == ["s0", "s1", "s2", "s3", "s4", "full"]
+
+
+def test_the_model_pool_still_grants_every_aged_normal_waiter_first(tmp_path):
+    pool = make_runner(tmp_path, SlotGateway())._model_pool
+    waiters = [_urgent("u0", LIMIT - 1), _urgent("u1")]
+    waiters += [_normal(f"n{i}") for i in range(5)]
+    assert _grant_order(pool, waiters, 7) == ["n0", "n1", "n2", "n3", "n4", "u0", "u1"]

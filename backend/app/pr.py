@@ -525,6 +525,7 @@ def run_facts(parsed: Any) -> dict:
         "pull": int(ref.group(1)) if ref else None,
         "head_sha": parsed.get("head_sha"),
         "event": parsed.get("event"),
+        "status": parsed.get("status"),
         "started_at": parsed.get("run_started_at")
         or parsed.get("started_at")
         or parsed.get("created_at"),

@@ -3,7 +3,12 @@
 import json
 
 from fastapi.testclient import TestClient
-from headless_helpers import _headless_client, _init_repo, _wait_for_status, cli_prompts
+from headless_helpers import (
+    _headless_client,
+    _init_repo,
+    cli_prompts,
+    wait_for_status,
+)
 from sqlmodel import Session, SQLModel, create_engine, select
 from test_headless import _seed_provider
 from test_mcp_http import app_client, call, call_raw  # noqa: F401
@@ -144,11 +149,11 @@ def _run(tmp_path, monkeypatch, label, scope):
             body["epic_id"] = epic["id"]
         story = client.post("/api/v1/stories", json=body).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
-        _wait_for_status(client, story["id"], "human_review", 60)
+        wait_for_status(client, story["id"], "human_review")
         system = gw.systems[0]
         r = client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
         assert r.status_code == 200, r.text
-        done = _wait_for_status(client, story["id"], ("human_review", "failed"), 60)
+        done = wait_for_status(client, story["id"], ("human_review", "failed"))
         assert done["status"] == "human_review", done.get("error")
         code = cli_prompts(log, "code")
         assert code

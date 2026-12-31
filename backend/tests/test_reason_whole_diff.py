@@ -23,9 +23,9 @@ from headless_helpers import (
     _takein_story_to_review_gate,
     cli_prompts,
     use_script_fake,
+    wait_for_status,
 )
 from test_execution import (
-    _takein_wait_terminal,
     init_repo,
 )
 
@@ -138,7 +138,7 @@ def test_reason_fixed_in_another_file_is_still_judged_against_the_whole_diff(
         pre_prompts, pre_turns = len(gw.prompts), len(turns)
         client.post(f"/api/v1/stories/{sid}/reject", json={"reason": REASON})
 
-        final = _takein_wait_terminal(client, sid, timeout=60)
+        final = wait_for_status(client, sid, ("human_review", "failed", "done"))
         assert final["status"] == "human_review", final.get("error")
         assert final["ai_verdict"] == "approved", final.get("error")
         assert not _reason_notes(client, sid), _reason_notes(client, sid)
@@ -201,7 +201,7 @@ def test_reason_absent_from_the_diff_is_not_addressed(tmp_path, monkeypatch, leg
         pre_events = len(client.get(f"/api/v1/stories/{sid}").json()["events"])
         client.post(f"/api/v1/stories/{sid}/reject", json={"reason": REASON})
 
-        final = _takein_wait_terminal(client, sid, timeout=60)
+        final = wait_for_status(client, sid, ("human_review", "failed", "done"))
         assert final["status"] == "human_review", final.get("error")
 
         detail = client.get(f"/api/v1/stories/{sid}").json()
@@ -325,7 +325,7 @@ def test_framing_point_reaches_the_human_gate(tmp_path, monkeypatch, legacy_revi
         pre_events = len(client.get(f"/api/v1/stories/{sid}").json()["events"])
         client.post(f"/api/v1/stories/{sid}/reject", json={"reason": FRAMING_REASON})
 
-        final = _takein_wait_terminal(client, sid, timeout=60)
+        final = wait_for_status(client, sid, ("human_review", "failed", "done"))
         assert final["status"] == "human_review", final.get("error")
         assert final["ai_verdict"] == "approved", final.get("error")
 

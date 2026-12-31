@@ -911,7 +911,9 @@ def fake_coder(monkeypatch, tmp_path, *, first: str, verify_rcs: list[int]):
             config_dir=str(tmp_path / "kept"),
         )
 
-    def verify(ws, command, timeout, project_root=None, story_id=None, executor=None):
+    def verify(
+        ws, command, timeout, project_root=None, story_id=None, executor=None, **kwargs
+    ):
         verified.append(story_id)
         runs.append(story_id)
         rc = verify_rcs.pop(0) if verify_rcs else 0

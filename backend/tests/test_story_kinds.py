@@ -6,13 +6,17 @@ depends_on). Code behavior is byte-for-byte unchanged.
 """
 
 import json
-import time
 from pathlib import Path
 
 import legacy_schema
 import pytest
 from fastapi.testclient import TestClient
-from headless_helpers import TakeInGW, cli_prompts, use_script_fake
+from headless_helpers import (
+    TakeInGW,
+    cli_prompts,
+    use_script_fake,
+    wait_for_status,
+)
 from sqlalchemy import inspect as sa_inspect
 
 from app import workspaces
@@ -23,17 +27,6 @@ def create_story(client, **body) -> dict:
     res = client.post("/api/v1/stories", json={"title": "Doc the API", **body})
     assert res.status_code == 201, res.text
     return res.json()
-
-
-def wait_for_status(client, story_id: str, want: str, timeout: float = 30.0) -> dict:
-    deadline = time.time() + timeout
-    story = None
-    while time.time() < deadline:
-        story = client.get(f"/api/v1/stories/{story_id}").json()
-        if story["status"] == want:
-            return story
-        time.sleep(0.05)
-    pytest.fail(f"story never reached {want}; last status: {story and story['status']}")
 
 
 # ---- validation & defaults ----------------------------------------------
@@ -291,25 +284,19 @@ def test_code_story_still_walks_the_full_pipeline(tmp_path, monkeypatch):
         assert story["kind"] == "code"
         client.post(f"/api/v1/stories/{story['id']}/queue")
 
-        def settle(timeout):
-            deadline = time.time() + timeout
-            current = {}
-            while time.time() < deadline:
-                current = client.get(f"/api/v1/stories/{story['id']}").json()
-                if current["status"] in ("human_review", "failed"):
-                    break
-                time.sleep(0.05)
+        def settle():
+            current = wait_for_status(client, story["id"], ("human_review", "failed"))
             assert current["status"] == "human_review", current.get("error")
             return current
 
-        settle(30)
+        settle()
         # the spec-stage review carries no n/a stamp — that is info/prep only
-        assert settle(30)["verify_result"] != {"applicable": False}
+        assert settle()["verify_result"] != {"applicable": False}
 
         first = client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"}).json()
         assert first["status"] == "executing"
 
-        reviewed = settle(30)
+        reviewed = settle()
         assert reviewed["base_ref"], "code story must have a worktree base"
         assert "feature.py" in (reviewed.get("code_diff") or "")
         assert len(cli_prompts(log, "code")) == 1

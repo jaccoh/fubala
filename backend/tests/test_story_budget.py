@@ -9,10 +9,14 @@ app default. The coder budget is checked as the headless `--max-turns`.
 
 import json
 import subprocess
-import time
 
 from fastapi.testclient import TestClient
-from headless_helpers import TakeInGW, cli_calls, use_script_fake
+from headless_helpers import (
+    TakeInGW,
+    cli_calls,
+    use_script_fake,
+    wait_for_status,
+)
 
 from app.main import create_app
 from app.runner import ACTIVITY_KINDS
@@ -30,19 +34,6 @@ def init_repo(tmp_path) -> str:
         check=True,
     )
     return str(repo)
-
-
-def wait_for_status(
-    client: TestClient, story_id: str, statuses: tuple[str, ...], timeout: float = 30
-):
-    deadline = time.time() + timeout
-    cur = None
-    while time.time() < deadline:
-        cur = client.get(f"/api/v1/stories/{story_id}").json()
-        if cur["status"] in statuses:
-            return cur
-        time.sleep(0.05)
-    raise AssertionError(f"story never reached {statuses}: {cur and cur.get('error')}")
 
 
 def activity_from(detail: dict) -> list[tuple[str, dict]]:

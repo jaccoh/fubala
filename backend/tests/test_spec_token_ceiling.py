@@ -11,9 +11,12 @@ import threading
 
 import pytest
 from conftest import MINIMAL_SPEC
+from headless_helpers import wait_for_status
 from test_claude_code import stream_of, two_part_stream
 from test_claude_code_phases import _spec_spawn, _story, _wait_spec
-from test_headless import _headless_client, _wait_for_status
+from test_headless import (
+    _headless_client,
+)
 from test_pod_spec import SpecKube, no_local_cli, pod_client, pod_env  # noqa: F401
 
 from app import headless as hx
@@ -85,7 +88,7 @@ def test_local_path_kills_the_session_and_fails_deliberately(tmp_path, monkeypat
     monkeypatch.setattr(hx, "CLAUDE_BIN", str(script))
     try:
         story, _ = _story(client, tmp_path)
-        done = _wait_for_status(client, story["id"], "failed", 60)
+        done = wait_for_status(client, story["id"], "failed")
         _assert_ceiling_fail(done, 1200)  # the second message crosses 1000
         pid = int(pidfile.read_text())
         with pytest.raises(ProcessLookupError):
@@ -127,7 +130,7 @@ def test_pod_path_kills_in_the_pod_and_fails_deliberately(
     client = pod_client(tmp_path, monkeypatch, gateway, kube, spec_token_ceiling=CEILING)
     try:
         story, _ = _story(client, tmp_path)
-        done = _wait_for_status(client, story["id"], "failed", 60)
+        done = wait_for_status(client, story["id"], "failed")
         # the exec reader keeps draining while the kill runs: the real tally
         _assert_ceiling_fail(done, 1800)
         assert any(a[:3] == ["sh", "-c", pods.KILL_SCRIPT] for a, _ in kube.execs)
@@ -144,7 +147,8 @@ def test_ceiling_zero_changes_nothing(tmp_path, monkeypatch, gateway, no_local_c
     try:
         story, _ = _story(client, tmp_path)
         assert "## Goal" in _wait_spec(client, story["id"])["spec"]
-        assert kube.on_output_seen == [None]
+        wait_for_status(client, story["id"], "human_review")
+        assert kube.on_output_seen == [None, None]  # spec, then the AI spec review
     finally:
         client.__exit__(None, None, None)
 
@@ -196,7 +200,7 @@ def test_an_incomplete_spec_fails_without_nudge_or_review(tmp_path, monkeypatch,
     )
     try:
         story, _ = _story(client, tmp_path)
-        done = _wait_for_status(client, story["id"], "failed", 60)
+        done = wait_for_status(client, story["id"], "failed")
         assert done["error"] == "answer over the output limit (40100, spec_max_output_tokens)"
         assert not done["spec"] and done["spec_version"] == story["spec_version"]
         assert len(calls) == 1
@@ -216,7 +220,7 @@ def test_an_incomplete_ai_spec_review_fails_and_stores_no_review(tmp_path, monke
     runner.gateway = LiteLLMGateway(runner.registry, max_output_tokens=1234)
     try:
         story, _ = _story(client, tmp_path)
-        done = _wait_for_status(client, story["id"], "failed", 60)
+        done = wait_for_status(client, story["id"], "failed")
         assert done["error"] == "answer over the output limit (1234, FUBALA_MAX_OUTPUT_TOKENS)"
         assert not done["ai_review"] and not outs
     finally:

@@ -15,9 +15,18 @@ from pathlib import Path
 
 import pytest
 from conftest import MINIMAL_SPEC
+from headless_helpers import (
+    wait_for_condition,
+    wait_for_status,
+)
 from test_claude_code import two_part_stream
 from test_claude_code_phases import MODEL, TOKEN, _story, _wait_spec
-from test_headless import _events, _headless_client, _init_repo, _notes, _wait_for_status
+from test_headless import (
+    _events,
+    _headless_client,
+    _init_repo,
+    _notes,
+)
 from test_pod_executor import FakeKube
 
 from app import pods
@@ -111,8 +120,12 @@ def test_spec_session_runs_in_one_worker_pod(tmp_path, monkeypatch, gateway, no_
         story, _proj = _story(client, tmp_path)
         detail = _wait_spec(client, story["id"])
         assert "## Goal" in detail["spec"]
+        # the AI spec review follows as a second session in the same pod
+        wait_for_status(client, story["id"], "human_review")
         assert len(kube.created) == 1
-        assert len(kube.frames) == 1
+        assert len(kube.frames) == 2
+        _env, review_argv = parse_frame(kube.frames[1])
+        assert review_argv[review_argv.index("--tools") + 1] == ""
         env, argv = parse_frame(kube.frames[0])
         assert argv[0] == "claude"
         assert argv[argv.index("--tools") + 1] == "Read,Grep,Glob"
@@ -127,14 +140,11 @@ def test_spec_session_runs_in_one_worker_pod(tmp_path, monkeypatch, gateway, no_
             assert TOKEN not in e["raw"]
         assert no_local_cli == []
         # the spec lands in AI review (or beyond), never failed
-        deadline = time.monotonic() + 30
-        status = None
-        while time.monotonic() < deadline:
+        def moved_on():
             status = client.get(f"/api/v1/stories/{story['id']}").json()["status"]
-            if status != "in_progress":
-                break
-            time.sleep(0.1)
-        assert status != "failed"
+            return status if status != "in_progress" else None
+
+        assert wait_for_condition(moved_on, "the spec round to end") != "failed"
     finally:
         client.__exit__(None, None, None)
 
@@ -145,8 +155,9 @@ def test_nudge_runs_in_the_same_pod(tmp_path, monkeypatch, gateway, no_local_cli
     try:
         story, _proj = _story(client, tmp_path)
         _wait_spec(client, story["id"])
+        wait_for_status(client, story["id"], "human_review")
         assert len(kube.created) == 1
-        assert len(kube.frames) == 2
+        assert len(kube.frames) == 3  # spec, nudge, AI spec review
         _env, argv = parse_frame(kube.frames[1])
         assert argv[argv.index("--tools") + 1] == ""
         assert "--max-turns" not in argv
@@ -232,7 +243,7 @@ def test_slotless_pickups_write_one_spec_phase_note(
         client.__exit__(None, None, None)
 
 
-def test_pod_unavailable_runs_the_session_locally(tmp_path, monkeypatch, gateway):
+def test_pod_unavailable_waits_and_never_runs_locally(tmp_path, monkeypatch, gateway):
     kube = SpecKube(create_error=RuntimeError("quota exceeded"))
     local: list[list[str]] = []
 
@@ -244,10 +255,15 @@ def test_pod_unavailable_runs_the_session_locally(tmp_path, monkeypatch, gateway
     client = pod_client(tmp_path, monkeypatch, gateway, kube)
     try:
         story, _proj = _story(client, tmp_path)
-        detail = _wait_spec(client, story["id"])
-        assert "## Goal" in detail["spec"]
+        deadline = time.monotonic() + 20
+        notes = ""
+        while "waiting for a worker pod: " not in notes and time.monotonic() < deadline:
+            time.sleep(0.05)
+            detail = client.get(f"/api/v1/stories/{story['id']}").json()
+            notes = json.dumps(detail["events"])
+        assert "quota exceeded" in notes and not detail["spec"]
         assert kube.frames == []
-        assert len(local) == 1
+        assert local == []
     finally:
         client.__exit__(None, None, None)
 
@@ -356,7 +372,7 @@ def test_pod_spec_fail_block_is_a_deliberate_fail(tmp_path, monkeypatch, gateway
     client = pod_client(tmp_path, monkeypatch, gateway, kube)
     try:
         story, _proj = _story(client, tmp_path)
-        _wait_for_status(client, story["id"], "failed", 60)
+        wait_for_status(client, story["id"], "failed")
         assert_deliberate(client, story["id"], tokens=13, phase="spec")
         assert len(kube.frames) == 1  # no nudge
         assert no_local_cli == []

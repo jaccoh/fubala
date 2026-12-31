@@ -169,7 +169,9 @@ def notes(db):
 def test_land_paths_merge_locally(world, land):
     db, story, project = land
     commit_file(world.other, "b.txt", "b\n", "main")
+    old_head = git(world.bare, "rev-parse", BRANCH)
     assert runner._update_branch_or_local_merge(db, story, project, "tok") == "merged"
+    assert f'"head_from": "{old_head}"' in notes(db)[0]
     assert len(merge_commits(world)) == 1
     assert '"local_merge_main": "merged"' in notes(db)[0]
     # the pushed merge commit is the remote tip: pushed_sha follows it

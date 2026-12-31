@@ -14,11 +14,12 @@ from headless_helpers import (  # noqa: F401
     RecoveringRetryGW,
     TakeInGW,
     _takein_story_to_review_gate,
-    _takein_wait_status,
     cli_calls,
     cli_prompts,
     use_script_fake,
+    wait_for_condition,
     wait_for_park,
+    wait_for_status,
     wait_pid_gone,
 )
 
@@ -338,24 +339,14 @@ def test_full_execution_cycle(tmp_path, monkeypatch):
         ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
 
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            current = client.get(f"/api/v1/stories/{story['id']}").json()
-            if current["status"] in ("human_review", "failed", "done"):
-                break
-            time.sleep(0.05)
+        current = wait_for_status(client, story["id"], ("human_review", "failed", "done"))
         assert current["status"] == "human_review", current.get("error")
 
         # approve the spec -> execution -> code review -> back to human review
         first = client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"}).json()
         assert first["status"] == "executing"
 
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            current = client.get(f"/api/v1/stories/{story['id']}").json()
-            if current["status"] in ("human_review", "failed", "done"):
-                break
-            time.sleep(0.05)
+        current = wait_for_status(client, story["id"], ("human_review", "failed", "done"))
         assert current["status"] == "human_review", current.get("error")
         assert current["base_ref"]
 
@@ -393,18 +384,6 @@ def test_approve_conflict_returns_409_and_keeps_story_in_review(tmp_path, monkey
     gw = TakeInGW(write_path="feature.py", write_content="VALUE = 'second'\n")
     log = use_script_fake(tmp_path, monkeypatch, gw)
 
-    def wait_status(client, sid, want, timeout=30.0):
-        deadline = time.time() + timeout
-        cur = None
-        while time.time() < deadline:
-            cur = client.get(f"/api/v1/stories/{sid}").json()
-            if cur["status"] in want:
-                return cur
-            time.sleep(0.05)
-        pytest.fail(
-            f"never reached {want}; last: {cur and cur['status']} {cur and cur.get('error')}"
-        )
-
     with TestClient(create_app(gateway=gw)) as client:
         client.patch("/api/v1/settings", json={
             "story_poll_interval": 0.05, "project_root": repo,
@@ -416,9 +395,9 @@ def test_approve_conflict_returns_409_and_keeps_story_in_review(tmp_path, monkey
         sid = story["id"]
         client.post(f"/api/v1/stories/{sid}/queue")
         # spec -> ai review -> human review
-        wait_status(client, sid, ("human_review", "failed"))
+        wait_for_status(client, sid, ("human_review", "failed"))
         client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
-        current = wait_status(client, sid, ("human_review", "failed", "done"))
+        current = wait_for_status(client, sid, ("human_review", "failed", "done"))
         assert current["status"] == "human_review", current.get("error")
         assert current["base_ref"]
 
@@ -495,21 +474,11 @@ def test_slow_coder_not_re_entered_by_fast_ticks(tmp_path, monkeypatch):
         ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
 
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            current = client.get(f"/api/v1/stories/{story['id']}").json()
-            if current["status"] in ("human_review", "failed"):
-                break
-            time.sleep(0.05)
+        current = wait_for_status(client, story["id"], ("human_review", "failed"))
         assert current["status"] == "human_review", current.get("error")
 
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            current = client.get(f"/api/v1/stories/{story['id']}").json()
-            if current["status"] in ("human_review", "failed", "done"):
-                break
-            time.sleep(0.05)
+        current = wait_for_status(client, story["id"], ("human_review", "failed", "done"))
         assert current["status"] == "human_review", current.get("error")
 
         # exactly one coder run: one worktree note, one CLI code round
@@ -626,22 +595,12 @@ def test_verify_stage_runs_fix_round_and_gates_merge(tmp_path, monkeypatch, lega
         ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
 
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            current = client.get(f"/api/v1/stories/{story['id']}").json()
-            if current["status"] in ("human_review", "failed"):
-                break
-            time.sleep(0.05)
+        current = wait_for_status(client, story["id"], ("human_review", "failed"))
         assert current["status"] == "human_review", current.get("error")
 
         # approve the spec -> coder runs -> verify -> fix -> code review
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            current = client.get(f"/api/v1/stories/{story['id']}").json()
-            if current["status"] in ("human_review", "failed", "done"):
-                break
-            time.sleep(0.05)
+        current = wait_for_status(client, story["id"], ("human_review", "failed", "done"))
         assert current["status"] == "human_review", current.get("error")
 
         v = current["verify_result"]
@@ -694,22 +653,12 @@ def test_merge_gate_blocks_failed_verify(tmp_path, monkeypatch):
         ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
 
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            current = client.get(f"/api/v1/stories/{story['id']}").json()
-            if current["status"] in ("human_review", "failed"):
-                break
-            time.sleep(0.05)
+        current = wait_for_status(client, story["id"], ("human_review", "failed"))
         assert current["status"] == "human_review", current.get("error")
 
         # approve the spec so the coder (and always-failing verify) runs
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            current = client.get(f"/api/v1/stories/{story['id']}").json()
-            if current["status"] in ("human_review", "failed", "done"):
-                break
-            time.sleep(0.05)
+        current = wait_for_status(client, story["id"], ("human_review", "failed", "done"))
         assert current["status"] == "human_review", current.get("error")
         assert current["verify_result"]["passed"] is False
         assert cli_prompts(log, "code")
@@ -757,22 +706,12 @@ def test_exit_zero_with_failed_counts_is_not_passed(tmp_path, monkeypatch):
         ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
 
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            current = client.get(f"/api/v1/stories/{story['id']}").json()
-            if current["status"] in ("human_review", "failed"):
-                break
-            time.sleep(0.05)
+        current = wait_for_status(client, story["id"], ("human_review", "failed"))
         assert current["status"] == "human_review", current.get("error")
 
         # approve the spec so the coder (and always-failing verify) runs
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            current = client.get(f"/api/v1/stories/{story['id']}").json()
-            if current["status"] in ("human_review", "failed", "done"):
-                break
-            time.sleep(0.05)
+        current = wait_for_status(client, story["id"], ("human_review", "failed", "done"))
         assert current["status"] == "human_review", current.get("error")
         vr = current["verify_result"]
         assert vr["passed"] is False and vr["exit_code"] == 0
@@ -817,13 +756,11 @@ def test_fix_round_gets_fresh_call_budget(tmp_path, monkeypatch):
         ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
 
-        current = _takein_wait_status(client, story["id"], ("human_review", "failed"))
+        current = wait_for_status(client, story["id"], ("human_review", "failed"))
         assert current["status"] == "human_review", current.get("error")
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
 
-        current = _takein_wait_status(
-            client, story["id"], ("human_review", "failed", "done")
-        )
+        current = wait_for_status(client, story["id"], ("human_review", "failed", "done"))
         assert current["status"] == "human_review", current.get("error")
 
         assert cli_calls(log, "code"), "no code round ran"
@@ -866,22 +803,12 @@ def test_red_verify_forces_code_review_rejection(tmp_path, monkeypatch, legacy_r
         ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
 
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            current = client.get(f"/api/v1/stories/{story['id']}").json()
-            if current["status"] in ("human_review", "failed"):
-                break
-            time.sleep(0.05)
+        current = wait_for_status(client, story["id"], ("human_review", "failed"))
         assert current["status"] == "human_review", current.get("error")
 
         # approve the spec so the coder (and always-failing verify) runs
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            current = client.get(f"/api/v1/stories/{story['id']}").json()
-            if current["status"] in ("human_review", "failed", "done"):
-                break
-            time.sleep(0.05)
+        current = wait_for_status(client, story["id"], ("human_review", "failed", "done"))
         # red verify + "VERDICT: APPROVED" must arrive rejected, never approved
         assert current["status"] == "human_review", current.get("error")
         assert current["verify_result"]["passed"] is False
@@ -963,22 +890,12 @@ def test_missing_verdict_twice_rejects_at_human_gate(tmp_path, monkeypatch, lega
         ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
 
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            current = client.get(f"/api/v1/stories/{story['id']}").json()
-            if current["status"] in ("human_review", "failed"):
-                break
-            time.sleep(0.05)
+        current = wait_for_status(client, story["id"], ("human_review", "failed"))
         assert current["status"] == "human_review", current.get("error")
 
         # approve the spec so the coder + code review run
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            current = client.get(f"/api/v1/stories/{story['id']}").json()
-            if current["status"] in ("human_review", "failed", "done"):
-                break
-            time.sleep(0.05)
+        current = wait_for_status(client, story["id"], ("human_review", "failed", "done"))
 
         assert current["status"] == "human_review", current.get("error")
         assert current["ai_verdict"] == "rejected", current
@@ -1057,21 +974,11 @@ def test_missing_verdict_retry_recovers_approval(tmp_path, monkeypatch, legacy_r
         ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
 
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            current = client.get(f"/api/v1/stories/{story['id']}").json()
-            if current["status"] in ("human_review", "failed"):
-                break
-            time.sleep(0.05)
+        current = wait_for_status(client, story["id"], ("human_review", "failed"))
         assert current["status"] == "human_review", current.get("error")
 
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            current = client.get(f"/api/v1/stories/{story['id']}").json()
-            if current["status"] in ("human_review", "failed", "done"):
-                break
-            time.sleep(0.05)
+        current = wait_for_status(client, story["id"], ("human_review", "failed", "done"))
 
         assert current["status"] == "human_review", current.get("error")
         assert current["ai_verdict"] == "approved", current
@@ -1160,22 +1067,12 @@ def test_deleting_a_story_cleans_its_worktree(tmp_path, monkeypatch):
             "/api/v1/stories", json={"title": "cleanup", "execution": "headless"}
         ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            cur = client.get(f"/api/v1/stories/{story['id']}").json()
-            if cur["status"] in ("human_review", "failed"):
-                break
-            time.sleep(0.05)
+        cur = wait_for_status(client, story["id"], ("human_review", "failed"))
         assert cur["status"] == "human_review", cur.get("error")
 
         # approve the spec so the coder creates the worktree
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            cur = client.get(f"/api/v1/stories/{story['id']}").json()
-            if cur["status"] in ("human_review", "failed", "done"):
-                break
-            time.sleep(0.05)
+        cur = wait_for_status(client, story["id"], ("human_review", "failed", "done"))
         assert cur["status"] == "human_review", cur.get("error")
         wt = Path(repo) / ".fubala-worktrees" / story["id"]
         assert wt.exists()
@@ -1206,18 +1103,6 @@ def test_stale_base_ref_never_leaks_merged_main_into_diff(tmp_path, monkeypatch)
     )
     log = use_script_fake(tmp_path, monkeypatch, gw)
 
-    def wait_status(client, sid, want, timeout=30.0):
-        deadline = time.time() + timeout
-        cur = None
-        while time.time() < deadline:
-            cur = client.get(f"/api/v1/stories/{sid}").json()
-            if cur["status"] in want:
-                return cur
-            time.sleep(0.05)
-        pytest.fail(
-            f"never reached {want}; last: {cur and cur['status']} {cur and cur.get('error')}"
-        )
-
     with TestClient(create_app(gateway=gw)) as client:
         client.patch("/api/v1/settings", json={
             "story_poll_interval": 0.05, "project_root": repo,
@@ -1227,9 +1112,9 @@ def test_stale_base_ref_never_leaks_merged_main_into_diff(tmp_path, monkeypatch)
             "/api/v1/stories", json={"title": "feature", "execution": "headless"}
         ).json()["id"]
         client.post(f"/api/v1/stories/{sid}/queue")
-        wait_status(client, sid, ("human_review", "failed"))
+        wait_for_status(client, sid, ("human_review", "failed"))
         client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
-        first = wait_status(client, sid, ("human_review", "failed"))
+        first = wait_for_status(client, sid, ("human_review", "failed"))
         assert first["status"] == "human_review", first.get("error")
         stale_pin = first["base_ref"]
 
@@ -1246,7 +1131,7 @@ def test_stale_base_ref_never_leaks_merged_main_into_diff(tmp_path, monkeypatch)
 
         # the reject requeues with base_ref set, so the retry goes straight
         # to the coder and back to human review
-        final = wait_status(client, sid, ("human_review", "failed"))
+        final = wait_for_status(client, sid, ("human_review", "failed"))
 
         assert final["status"] == "human_review", final.get("error")
         assert final["base_ref"] != stale_pin, "base_ref must be re-pinned on rebuild"
@@ -1286,19 +1171,9 @@ def test_project_verify_command_overrides_app_default(tmp_path, monkeypatch):
             "title": "marker", "project_id": proj["id"], "execution": "headless",
         }).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            cur = client.get(f"/api/v1/stories/{story['id']}").json()
-            if cur["status"] in ("human_review", "failed"):
-                break
-            time.sleep(0.05)
+        cur = wait_for_status(client, story["id"], ("human_review", "failed"))
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            cur = client.get(f"/api/v1/stories/{story['id']}").json()
-            if cur["status"] in ("human_review", "failed", "done"):
-                break
-            time.sleep(0.05)
+        cur = wait_for_status(client, story["id"], ("human_review", "failed", "done"))
         assert cur["status"] == "human_review", cur.get("error")
         v = cur["verify_result"]
         assert v["passed"] is True and v["command"] == "test -f m.py"
@@ -1307,19 +1182,9 @@ def test_project_verify_command_overrides_app_default(tmp_path, monkeypatch):
 
 def _run_to_execution(client, sid):
     client.post(f"/api/v1/stories/{sid}/queue")
-    deadline = time.time() + 30
-    while time.time() < deadline:
-        cur = client.get(f"/api/v1/stories/{sid}").json()
-        if cur["status"] in ("human_review", "failed"):
-            break
-        time.sleep(0.05)
+    cur = wait_for_status(client, sid, ("human_review", "failed"))
     client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
-    deadline = time.time() + 30
-    while time.time() < deadline:
-        cur = client.get(f"/api/v1/stories/{sid}").json()
-        if cur["status"] in ("human_review", "failed", "done"):
-            break
-        time.sleep(0.05)
+    cur = wait_for_status(client, sid, ("human_review", "failed", "done"))
     return cur
 
 
@@ -1435,12 +1300,7 @@ def test_cancel_aborts_inflight_coder_run(tmp_path, monkeypatch):
         ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
 
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            current = client.get(f"/api/v1/stories/{story['id']}").json()
-            if current["status"] in ("human_review", "failed"):
-                break
-            time.sleep(0.05)
+        current = wait_for_status(client, story["id"], ("human_review", "failed"))
         assert current["status"] == "human_review", current.get("error")
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
 
@@ -1551,7 +1411,7 @@ def test_take_in_main_verify_sees_merged_main_breaking_change(tmp_path, monkeypa
         _takein_commit(repo, "rename add -> sum_up")
         client.post(f"/api/v1/stories/{sid}/reject", json={"reason": "rerun"})
 
-        final = _takein_wait_status(client, sid, ("human_review", "failed"))
+        final = wait_for_status(client, sid, ("human_review", "failed"))
         assert final["status"] == "human_review", final.get("error")
         assert final["verify_result"]["passed"] is False, (
             "verify ran against a stale base: main's breaking rename was never "
@@ -1588,7 +1448,7 @@ def test_take_in_main_identical_rerun_parks_before_verify(tmp_path, monkeypatch)
         _takein_commit(repo, "rename add -> sum_up")
         client.post(f"/api/v1/stories/{sid}/reject", json={"reason": "rerun"})
 
-        final = _takein_wait_status(client, sid, ("human_review", "failed"))
+        final = wait_for_status(client, sid, ("human_review", "failed"))
         assert final["status"] == "human_review", final.get("error")
         assert final["error"] == "coder made no changes after the human reject", (
             "the no-op gate failed open (reached verify): "
@@ -1631,7 +1491,7 @@ def test_take_in_main_unrelated_main_file_is_present_and_diff_stays_clean(
         _takein_commit(repo, "unrelated main progress")
         client.post(f"/api/v1/stories/{sid}/reject", json={"reason": "rerun"})
 
-        final = _takein_wait_status(client, sid, ("human_review", "failed"))
+        final = wait_for_status(client, sid, ("human_review", "failed"))
         assert final["status"] == "human_review", final.get("error")
 
         wt = Path(repo) / ".fubala-worktrees" / sid
@@ -1660,21 +1520,6 @@ def _code_reject_notes(client, sid):
     ]
 
 
-def _takein_wait_terminal(client, sid, timeout=40.0):
-    """Poll until the story parks somewhere a human must look."""
-    deadline = time.time() + timeout
-    cur = None
-    while time.time() < deadline:
-        cur = client.get(f"/api/v1/stories/{sid}").json()
-        if cur["status"] in ("human_review", "failed", "done"):
-            return cur
-        time.sleep(0.05)
-    pytest.fail(
-        f"never reached a terminal gate; last: {cur and cur['status']} "
-        f"{cur and cur.get('error')}"
-    )
-
-
 def test_code_reject_noop_round_is_never_reviewed(tmp_path, monkeypatch):
     """AC1: a human rejects at the code gate; the rerun's coder round
     commits nothing. That no-op round must NOT reach verify or code review
@@ -1701,7 +1546,7 @@ def test_code_reject_noop_round_is_never_reviewed(tmp_path, monkeypatch):
             f"/api/v1/stories/{sid}/reject", json={"reason": "needs more logging"}
         )
 
-        final = _takein_wait_terminal(client, sid)
+        final = wait_for_status(client, sid, ("human_review", "failed", "done"))
         assert final["status"] == "human_review", final.get("error")
         assert final["error"] == "coder made no changes after the human reject", (
             f"a no-op coder round was not parked with the explicit marker: {final}"
@@ -1754,7 +1599,7 @@ def test_code_reject_retry_that_commits_is_reviewed_normally(tmp_path, monkeypat
             f"/api/v1/stories/{sid}/reject", json={"reason": "needs more logging"}
         )
 
-        final = _takein_wait_terminal(client, sid)
+        final = wait_for_status(client, sid, ("human_review", "failed", "done"))
         assert final["status"] == "human_review", final.get("error")
         # verify ran (the marker never short-circuited a real round)
         events = client.get(f"/api/v1/stories/{sid}").json()["events"][pre_events:]
@@ -1843,7 +1688,7 @@ def test_code_review_must_address_each_human_reject_reason(tmp_path, monkeypatch
         # requeued as AI-rejected. It then reruns and (this gateway now
         # addresses the reason) reaches the human gate — so assert on the
         # durable event history rather than racing the transient status.
-        final = _takein_wait_terminal(client, sid, timeout=60)
+        final = wait_for_status(client, sid, ("human_review", "failed", "done"))
         assert final["status"] == "human_review", final.get("error")
         detail = client.get(f"/api/v1/stories/{sid}").json()
         after = detail["events"][pre_events:]
@@ -1896,7 +1741,7 @@ def test_respec_clears_the_code_reject_marker(tmp_path, monkeypatch):
             f"/api/v1/stories/{sid}/reject", json={"reason": "needs more logging"}
         )
         # the no-op rerun parks at the human gate with the marker recorded
-        parked = _takein_wait_terminal(client, sid)
+        parked = wait_for_status(client, sid, ("human_review", "failed", "done"))
         assert parked["status"] == "human_review", parked.get("error")
         assert parked["error"] == "coder made no changes after the human reject"
 
@@ -1931,7 +1776,7 @@ def test_respec_clears_the_code_reject_marker(tmp_path, monkeypatch):
         # the fresh round must NOT be judged against the discarded branch:
         # NoOpRetryGW writes the same content into a rebuilt worktree, which
         # is a brand-new commit on a brand-new branch — anything but a no-op
-        final = _takein_wait_terminal(client, sid, timeout=60)
+        final = wait_for_status(client, sid, ("human_review", "failed", "done"))
         assert final["status"] == "human_review", final.get("error")
         assert final.get("error") != "coder made no changes after the human reject", (
             "the code-gate reject marker survived the re-spec and parked a "
@@ -1960,7 +1805,7 @@ def test_code_reject_noop_when_only_the_takein_merge_landed(tmp_path, monkeypatc
             f"/api/v1/stories/{sid}/reject", json={"reason": "needs more logging"}
         )
 
-        final = _takein_wait_terminal(client, sid)
+        final = wait_for_status(client, sid, ("human_review", "failed", "done"))
         assert final["status"] == "human_review", final.get("error")
         assert final["error"] == "coder made no changes after the human reject", (
             f"the take-in merge was counted as coder work: {final}"
@@ -1994,7 +1839,7 @@ def test_take_in_main_conflict_gets_one_resolution_round_then_marked(
         _takein_commit(repo, "main edits feature.py")
         client.post(f"/api/v1/stories/{sid}/reject", json={"reason": "rerun"})
 
-        final = _takein_wait_status(client, sid, ("human_review", "failed"))
+        final = wait_for_status(client, sid, ("human_review", "failed"))
         assert final["status"] == "human_review", final.get("error")
         assert "merge with main has conflicts" in (final.get("error") or ""), (
             final.get("error")
@@ -2040,7 +1885,7 @@ def test_take_in_main_commits_coder_output_before_merging(tmp_path, monkeypatch)
         _takein_commit(repo, "main edits feature.py")
         client.post(f"/api/v1/stories/{sid}/reject", json={"reason": "rerun"})
 
-        final = _takein_wait_status(client, sid, ("human_review", "failed"))
+        final = wait_for_status(client, sid, ("human_review", "failed"))
         assert final["status"] == "human_review", final.get("error")
         # a hard git refusal would have failed the story; a conflict the
         # coder could not resolve parks it in human review with the paths
@@ -2203,12 +2048,7 @@ def test_cancel_during_slow_take_in_main(tmp_path, monkeypatch):
         ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
 
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            current = client.get(f"/api/v1/stories/{story['id']}").json()
-            if current["status"] in ("human_review", "failed"):
-                break
-            time.sleep(0.05)
+        current = wait_for_status(client, story["id"], ("human_review", "failed"))
         assert current["status"] == "human_review", current.get("error")
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
 
@@ -2275,12 +2115,7 @@ def test_cancel_commits_wip_and_names_branch(tmp_path, monkeypatch):
         ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
 
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            current = client.get(f"/api/v1/stories/{story['id']}").json()
-            if current["status"] in ("human_review", "failed"):
-                break
-            time.sleep(0.05)
+        current = wait_for_status(client, story["id"], ("human_review", "failed"))
         assert current["status"] == "human_review", current.get("error")
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
 
@@ -2374,12 +2209,7 @@ def test_cancel_with_unresolved_conflicts_skips_wip_and_notes(tmp_path, monkeypa
         ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
 
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            current = client.get(f"/api/v1/stories/{story['id']}").json()
-            if current["status"] in ("human_review", "failed"):
-                break
-            time.sleep(0.05)
+        current = wait_for_status(client, story["id"], ("human_review", "failed"))
         assert current["status"] == "human_review", current.get("error")
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
 
@@ -2454,12 +2284,7 @@ def test_discard_from_human_review_unchanged(tmp_path, monkeypatch):
         ).json()["id"]
         client.post(f"/api/v1/stories/{sid}/queue")
         # first the SPEC gate: base_ref is still None here
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            current = client.get(f"/api/v1/stories/{sid}").json()
-            if current["status"] in ("human_review", "failed"):
-                break
-            time.sleep(0.05)
+        current = wait_for_status(client, sid, ("human_review", "failed"))
         assert current["status"] == "human_review", current.get("error")
         assert current["base_ref"] is None, "no coder work yet — nothing pinned"
 
@@ -2467,12 +2292,13 @@ def test_discard_from_human_review_unchanged(tmp_path, monkeypatch):
         # the story re-enters human_review WITH executed work pinned
         client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
         wt = Path(repo) / ".fubala-worktrees" / sid
-        deadline = time.time() + 30
-        while time.time() < deadline:
+        def code_gate():
             current = client.get(f"/api/v1/stories/{sid}").json()
             if current["status"] == "human_review" and current["base_ref"]:
-                break
-            time.sleep(0.05)
+                return current
+            return None
+
+        current = wait_for_condition(code_gate, "human_review with base_ref pinned")
         assert current["status"] == "human_review", current.get("error")
         assert cli_calls(log, "code"), "the fake CLI never ran a code round"
         assert current["base_ref"], "coder work must pin base_ref at the gate"
@@ -2563,7 +2389,7 @@ def test_reject_after_land_conflict_hands_conflict_with_both_sides_before_round(
         seen = _spy_take_in(monkeypatch, log, tip)
         before = len(cli_calls(log))
         client.post(f"/api/v1/stories/{sid}/reject", json={"reason": "take in main"})
-        final = _takein_wait_status(client, sid, ("human_review", "failed"))
+        final = wait_for_status(client, sid, ("human_review", "failed"))
         assert final["status"] == "human_review", final.get("error")
         assert seen == {"rounds": before, "had_main": False}, seen
         new_rows = cli_calls(log)[before:]
@@ -2598,7 +2424,7 @@ def test_reject_after_land_conflict_takes_main_in_before_round(tmp_path, monkeyp
         seen = _spy_take_in(monkeypatch, log, tip)
         before = len(cli_calls(log))
         client.post(f"/api/v1/stories/{sid}/reject", json={"reason": "take in main"})
-        final = _takein_wait_status(client, sid, ("human_review", "failed"))
+        final = wait_for_status(client, sid, ("human_review", "failed"))
         assert final["status"] == "human_review", final.get("error")
         assert seen == {"rounds": before, "had_main": False}, seen
         assert _branch_has(repo, sid, tip)
@@ -2636,7 +2462,7 @@ def test_retry_at_executing_takes_main_in_before_first_tool_call(tmp_path, monke
         before = len(cli_calls(log))
         retry = client.post(f"/api/v1/stories/{sid}/retry", json={"stage": "executing"})
         assert retry.status_code == 200, retry.text
-        final = _takein_wait_status(client, sid, ("human_review", "failed"))
+        final = wait_for_status(client, sid, ("human_review", "failed"))
         assert final["status"] == "human_review", final.get("error")
         assert seen == {"rounds": before, "had_main": False}, seen
         assert _branch_has(repo, sid, tip)

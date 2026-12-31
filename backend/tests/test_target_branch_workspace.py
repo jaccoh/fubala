@@ -192,7 +192,7 @@ def test_story_target_reads_epic_branch(client, tmp_path):
 @pytest.mark.parametrize("target", [TARGET, None])
 def test_coder_prompt_names_the_target_branch(tmp_path, monkeypatch, legacy_review, target):
     from fastapi.testclient import TestClient
-    from headless_helpers import TakeInGW, _takein_wait_status, use_script_fake
+    from headless_helpers import TakeInGW, use_script_fake, wait_for_status
     from test_coder_feedback_prompt import _coder_prompts
 
     from app.main import create_app
@@ -215,10 +215,10 @@ def test_coder_prompt_names_the_target_branch(tmp_path, monkeypatch, legacy_revi
             "project_id": pid, "epic_id": eid,
         }).json()["id"]
         client.post(f"/api/v1/stories/{sid}/queue")
-        cur = _takein_wait_status(client, sid, ("human_review", "failed"))
+        cur = wait_for_status(client, sid, ("human_review", "failed"))
         assert cur["status"] == "human_review", cur.get("error")
         client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
-        cur = _takein_wait_status(client, sid, ("human_review", "failed", "done"))
+        cur = wait_for_status(client, sid, ("human_review", "failed", "done"))
         assert cur["status"] == "human_review", cur.get("error")
         prompt = _coder_prompts(log)[-1]
         if target:

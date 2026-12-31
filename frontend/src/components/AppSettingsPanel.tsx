@@ -546,12 +546,32 @@ export function AppSettingsPanel() {
             hint="wall-clock bound for one headless Claude Code CODE stage"
             onCommit={(v) => patch({ headless_timeout_seconds: v })}
           />
+          <label className="block space-y-1">
+            <span className="text-[11px] font-semibold tracking-wide text-zinc-500 uppercase">
+              Run executor
+            </span>
+            <select
+              value={settings.run_executor}
+              onChange={(e) => patch({ run_executor: e.target.value as AppSettings["run_executor"] })}
+              className="rounded-lg border border-zinc-700/70 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-200 outline-none focus:border-zinc-500"
+            >
+              <option value="in_process">in_process</option>
+              <option value="verify">verify</option>
+              <option value="pod">pod</option>
+            </select>
+            <span className="block max-w-md text-[10px] text-zinc-600">
+              in_process: AI-written code runs on this server with the server user's rights.
+              verify: verify runs in worker pods, the coder still runs on this server with those
+              rights. pod: spec, coder, verify and review runs happen in worker pods; without a pod
+              a run waits and never starts on the server.
+            </span>
+          </label>
           <NumberField
             label="Backend-node fallback"
             value={settings.worker_fallback_parallel}
             min={0}
             max={16}
-            hint="coder runs on the backend node when the dev node is full; 0 = never, stories wait"
+            hint="coder runs on the backend node when the dev node is full; 0 = never, stories wait. In pod mode it limits pods on that node and never allows runs in the server process"
             onCommit={(v) => patch({ worker_fallback_parallel: v })}
           />
           <QuantityField
@@ -806,7 +826,7 @@ export function AppSettingsPanel() {
         <div className="flex items-center justify-between">
           <h3 className="text-sm font-medium text-zinc-200">API access</h3>
           <span className="text-[10px] text-zinc-600">
-            bearer token · loopback &amp; session always allowed
+            bearer token or session cookie
           </span>
         </div>
 
@@ -819,10 +839,10 @@ export function AppSettingsPanel() {
           />
           <span className="text-xs leading-relaxed text-zinc-300">
             <span className="font-medium">Require a token for API calls.</span>{" "}
-            When on, every <code className="font-mono">/api/v1</code> call from
-            another machine must carry an <code className="font-mono">Authorization:
-            Bearer</code> header. Requests from this machine, and browsers with
-            a Fubala session cookie, keep working as before. The board stays
+            When on, every <code className="font-mono">/api/v1</code> and{" "}
+            <code className="font-mono">/mcp</code> call, also from this
+            machine, needs an <code className="font-mono">Authorization:
+            Bearer</code> header or a Fubala session cookie. The board stays
             reachable on <code className="font-mono">/api/v1/health</code> so
             uptime checks are unaffected.
           </span>

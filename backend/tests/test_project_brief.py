@@ -1,10 +1,16 @@
 """Project brief: versioned Markdown per project (REST, helpers, spec prompt)."""
 
-import time
 
-from headless_helpers import TakeInGW, cli_calls, use_script_fake
+from headless_helpers import (
+    TakeInGW,
+    cli_calls,
+    use_script_fake,
+    wait_for_status,
+)
 from test_execution import init_repo, phase_of
-from test_stories import create_story, wait_for_status
+from test_stories import (
+    create_story,
+)
 
 from app.brief import (
     BRIEF_TEMPLATE,
@@ -202,17 +208,6 @@ def test_spec_prompt_block_on(client, tmp_path):
     assert "brief v1" in text.splitlines()[-1]
 
 
-def _wait_settled(client, sid, timeout=30.0) -> dict:
-    deadline = time.time() + timeout
-    story = {}
-    while time.time() < deadline:
-        story = client.get(f"/api/v1/stories/{sid}").json()
-        if story["status"] in ("human_review", "failed", "done"):
-            return story
-        time.sleep(0.05)
-    return story
-
-
 def test_spec_writer_gets_guard_sections_and_coder_gets_none(
     client, gateway, tmp_path, monkeypatch
 ):
@@ -238,7 +233,7 @@ def test_spec_writer_gets_guard_sections_and_coder_gets_none(
     assert THREADS_SENTINEL not in system
 
     client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
-    _wait_settled(client, story["id"])
+    wait_for_status(client, story["id"], ("human_review", "failed", "done"))
     rows = cli_calls(log, "code")
     assert rows
     for row in rows:

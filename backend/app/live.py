@@ -1,7 +1,10 @@
-"""Read-only view of the images running in a project's live namespaces.
+"""Live tracking: the images running in a project's live namespaces.
 
-Only get/list calls are made; Fubala does not deploy. Every failure turns into
-an `unknown` result with a reason and never raises.
+Kubernetes access is get and list only; Fubala does not deploy. The module does
+write to Fubala's own database: live marks on stories, build rows, the project's
+last live check, and a note when a mark is cleared. It asks the forge which
+commit a run built. `read_running` reports failures as `unknown`, `check_live`
+returns None on failure, and neither raises.
 """
 
 from __future__ import annotations

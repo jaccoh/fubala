@@ -28,8 +28,9 @@ lifecycle), then `FUBALA-QUICKSTART.md`.
   `python -m app.mcp` is now a thin proxy to `/mcp` (`FUBALA_MCP_URL`, `FUBALA_API_TOKEN`) and is
   deprecated for one release.
 - Tests: `make test` (backend pytest) and `make test-frontend` (vitest). Lint: `make lint` (ruff).
-- State lives in SQLite at `FUBALA_DATABASE_PATH`. Runtime settings and provider keys are stored
-  in the DB, not in env.
+- State lives in Postgres when `FUBALA_DATABASE_URL` is set (it wins; the memory feature needs
+  it), otherwise in SQLite at `FUBALA_DATABASE_PATH`. Runtime
+  settings and provider keys are stored in the DB, not in env.
 
 ## Deploy (k3s)
 
@@ -67,15 +68,16 @@ lifecycle), then `FUBALA-QUICKSTART.md`.
   - `test_execution::test_missing_verdict_retry_recovers_approval` — sleep-plus-deadline poll
     races the async pipeline; wait on an event the pipeline sets instead.
   - `test_execution::test_cancel_aborts_inflight_coder_run` — cancel must not race the coder
-    stage mid-round (the stories.py:2133 comment cites it by this name); event-based wait on the
-    pipeline's parked state, not a sleep window.
+    stage mid-round (the comment in cancel_inflight_story, the helper of cancel_story in
+    stories.py, cites it by this name); event-based wait on the pipeline's parked state, not a
+    sleep window.
   - `test_stories::test_reject_feeds_back_into_next_spec_run` — same scheduler race; hard-off
     scheduler or event-based wait instead of sleep-plus-deadline.
   Fix direction for all three: a scheduler hard-off or an event-based wait instead of
   sleep-plus-deadline. When a test is fixed, remove it from this list AND drop the rerun flag
   from both ci.yml pytest commands and the Dockerfile test stage.
 - **Deployment env** (set per deployment, read at call time): `FUBALA_WORKER_IMAGE_REPO` (worker
-  image repo, no tag; empty = no pods, runs stay in-process), `FUBALA_STORY_LABEL` (default
+  image repo, no tag; empty = no pods: runs stay in-process, in `pod` mode they wait), `FUBALA_STORY_LABEL` (default
   `fubala.dev/story`), `FUBALA_DEV_NODE_LABEL` (empty = no toleration or affinity),
   `FUBALA_QUOTA_NAME` (name of the namespace ResourceQuota; default the namespace name), and for
   the entrypoint `GIT_PUBLIC_HOST`, `GIT_INTERNAL_URL`, `GIT_AUTHOR_EMAIL`, `FUBALA_DATA_DIR`.
@@ -105,7 +107,9 @@ lifecycle), then `FUBALA-QUICKSTART.md`.
   - Worker pods get no token and no credentials (`automountServiceAccountToken: false`, no
     `envFrom`, no secret volume). Their egress is DNS, Gitea and the internet on 443 only.
   - Without the token (or `POD_NAME`/`POD_UID`/`NODE_NAME`, or `worker_image`) the backend runs
-    everything in-process. Keep it that way.
+    everything in-process in `in_process` and `verify` mode. Keep it that way. In `pod` mode it
+    runs nothing in-process: a run without a pod waits with the reason shown (only
+    `regenerate_on_conflict` commands and the memory batch still run on the server).
 
 ## Rules
 

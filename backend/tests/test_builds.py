@@ -42,6 +42,7 @@ def _body(**kw):
 def _setup(api):
     token = _mint(api.local)
     _enable(api.local)
+    api.local.headers.update(_h(token))  # localhost has no rights of its own
     res = api.local.post("/api/v1/auth/builds-token")
     assert res.status_code == 200, res.text
     return token, res.json()["token"]

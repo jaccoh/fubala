@@ -6,9 +6,12 @@ account for every acceptance criterion; no provider placeholder line may ever
 be stored in a deliverable.
 """
 
-import time
 
 import pytest
+from headless_helpers import (
+    wait_for_condition,
+    wait_for_status,
+)
 
 # ---- fixtures -------------------------------------------------------------
 
@@ -424,17 +427,6 @@ def create_story(client, **body) -> dict:
     return res.json()
 
 
-def wait_for_status(client, story_id: str, want: str, timeout: float = 30.0) -> dict:
-    deadline = time.time() + timeout
-    story = None
-    while time.time() < deadline:
-        story = client.get(f"/api/v1/stories/{story_id}").json()
-        if story["status"] == want:
-            return story
-        time.sleep(0.05)
-    pytest.fail(f"story never reached {want}; last: {story and story['status']}")
-
-
 def _set_for_review(client, story_id: str, spec: str, status: str = "ai_review"):
     """Place a story in ai_review with the spec under test, bypassing the
     spec-writing phase (its own guard is tested elsewhere)."""
@@ -472,20 +464,14 @@ def _review_calls(gateway) -> list[dict]:
     ]
 
 
-def _wait_for_ai_rejection(client, story_id: str, reason: str, timeout: float = 30.0) -> dict:
+def _wait_for_ai_rejection(client, story_id: str, reason: str) -> dict:
     """Wait for the ai-reviewer's rejection note (the status it causes —
     queued — is transient: the requeued spec phase runs immediately)."""
-    deadline = time.time() + timeout
-    story = None
-    while time.time() < deadline:
-        story = client.get(f"/api/v1/stories/{story_id}").json()
-        if reason in _note_reasons(client, story_id):
-            # re-fetch: the story read above may predate the rejection commit
-            return client.get(f"/api/v1/stories/{story_id}").json()
-        time.sleep(0.05)
-    pytest.fail(
-        f"no ai-reviewer note '{reason}'; last status: {story and story['status']}"
+    wait_for_condition(
+        lambda: reason in _note_reasons(client, story_id), f"ai-reviewer note '{reason}'"
     )
+    # read after the note: an earlier read may predate the rejection commit
+    return client.get(f"/api/v1/stories/{story_id}").json()
 
 
 def _status_moves(client, story_id: str) -> list[tuple[str, str]]:

@@ -310,7 +310,7 @@ def _hashes(root: Path) -> dict[str, str]:
 
 def _setup(
     tmp_path, monkeypatch, *, gw=None, test_command=None, with_tests=True,
-    gate=StoryGate.AUTO, generated=False, **settings,
+    gate=StoryGate.AUTO, generated=False, base_files=(), **settings,
 ):
     """A story in ai_review with a worktree holding a coder diff. Generated
     mutations are off (the project default) unless `generated`: the tests here
@@ -319,6 +319,9 @@ def _setup(
     repo = tmp_path / "project"
     repo.mkdir()
     (repo / "README.md").write_text("# demo\n")
+    for name in base_files:
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text("def test_it(): pass\n")
     _git(repo, "init", "-q")
     _git(repo, "add", "-A")
     _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
@@ -663,8 +666,7 @@ def test_slotless_review_runs_write_the_phase_notes_of_one_run(
         with pytest.raises(_HeadlessRequeued):
             _run(r)
         assert phases(r) == []
-        with session_scope(r.engine) as db:
-            db.get(Story, "s1").status = StoryStatus.AI_REVIEW
+        assert _state(r)[0] == StoryStatus.AI_REVIEW
         r._running.add("s1")
     kube.phases, kube.node = ["Running"], "dev1"
     _run(r)
@@ -672,7 +674,7 @@ def test_slotless_review_runs_write_the_phase_notes_of_one_run(
     with session_scope(r.engine) as db:
         waits = [
             n for n in db.exec(select(StoryNote)).all()
-            if n.body.startswith("waiting for a dev-node slot")
+            if n.body.startswith("waiting: dev node full or absent")
         ]
     assert len(waits) == 1
 
@@ -701,26 +703,27 @@ def test_pod_mutation_timeout_is_incomplete(tmp_path, monkeypatch, cluster):
     _incomplete(r, "timed out")
 
 
-def test_pod_unavailable_requeues_once_then_incomplete_and_never_runs_locally(
+def test_pod_unavailable_waits_in_review_and_never_runs_locally(
     tmp_path, monkeypatch, cluster
 ):
     kube = ScriptedKube([], node="dev1")
     kube.exec_error = RuntimeError("api down")
     r, _ = _pod_setup(tmp_path, monkeypatch, kube)
-    with pytest.raises(_HeadlessRequeued):
-        _run(r)
-    status, _v, _r, _e, notes = _state(r)
-    assert status == StoryStatus.QUEUED
-    assert any(n.get("review_pod_requeue") for n in notes)
-    # the retry: back in ai_review, a fresh run
+    for _ in range(3):  # no cap, never incomplete
+        with pytest.raises(_HeadlessRequeued):
+            _run(r)
+        status, verdict, _r, _e, notes = _state(r)
+        assert (status, verdict) == (StoryStatus.AI_REVIEW, None)
+        assert not any(n.get("review_pod_requeue") for n in notes)
+        r._discard_run("s1")
+        r._running.add("s1")
     with session_scope(r.engine) as db:
-        db.get(Story, "s1").status = StoryStatus.AI_REVIEW
-    r._discard_run("s1")
-    r._running.add("s1")
-    _run(r)
-    _incomplete(r, "worker pod was unavailable twice")
-    with session_scope(r.engine) as db:
-        assert db.exec(select(StoryNote).where(StoryNote.story_id == "s1")).all()
+        (note,) = db.exec(
+            select(StoryNote).where(
+                StoryNote.story_id == "s1", StoryNote.body.startswith("waiting for a worker pod")
+            )
+        ).all()
+        assert "api down" in note.body
 
 
 # ---- the mutation exec script and the settings --------------------------------
@@ -835,15 +838,12 @@ def test_pod_mode_without_a_usable_executor_never_runs_locally(
     kube = ScriptedKube([], node="dev1")
     r, _ = _pod_setup(tmp_path, monkeypatch, kube)
     monkeypatch.delenv("FUBALA_WORKER_IMAGE_REPO")  # preflight fails: no executor
-    with pytest.raises(_HeadlessRequeued):
-        _run(r)
-    assert _state(r)[0] == StoryStatus.QUEUED
-    with session_scope(r.engine) as db:
-        db.get(Story, "s1").status = StoryStatus.AI_REVIEW
-    r._discard_run("s1")
-    r._running.add("s1")
-    _run(r)
-    _incomplete(r, "worker pod was unavailable twice")
+    for _ in range(2):
+        with pytest.raises(_HeadlessRequeued):
+            _run(r)
+        assert _state(r)[0] == StoryStatus.AI_REVIEW
+        r._discard_run("s1")
+        r._running.add("s1")
 
 
 def test_collectable_follows_the_runner_globs():
@@ -1044,40 +1044,107 @@ def test_all_mutations_timing_out_names_the_budget(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("files", "codes", "status", "resolved"),
+    ("files", "test", "command", "new", "candidates"),
     [
-        (["backend/tests/test_calc.py"], [4, 1], "killed", True),
-        (["backend/tests/test_calc.py"], [4, 4], "not run", True),
-        ([], [4], "not run", False),
-        (["a/tests/test_calc.py", "b/tests/test_calc.py"], [4], "not run", False),
-        (["backend/tests/test_calc.py"], [5], "not run", False),
+        (["backend/tests/x.py"], "tests/x.py", "pytest", "backend/tests/x.py", []),
+        (["backend/tests/x.py"], "tests/x.py::test_a", "pytest",
+         "backend/tests/x.py::test_a", []),
+        (["backend/tests/x.py"], "backend/tests/x.py", "pytest", "backend/tests/x.py", []),
+        (["backend/tests/x.py"], "tests/x.py", "cd backend && pytest", "tests/x.py", []),
+        (["a/tests/x.py", "b/tests/x.py"], "tests/x.py", "pytest", None,
+         ["a/tests/x.py", "b/tests/x.py"]),
+        (["backend/src/x.py"], "src/x.py", "pytest", None, []),
     ],
-    ids=["resolved", "twice", "missing", "ambiguous", "no-tests"],
+    ids=["repaired", "node-id", "exists", "cd", "ambiguous", "not-a-test-file"],
 )
-def test_a_missing_test_path_is_resolved_and_run_once_more(
-    tmp_path, monkeypatch, files, codes, status, resolved
-):
-    r, _wt = _setup(tmp_path, monkeypatch, gw=ReviewGW())
-    wt = tmp_path / "tree"
-    wt.mkdir()
+def test_resolve_test_paths(tmp_path, files, test, command, new, candidates):
     for name in files:
-        (wt / name).parent.mkdir(parents=True)
-        (wt / name).write_text("")
-    ex = _FakePodExecutor()
-    commands: list[str] = []
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("")
+    assert review_evidence.resolve_test_paths([test], tmp_path, command) == [
+        review_evidence.TestPath(test, new, candidates)
+    ]
 
-    def run_mutation(path, data, command, timeout):
-        commands.append(command)
-        return codes[len(commands) - 1], "out"
 
-    ex.run_mutation = run_mutation
-    ledger = review_evidence.Ledger()
-    r._set_watchdog_floor = lambda sid, bound: None
-    r._review_commands("s1", ledger, _two_mutations()[:1], wt, str(wt), "pytest #", 10.0, ex)
-    assert len(commands) == len(codes)
-    (m,) = ledger.mutations
-    assert (m.status, m.rc, m.command) == (status, codes[-1], commands[-1])
-    assert ("backend/tests/test_calc.py" in m.command) is resolved
+class PathGW(ReviewGW):
+    """Answers the test-path correction turn with `fix`."""
+
+    def __init__(self, review_a: str, fix: str):
+        super().__init__(review_a=review_a)
+        self.fix = fix
+
+    async def stream_chat(self, *, model, messages, tools=None, max_output_tokens=None, **kw):
+        if messages[-1]["content"].startswith("=== CODE REVIEW TEST PATHS"):
+            self.calls.append({"last": messages[-1]["content"], "tools": tools, "model": model})
+            yield Delta(text=self.fix)
+            return
+        async for item in super().stream_chat(
+            model=model, messages=messages, tools=tools, **kw
+        ):
+            yield item
+
+
+def _path_review(tmp_path, monkeypatch, tests, base_files, fix="ok"):
+    """(review text, correction requests) for two mutations naming `tests`."""
+    mutations = [{**MUTATION, "tests": [t]} for t in tests]
+    gw = PathGW("ok\n\n" + _block(*mutations), fix)
+    r, _ = _setup(
+        tmp_path, monkeypatch, gw=gw, with_tests=False, base_files=base_files,
+        gate=StoryGate.HUMAN,
+    )
+    turns: list[tuple[str, bool]] = []
+    review_turn = r._review_turn
+
+    async def spy(story_id, messages, **kw):
+        turns.append((kw["phase"], kw["tools_on"]))
+        return await review_turn(story_id, messages, **kw)
+
+    monkeypatch.setattr(r, "_review_turn", spy)
+    _run(r)
+    asked = [c for c in gw.calls if c["last"].startswith("=== CODE REVIEW TEST PATHS")]
+    # the correction is its own turn, with tools, before the verdict
+    assert [t for t in turns if t[0] == "code_review_nudge"] == (
+        [("code_review_nudge", True)] if asked else []
+    )
+    return _state(r)[2], asked
+
+
+def test_test_paths_without_the_package_folder_run_repaired_the_first_time(
+    tmp_path, monkeypatch
+):
+    names = ["test_delivery_push.py", "test_pod_default_ref.py"]
+    review, asked = _path_review(
+        tmp_path, monkeypatch, [f"tests/{n}" for n in names],
+        [f"backend/tests/{n}" for n in names],
+    )
+    assert not asked
+    for n in names:
+        assert f"check.py backend/tests/{n}`" in review
+        assert f"Test path repaired: tests/{n} -> backend/tests/{n}" in review
+
+
+@pytest.mark.parametrize(
+    "fix", ["no block here", "MUTATIONS\n[]"], ids=["no-block", "empty-block"]
+)
+def test_an_ambiguous_test_path_is_asked_once_and_not_guessed(tmp_path, monkeypatch, fix):
+    files = ["a/tests/test_x.py", "b/tests/test_x.py"]
+    review, asked = _path_review(tmp_path, monkeypatch, ["tests/test_x.py"], files, fix)
+    (request,) = asked
+    both = "a/tests/test_x.py, b/tests/test_x.py"
+    assert f"tests/test_x.py: matches several files: {both}" in request["last"]
+    assert f"Test path wrong: tests/test_x.py matches 2 files: {both}" in review
+    assert "check.py tests/test_x.py`" in review
+
+
+def test_a_corrected_test_path_runs(tmp_path, monkeypatch):
+    fix = _block({**MUTATION, "tests": ["backend/tests/test_real.py"]})
+    review, asked = _path_review(
+        tmp_path, monkeypatch, ["tests/test_gone.py"], ["backend/tests/test_real.py"], fix
+    )
+    (request,) = asked
+    assert "tests/test_gone.py: no file matches" in request["last"]
+    assert "check.py backend/tests/test_real.py`" in review
+    assert "Test path wrong" not in review
 
 
 # ---- in the cluster nothing of the review runs on the server pod ------------
@@ -1150,8 +1217,8 @@ def test_cluster_review_pod_pending_past_the_limit_waits(tmp_path, monkeypatch):
     with pytest.raises(_HeadlessRequeued):
         _run(r)
     status, _v, _r, _e, notes = _state(r)
-    assert status == StoryStatus.QUEUED
-    assert any(n.get("fallback_cap_wait") for n in notes)
+    assert status == StoryStatus.AI_REVIEW
+    assert any(str(n.get("note", "")).startswith("waiting: ") for n in notes)
     assert not kube.execs
 
 

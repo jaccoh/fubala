@@ -4,9 +4,13 @@ import json
 import time
 
 from conftest import MINIMAL_SPEC
+from headless_helpers import wait_for_status
 from sqlmodel import Session, select
 from test_claude_code_phases import MODEL, TOKEN, _init_repo
-from test_headless import _events, _headless_client, _wait_for_status
+from test_headless import (
+    _events,
+    _headless_client,
+)
 
 from app.models import Story
 from app.prep_children import parse_children_block
@@ -61,7 +65,7 @@ def test_headless_prep_creates_children_and_approves(tmp_path, monkeypatch, gate
     client = _headless_client(tmp_path, monkeypatch, gateway)
     try:
         story, proj, epic_id = _prep(client, tmp_path)
-        _wait_for_status(client, story["id"], "human_review", 60)
+        wait_for_status(client, story["id"], "human_review")
         kids = _children(client, story["id"])
         assert len(kids) == 2
         for k in kids:
@@ -86,7 +90,7 @@ def test_forbidden_keys_are_refused(tmp_path, monkeypatch, gateway):
     client = _headless_client(tmp_path, monkeypatch, gateway)
     try:
         story, proj, _ = _prep(client, tmp_path)
-        _wait_for_status(client, story["id"], "human_review", 60)
+        wait_for_status(client, story["id"], "human_review")
         kids = _children(client, story["id"])
         assert [k.title for k in kids] == ["ok"]
         assert kids[0].project_id == proj["id"]
@@ -102,7 +106,7 @@ def test_rerun_does_not_duplicate_children(tmp_path, monkeypatch, gateway):
     client = _headless_client(tmp_path, monkeypatch, gateway)
     try:
         story, _, _ = _prep(client, tmp_path)
-        _wait_for_status(client, story["id"], "human_review", 60)
+        wait_for_status(client, story["id"], "human_review")
         r = client.post(f"/api/v1/stories/{story['id']}/reject", json={"reason": "again"})
         assert r.status_code == 200, r.text
         deadline = time.monotonic() + 60
@@ -129,7 +133,7 @@ def test_sibling_chain_by_title_and_position(tmp_path, monkeypatch, gateway):
     client = _headless_client(tmp_path, monkeypatch, gateway)
     try:
         story, _, _ = _prep(client, tmp_path)
-        _wait_for_status(client, story["id"], "human_review", 60)
+        wait_for_status(client, story["id"], "human_review")
         kids = {k.title: k for k in _children(client, story["id"])}
         assert set(kids) == {"one", "two", "three"}
         assert set(json.loads(kids["two"].depends_on)) == {kids["one"].id, story["id"]}
@@ -148,7 +152,7 @@ def test_sibling_forward_and_unknown_refs_fail_only_that_entry(tmp_path, monkeyp
     client = _headless_client(tmp_path, monkeypatch, gateway)
     try:
         story, _, _ = _prep(client, tmp_path)
-        _wait_for_status(client, story["id"], "human_review", 60)
+        wait_for_status(client, story["id"], "human_review")
         assert [k.title for k in _children(client, story["id"])] == ["d"]
         spec = client.get(f"/api/v1/stories/{story['id']}").json()["spec"]
         assert "## Child block errors" in spec
@@ -188,7 +192,7 @@ def test_block_children_store_settings_default_model(tmp_path, monkeypatch, gate
         r = client.patch("/api/v1/settings", json={"default_model": MODEL})
         assert r.status_code == 200, r.text
         story, _, _ = _prep(client, tmp_path)
-        _wait_for_status(client, story["id"], "human_review", 60)
+        wait_for_status(client, story["id"], "human_review")
         kids = _children(client, story["id"])
         assert len(kids) == 2
         assert all(k.model == MODEL for k in kids)
@@ -312,12 +316,12 @@ def test_child_spec_run_reads_prep_design_through_ref(tmp_path, monkeypatch, gat
     client = _headless_client(tmp_path, monkeypatch, gateway)
     try:
         story, _proj, _epic = _prep(client, tmp_path)
-        _wait_for_status(client, story["id"], "human_review", 60)
+        wait_for_status(client, story["id"], "human_review")
         (kid,) = _children(client, story["id"])
         assert json.loads(kid.refs) == [f"story:{story['id']}"]
         r = client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
         assert r.status_code == 200, r.text
-        _wait_for_status(client, story["id"], "done", 60)
+        wait_for_status(client, story["id"], "done")
 
         seen: list[tuple[str, str]] = []
 
@@ -338,7 +342,7 @@ def test_child_spec_run_reads_prep_design_through_ref(tmp_path, monkeypatch, gat
         monkeypatch.setattr(cc, "_spawn", fake_spawn)
         assert client.patch(f"/api/v1/stories/{kid.id}", json={"model": MODEL}).status_code == 200
         assert client.post(f"/api/v1/stories/{kid.id}/queue").status_code == 200
-        _wait_for_status(client, kid.id, "human_review", 60)
+        wait_for_status(client, kid.id, "human_review")
         assert seen, "child spec prompt had no References block"
         assert "## Goal" in seen[0][1]
     finally:

@@ -2,19 +2,18 @@
 
 import ast
 import json
-import subprocess
 import threading
 from pathlib import Path
 
 import pytest
 from fastapi import HTTPException
-from fastapi.testclient import TestClient
+from finish_guard_helpers import approve, commit_file, get, git, seed
 from sqlalchemy import create_engine, event, text
 from sqlmodel import Session, SQLModel
 
 from app import finish, forge_errors, runner, secretbox, train, workspaces
 from app.db import session_scope
-from app.main import _add_missing_columns, create_app
+from app.main import _add_missing_columns
 from app.models import (
     Epic,
     Project,
@@ -32,83 +31,20 @@ from app.routers import stories
 APP = Path(__file__).resolve().parent.parent / "app"
 
 
-def git(cwd, *args: str) -> str:
-    return subprocess.run(
-        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-C", str(cwd), *args],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.strip()
-
-
-def commit_file(cwd, name: str, content: str = "x\n") -> str:
-    (Path(cwd) / name).write_text(content)
-    git(cwd, "add", "-A")
-    git(cwd, "commit", "-qm", name)
-    return git(cwd, "rev-parse", "HEAD")
-
-
-@pytest.fixture
-def world(tmp_path):
-    """A project root with a bare origin."""
-    root, bare = tmp_path / "root", tmp_path / "origin.git"
-    root.mkdir()
-    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
-    git(root, "init", "-q", "-b", "main")
-    commit_file(root, "README.md")
-    git(root, "remote", "add", "origin", str(bare))
-    git(root, "push", "-q", "origin", "main")
-    return root, bare
-
-
-@pytest.fixture
-def client(tmp_path, monkeypatch):
-    monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "t.db"))
-    with TestClient(create_app()) as c:
-        yield c
-
-
-def seed(client, root, delivery=ProjectDelivery.MERGE, *, work: bool = True) -> str:
-    """A code story at the code gate with a worktree; `work` adds a file."""
-    with session_scope(client.app.state.engine) as db:
-        project = Project(name="p", root=str(root), delivery=delivery,
-                          pr_base_branch="main")
-        db.add(project)
-        db.flush()
-        story = Story(title="s", spec="## Goal\nx\n", status=StoryStatus.HUMAN_REVIEW,
-                      project_id=project.id)
-        db.add(story)
-        db.flush()
-        wt, base, _ = workspaces.create(str(root), story.id)
-        story.base_ref = base
-        sid = story.id
-    if work:
-        (wt / "feature.txt").write_text("work\n")
-    return sid
-
-
-def approve(client, sid):
-    return client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
-
-
-def get(client, sid) -> dict:
-    return client.get(f"/api/v1/stories/{sid}").json()
-
-
 # ---- the guard ---------------------------------------------------------------
 
 
 @pytest.mark.parametrize("proof", [None, finish.Proof(None), finish.Proof(False)])
-def test_unproven_code_story_is_never_done(client, proof):
-    with Session(client.app.state.engine) as db:
+def test_unproven_code_story_is_never_done(guard_client, proof):
+    with Session(guard_client.app.state.engine) as db:
         story = Story(title="s", status=StoryStatus.LANDING)
         assert finish.set_final(db, story, StoryStatus.DONE, proof=proof) is False
         assert story.status == StoryStatus.LANDING
         assert story.merged is (False if proof and proof.ok is False else None)
 
 
-def test_proven_code_story_and_other_kinds(client):
-    with Session(client.app.state.engine) as db:
+def test_proven_code_story_and_other_kinds(guard_client):
+    with Session(guard_client.app.state.engine) as db:
         story = Story(title="s", status=StoryStatus.LANDING)
         proof = finish.Proof(True, sha="abc", branch="proto/x")
         assert finish.set_final(db, story, StoryStatus.DONE, proof=proof)
@@ -124,12 +60,12 @@ def test_proven_code_story_and_other_kinds(client):
         assert finish.merged_state(Story(title="o", status=StoryStatus.DONE)) == "not_checked"
 
 
-def test_merge_fields_cannot_be_set_by_a_client(client):
+def test_merge_fields_cannot_be_set_by_a_client(guard_client):
     body = {"title": "s", "merged": True, "approved_sha": "a", "no_code_reason": "r"}
-    assert client.post("/api/v1/stories", json=body).status_code == 422
-    sid = client.post("/api/v1/stories", json={"title": "s"}).json()["id"]
-    client.patch(f"/api/v1/stories/{sid}", json=body)
-    story = get(client, sid)
+    assert guard_client.post("/api/v1/stories", json=body).status_code == 422
+    sid = guard_client.post("/api/v1/stories", json={"title": "s"}).json()["id"]
+    guard_client.patch(f"/api/v1/stories/{sid}", json=body)
+    story = get(guard_client, sid)
     assert (story["merged"], story["approved_sha"], story["no_code_reason"]) == (
         None, None, None,
     )
@@ -139,13 +75,13 @@ def test_merge_fields_cannot_be_set_by_a_client(client):
 
 
 @pytest.mark.parametrize("delivery", [ProjectDelivery.MERGE, ProjectDelivery.PUSH])
-def test_empty_branch_is_refused_twice(client, world, delivery):
-    root, bare = world
-    sid = seed(client, root, delivery, work=False)
+def test_empty_branch_is_refused_twice(guard_client, guard_world, delivery):
+    root, bare = guard_world
+    sid = seed(guard_client, root, delivery, work=False)
     for _ in range(2):
-        response = approve(client, sid)
+        response = approve(guard_client, sid)
         assert response.status_code == 409, response.text
-        story = get(client, sid)
+        story = get(guard_client, sid)
         assert story["status"] == "human_review"
         assert story["error"] == finish.NO_CHANGES
         assert story["approved_sha"] is None and story["merged"] is not True
@@ -153,71 +89,86 @@ def test_empty_branch_is_refused_twice(client, world, delivery):
 
 
 @pytest.mark.parametrize("delivery", [ProjectDelivery.MERGE, ProjectDelivery.PUSH])
-def test_branch_with_only_a_target_merge_is_refused(client, world, delivery):
-    root, _ = world
-    sid = seed(client, root, delivery, work=False)
+def test_branch_with_only_a_target_merge_is_refused(guard_client, guard_world, delivery):
+    root, _ = guard_world
+    sid = seed(guard_client, root, delivery, work=False)
     commit_file(root, "other.txt")
     git(root, "push", "-q", "origin", "main")
     git(workspaces.worktree_path(str(root), sid), "merge", "-q", "--no-ff", "main",
         "-m", "merge main")
-    assert approve(client, sid).status_code == 409
-    assert get(client, sid)["error"] == finish.NO_CHANGES
+    assert approve(guard_client, sid).status_code == 409
+    assert get(guard_client, sid)["error"] == finish.NO_CHANGES
 
 
-def test_merge_delivery_parks_until_the_target_is_pushed(client, world):
-    root, _ = world
-    sid = seed(client, root)
-    assert approve(client, sid).status_code == 200
-    story = get(client, sid)
+def test_merge_delivery_parks_until_the_target_is_pushed(guard_client, guard_world):
+    root, _ = guard_world
+    sid = seed(guard_client, root)
+    assert approve(guard_client, sid).status_code == 200
+    story = get(guard_client, sid)
     assert story["status"] == "human_review"
     assert "push main, then approve again" in story["error"]
     assert story["merged_state"] == "no" and story["approved_sha"]
     git(root, "push", "-q", "origin", "main")
-    assert approve(client, sid).status_code == 200
-    story = get(client, sid)
+    assert approve(guard_client, sid).status_code == 200
+    story = get(guard_client, sid)
     assert (story["status"], story["merged"], story["merged_branch"]) == (
         "done", True, "main",
     )
     assert story["merged_sha"] == story["approved_sha"]
 
 
-def test_push_only_parks_until_merged(client, world):
-    root, bare = world
-    sid = seed(client, root, ProjectDelivery.PUSH)
-    assert approve(client, sid).status_code == 200
-    story = get(client, sid)
+def test_merge_delivery_landed_sha_ignores_unpushed_commits(guard_client, guard_world):
+    root, bare = guard_world
+    sid = seed(guard_client, root)
+    assert approve(guard_client, sid).status_code == 200
+    git(root, "push", "-q", "origin", "main")
+    extra = commit_file(root, "unpushed.txt")
+    assert approve(guard_client, sid).status_code == 200
+    with session_scope(guard_client.app.state.engine) as db:
+        story = db.get(Story, sid)
+        assert story.status == StoryStatus.DONE
+        assert story.landed_sha == story.merged_sha
+        assert story.landed_sha != extra
+        git(bare, "merge-base", "--is-ancestor", story.landed_sha, "main")
+
+
+def test_push_only_parks_until_merged(guard_client, guard_world):
+    root, bare = guard_world
+    sid = seed(guard_client, root, ProjectDelivery.PUSH)
+    assert approve(guard_client, sid).status_code == 200
+    story = get(guard_client, sid)
     assert story["status"] == "human_review" and "not merged into main" in story["error"]
     git(bare, "update-ref", "refs/heads/main", story["pushed_sha"])
-    assert approve(client, sid).status_code == 200
-    assert get(client, sid)["status"] == "done"
+    assert approve(guard_client, sid).status_code == 200
+    assert get(guard_client, sid)["status"] == "done"
 
 
 @pytest.mark.parametrize("delivery", [ProjectDelivery.MERGE, ProjectDelivery.PUSH])
-def test_remote_down_parks_and_a_retry_succeeds(client, world, delivery, monkeypatch):
+def test_remote_down_parks_and_a_retry_succeeds(guard_client, guard_world, delivery, monkeypatch):
     monkeypatch.setattr(workspaces, "PUSH_BACKOFF_BASE", 0.0)
-    root, bare = world
-    sid = seed(client, root, delivery)
+    root, bare = guard_world
+    sid = seed(guard_client, root, delivery)
     head = git(root, "rev-parse", "HEAD")
     away = bare.with_name("away.git")
     bare.rename(away)
-    response = approve(client, sid)
+    response = approve(guard_client, sid)
     assert response.status_code == 409 and "push failed" in response.text
-    story = get(client, sid)
+    story = get(guard_client, sid)
     assert story["status"] == "human_review"
     assert story["error"].startswith("land failed: push failed:")
     assert story["approved_sha"] is None
     assert git(root, "rev-parse", "HEAD") == head
     assert workspaces.worktree_exists(str(root), sid)
     away.rename(bare)
-    assert approve(client, sid).status_code == 200
+    assert approve(guard_client, sid).status_code == 200
 
 
-def test_merge_delivery_without_origin_leaves_root_alone(client, world):
-    root, _ = world
+def test_merge_delivery_without_origin_leaves_root_alone(guard_client, guard_world):
+    root, _ = guard_world
     git(root, "remote", "remove", "origin")
-    sid = seed(client, root)
+    sid = seed(guard_client, root)
     head = git(root, "rev-parse", "HEAD")
-    assert approve(client, sid).status_code == 409
+    assert approve(guard_client, sid).status_code == 409
     assert git(root, "rev-parse", "HEAD") == head
 
 
@@ -230,53 +181,53 @@ def close(client, sid, **body):
     )
 
 
-def test_close_no_code(client, world):
-    root, _ = world
-    sid = seed(client, root, work=False)
-    assert close(client, sid, reason="  ").status_code == 422
-    assert close(client, sid, reason="already on main").status_code == 200
-    story = get(client, sid)
+def test_close_no_code(guard_client, guard_world):
+    root, _ = guard_world
+    sid = seed(guard_client, root, work=False)
+    assert close(guard_client, sid, reason="  ").status_code == 422
+    assert close(guard_client, sid, reason="already on main").status_code == 200
+    story = get(guard_client, sid)
     assert (story["status"], story["merged"], story["merged_state"]) == (
         "done", False, "no_code",
     )
     assert story["no_code_reason"] == "already on main"
 
 
-def test_close_no_code_refused_with_unmerged_work(client, world):
-    root, _ = world
-    sid = seed(client, root)
-    response = close(client, sid, reason="r")
+def test_close_no_code_refused_with_unmerged_work(guard_client, guard_world):
+    root, _ = guard_world
+    sid = seed(guard_client, root)
+    response = close(guard_client, sid, reason="r")
     assert response.status_code == 409 and "uncommitted" in response.text
     git(workspaces.worktree_path(str(root), sid), "add", "-A")
     git(workspaces.worktree_path(str(root), sid), "commit", "-qm", "work")
-    response = close(client, sid, reason="r")
+    response = close(guard_client, sid, reason="r")
     assert response.status_code == 409 and "not on origin/main" in response.text
 
 
-def test_close_no_code_only_by_the_coordinator_among_agents(client, world, monkeypatch):
-    root, _ = world
-    sid = seed(client, root, work=False)
-    with session_scope(client.app.state.engine) as db:
+def test_close_no_code_only_by_the_coordinator_among_agents(guard_client, guard_world, monkeypatch):
+    root, _ = guard_world
+    sid = seed(guard_client, root, work=False)
+    with session_scope(guard_client.app.state.engine) as db:
         db.get(Project, db.get(Story, sid).project_id).coordinator = "lead"
     monkeypatch.setattr("app.auth.caller_role", lambda request: "agent")
-    assert close(client, sid, reason="r").status_code == 403
-    assert get(client, sid)["status"] == "human_review"
-    response = client.post(
+    assert close(guard_client, sid, reason="r").status_code == 403
+    assert get(guard_client, sid)["status"] == "human_review"
+    response = guard_client.post(
         f"/api/v1/stories/{sid}/close-no-code", json={"by": "lead", "reason": "r"}
     )
     assert response.status_code == 200 and response.json()["merged"] is False
 
 
-def test_a_refused_approve_keeps_the_earlier_approval(client, world):
-    root, _ = world
-    sid = seed(client, root, work=False)
+def test_a_refused_approve_keeps_the_earlier_approval(guard_client, guard_world):
+    root, _ = guard_world
+    sid = seed(guard_client, root, work=False)
     earlier = "d" * 40
-    with session_scope(client.app.state.engine) as db:
+    with session_scope(guard_client.app.state.engine) as db:
         story = db.get(Story, sid)
         story.approved_sha, story.merged = earlier, False
         story.merged_sha, story.merged_branch = "e" * 40, "main"
-    assert approve(client, sid).status_code == 409
-    story = get(client, sid)
+    assert approve(guard_client, sid).status_code == 409
+    story = get(guard_client, sid)
     assert (story["approved_sha"], story["merged"]) == (earlier, False)
     assert (story["merged_sha"], story["merged_branch"]) == ("e" * 40, "main")
 
@@ -296,8 +247,8 @@ def publish(root) -> None:
     git(root, "fetch", "-q", "origin")
 
 
-def test_only_target_merges_and_own_work(world):
-    root, _ = world
+def test_only_target_merges_and_own_work(guard_world):
+    root, _ = guard_world
     base = git(root, "rev-parse", "main")
     approved = branch_with(root, "story")
     commit_file(root, "main2.txt")
@@ -320,8 +271,8 @@ def test_only_target_merges_and_own_work(world):
 
 
 @pytest.mark.parametrize("changed", [False, True])
-def test_squash_merge_is_proven_only_when_the_tree_matches(client, world, changed):
-    root, _ = world
+def test_squash_merge_is_proven_only_when_the_tree_matches(guard_client, guard_world, changed):
+    root, _ = guard_world
     head = branch_with(root, "story")
     git(root, "merge", "-q", "--squash", "story")
     if changed:
@@ -330,7 +281,7 @@ def test_squash_merge_is_proven_only_when_the_tree_matches(client, world, change
     git(root, "commit", "-qm", "squash")
     publish(root)
     squash = git(root, "rev-parse", "main")
-    with Session(client.app.state.engine) as db:
+    with Session(guard_client.app.state.engine) as db:
         project = Project(name="p", root=str(root), delivery=ProjectDelivery.PUSH,
                           pr_base_branch="main")
         db.add(project)
@@ -464,9 +415,9 @@ class Forge:
 
 
 @pytest.fixture
-def pr(client, world, tmp_path, monkeypatch):
+def pr(guard_client, guard_world, tmp_path, monkeypatch):
     """A landing story with an open PR on a pushed branch: (db, story, forge)."""
-    root, _ = world
+    root, _ = guard_world
     forge = Forge()
     monkeypatch.setattr("app.forge.forge_for", lambda project: forge)
     token = tmp_path / "token"
@@ -474,7 +425,7 @@ def pr(client, world, tmp_path, monkeypatch):
     base = git(root, "rev-parse", "main")
     head = branch_with(root, "fubala/s1")
     git(root, "push", "-q", "origin", "fubala/s1")
-    with Session(client.app.state.engine) as db:
+    with Session(guard_client.app.state.engine) as db:
         project = Project(name="p", root=str(root), delivery=ProjectDelivery.PUSH,
                           pr_api_base="http://x", pr_repo="o/r", pr_base_branch="main",
                           pr_token_file=str(token))
@@ -501,9 +452,9 @@ def poll(db, story):
     db.refresh(story)
 
 
-def test_merged_pr_is_done_after_an_unreachable_poll(pr, world):
+def test_merged_pr_is_done_after_an_unreachable_poll(pr, guard_world):
     db, story, forge = pr
-    root, bare = world
+    root, bare = guard_world
     merge = land(root, "fubala/s1")
     forge.pull = {"merged": True, "merge_commit_sha": merge,
                   "head_sha": story.approved_sha}
@@ -518,11 +469,12 @@ def test_merged_pr_is_done_after_an_unreachable_poll(pr, world):
     assert (story.status, story.merged_sha, story.merged_branch) == (
         StoryStatus.DONE, merge, "main",
     )
+    assert story.landed_sha == merge
 
 
-def test_pr_merged_at_an_older_head_parks_with_both_shas(pr, world):
+def test_pr_merged_at_an_older_head_parks_with_both_shas(pr, guard_world):
     db, story, forge = pr
-    root, _ = world
+    root, _ = guard_world
     older = story.approved_sha
     git(root, "checkout", "-q", "fubala/s1")
     story.approved_sha = commit_file(root, "second.txt")
@@ -539,7 +491,7 @@ def test_pr_merged_at_an_older_head_parks_with_both_shas(pr, world):
     )
 
 
-def test_merge_commit_not_on_target_dwells_then_parks(pr, world, monkeypatch):
+def test_merge_commit_not_on_target_dwells_then_parks(pr, guard_world, monkeypatch):
     db, story, forge = pr
     forge.pull = {"merged": True, "merge_commit_sha": "f" * 40}
     poll(db, story)
@@ -550,9 +502,9 @@ def test_merge_commit_not_on_target_dwells_then_parks(pr, world, monkeypatch):
     assert story.error == f"land failed: merge commit {'f' * 40} not found on main"
 
 
-def test_commits_after_the_approval_return_to_the_gate(pr, world):
+def test_commits_after_the_approval_return_to_the_gate(pr, guard_world):
     db, story, forge = pr
-    root, _ = world
+    root, _ = guard_world
     commit_file(root, "main2.txt")
     publish(root)
     git(root, "checkout", "-q", "fubala/s1")
@@ -567,10 +519,10 @@ def test_commits_after_the_approval_return_to_the_gate(pr, world):
     assert story.error == finish.extra_commits_error([extra])
 
 
-def test_migrated_rows_without_an_approval_note(pr, world):
+def test_migrated_rows_without_an_approval_note(pr, guard_world):
     """No M: the fallback needs own work after landing for an unconfirmed sha."""
     db, story, _ = pr
-    root, _ = world
+    root, _ = guard_world
     # a fast-forwarded branch sits on the target's first-parent line
     git(root, "push", "-q", "origin", f"{story.approved_sha}:refs/heads/main")
     proof = finish.prove_pr(db, story, None, None)
@@ -578,9 +530,9 @@ def test_migrated_rows_without_an_approval_note(pr, world):
 
 
 @pytest.mark.parametrize("with_merge_sha", [True, False])
-def test_migrated_row_with_own_work_is_proven(pr, world, with_merge_sha):
+def test_migrated_row_with_own_work_is_proven(pr, guard_world, with_merge_sha):
     db, story, _ = pr
-    root, _ = world
+    root, _ = guard_world
     merge = land(root, "fubala/s1")
     proof = finish.prove_pr(
         db, story, merge if with_merge_sha else None, story.approved_sha
@@ -588,9 +540,9 @@ def test_migrated_row_with_own_work_is_proven(pr, world, with_merge_sha):
     assert proof.ok is True, proof
 
 
-def test_train_member_proofs(pr, world):
+def test_train_member_proofs(pr, guard_world):
     db, story, _ = pr
-    root, _ = world
+    root, _ = guard_world
     base = story.base_ref
     git(root, "checkout", "-q", "-b", "train/b", "main")
     git(root, "merge", "-q", "--no-ff", "fubala/s1", "-m", "train b: story s1")
@@ -604,9 +556,9 @@ def test_train_member_proofs(pr, world):
     assert (in_base.ok, in_base.why) == (False, "in_base")
 
 
-def test_train_member_through_a_squash(pr, world):
+def test_train_member_through_a_squash(pr, guard_world):
     db, story, _ = pr
-    root, _ = world
+    root, _ = guard_world
     head = story.pushed_sha
     git(root, "merge", "-q", "--squash", "fubala/s1")
     git(root, "commit", "-qm", "squash")
@@ -616,9 +568,9 @@ def test_train_member_through_a_squash(pr, world):
     assert (proof.ok, proof.sha) == (True, squash), proof
 
 
-def test_confirm_needs_a_remote_commit_with_the_approved_work(pr, world):
+def test_confirm_needs_a_remote_commit_with_the_approved_work(pr, guard_world):
     db, story, _ = pr
-    root, _ = world
+    root, _ = guard_world
     local_only = commit_file(root, "local.txt")
     assert finish.prove_confirm(db, story, local_only).ok is False
     git(root, "reset", "-q", "--hard", "HEAD~1")
@@ -643,9 +595,9 @@ def merge_unapproved_side_branch(root) -> None:
     git(root, "merge", "-q", "--no-ff", "side", "-m", "take in side")
 
 
-def test_a_side_branch_merged_after_approval_is_unproven_once_landed(pr, world):
+def test_a_side_branch_merged_after_approval_is_unproven_once_landed(pr, guard_world):
     db, story, forge = pr
-    root, _ = world
+    root, _ = guard_world
     merge_unapproved_side_branch(root)
     head = git(root, "rev-parse", "HEAD")
     git(root, "push", "-q", "origin", "fubala/s1")
@@ -657,9 +609,9 @@ def test_a_side_branch_merged_after_approval_is_unproven_once_landed(pr, world):
 
 
 @pytest.mark.parametrize("side", [False, True])
-def test_fast_forward_landing(pr, world, side):
+def test_fast_forward_landing(pr, guard_world, side):
     db, story, _ = pr
-    root, _ = world
+    root, _ = guard_world
     commit_file(root, "main2.txt")
     publish(root)
     finish.record_approval(db, story, story.approved_sha, "t")  # notes the tip
@@ -674,9 +626,9 @@ def test_fast_forward_landing(pr, world, side):
     assert (proof.ok, proof.why) == ((False, "extra") if side else (True, "")), proof
 
 
-def test_train_member_with_a_side_branch_after_approval(pr, world):
+def test_train_member_with_a_side_branch_after_approval(pr, guard_world):
     db, story, _ = pr
-    root, _ = world
+    root, _ = guard_world
     merge_unapproved_side_branch(root)
     story.pushed_sha = git(root, "rev-parse", "HEAD")
     git(root, "checkout", "-q", "-b", "train/b", "main")
@@ -687,8 +639,8 @@ def test_train_member_with_a_side_branch_after_approval(pr, world):
     assert (proof.ok, proof.why) == (False, "extra"), proof
 
 
-def test_merge_tree_error_is_unknown_and_a_conflict_is_false(world):
-    root, _ = world
+def test_merge_tree_error_is_unknown_and_a_conflict_is_false(guard_world):
+    root, _ = guard_world
     ours = branch_with(root, "a")
     git(root, "checkout", "-q", "-b", "b", "main")
     theirs = commit_file(root, "a.txt", "other\n")
@@ -698,41 +650,43 @@ def test_merge_tree_error_is_unknown_and_a_conflict_is_false(world):
     assert workspaces.merged_tree_matches(str(root), ours, unrelated, ours) is None
 
 
-def test_first_approve_on_a_target_branch_that_origin_lacks(client, world):
-    root, bare = world
+def test_first_approve_on_a_target_branch_that_origin_lacks(guard_client, guard_world):
+    root, bare = guard_world
     git(root, "branch", "proto/x")
-    sid = seed(client, root)
-    with session_scope(client.app.state.engine) as db:
+    sid = seed(guard_client, root)
+    with session_scope(guard_client.app.state.engine) as db:
         epic = Epic(title="e", target_branch="proto/x")
         db.add(epic)
         db.flush()
         db.get(Story, sid).epic_id = epic.id
-    assert approve(client, sid).status_code == 200
-    story = get(client, sid)
+    assert approve(guard_client, sid).status_code == 200
+    story = get(guard_client, sid)
     assert story["approved_sha"] and "push proto/x" in story["error"], story
     git(root, "push", "-q", "origin", "proto/x")
-    assert approve(client, sid).status_code == 200
-    story = get(client, sid)
+    assert approve(guard_client, sid).status_code == 200
+    story = get(guard_client, sid)
     assert (story["status"], story["merged_branch"]) == ("done", "proto/x")
+    with session_scope(guard_client.app.state.engine) as db:
+        assert db.get(Story, sid).landed_sha is None
     assert git(bare, "rev-parse", "proto/x") != git(bare, "rev-parse", "main")
 
 
-def test_close_no_code_without_an_origin(client, world):
-    root, _ = world
+def test_close_no_code_without_an_origin(guard_client, guard_world):
+    root, _ = guard_world
     git(root, "remote", "remove", "origin")
-    sid = seed(client, root)
+    sid = seed(guard_client, root)
     wt = workspaces.worktree_path(str(root), sid)
     git(wt, "add", "-A")
     git(wt, "commit", "-qm", "work")
-    response = close(client, sid, reason="r")
+    response = close(guard_client, sid, reason="r")
     assert response.status_code == 409 and "not on main" in response.text
     git(root, "merge", "-q", "--no-ff", f"fubala/{sid}", "-m", "by hand")
-    assert close(client, sid, reason="r").status_code == 200
+    assert close(guard_client, sid, reason="r").status_code == 200
 
 
-def test_close_no_code_runs_git_without_a_session(quiet, client, world, monkeypatch):
-    root, _ = world
-    sid = seed(client, root, work=False)
+def test_close_no_code_runs_git_without_a_session(quiet, guard_client, guard_world, monkeypatch):
+    root, _ = guard_world
+    sid = seed(guard_client, root, work=False)
     held: dict[int, int] = {}  # connection record -> the thread that took it
     calls: list[tuple[str, bool]] = []
 
@@ -753,11 +707,11 @@ def test_close_no_code_runs_git_without_a_session(quiet, client, world, monkeypa
 
     watch("fetch_branch")
     watch("current_branch")
-    engine = client.app.state.engine
+    engine = guard_client.app.state.engine
     event.listen(engine, "checkout", checkout)
     event.listen(engine, "checkin", checkin)
     try:
-        response = close(client, sid, reason="r")
+        response = close(guard_client, sid, reason="r")
     finally:
         event.remove(engine, "checkout", checkout)
         event.remove(engine, "checkin", checkin)
@@ -774,29 +728,29 @@ def test_close_no_code_runs_git_without_a_session(quiet, client, world, monkeypa
     ],
 )
 def test_close_no_code_refuses_a_story_changed_during_the_check(
-    quiet, client, world, monkeypatch, field, value, detail
+    quiet, guard_client, guard_world, monkeypatch, field, value, detail
 ):
-    root, _ = world
-    sid = seed(client, root, work=False)
+    root, _ = guard_world
+    sid = seed(guard_client, root, work=False)
     real = workspaces.fetch_branch
 
     def fetch(*args, **kwargs):
-        with session_scope(client.app.state.engine) as db:
+        with session_scope(guard_client.app.state.engine) as db:
             setattr(db.get(Story, sid), field, value)
         return real(*args, **kwargs)
 
     monkeypatch.setattr(workspaces, "fetch_branch", fetch)
-    response = close(client, sid, reason="r")
+    response = close(guard_client, sid, reason="r")
     assert response.status_code == 409 and detail in response.text, response.text
-    story = get(client, sid)
+    story = get(guard_client, sid)
     assert story["status"] == (value if field == "status" else "human_review")
     assert not story["no_code_reason"]
 
 
-def test_close_no_code_with_repo_credentials(quiet, client, world, monkeypatch):
-    root, bare = world
-    sid = seed(client, root, work=False)
-    with session_scope(client.app.state.engine) as db:
+def test_close_no_code_with_repo_credentials(quiet, guard_client, guard_world, monkeypatch):
+    root, bare = guard_world
+    sid = seed(guard_client, root, work=False)
+    with session_scope(guard_client.app.state.engine) as db:
         repo = Repo(name="r", clone_url=str(bare), cred_kind=RepoCredKind.TOKEN,
                     cred_blob=secretbox.encrypt("tok"))
         db.add(repo)
@@ -810,23 +764,23 @@ def test_close_no_code_with_repo_credentials(quiet, client, world, monkeypatch):
         return real(path, *args, **kwargs)
 
     monkeypatch.setattr(workspaces, "_git", spy)
-    response = close(client, sid, reason="r")
+    response = close(guard_client, sid, reason="r")
     assert response.status_code == 200, response.text
     assert askpass and all(askpass)
 
 
 @pytest.mark.parametrize("lost", [False, True])
-def test_close_no_code_with_an_unreadable_token(client, world, tmp_path, lost):
-    root, _ = world
-    sid = seed(client, root, work=False)
-    with session_scope(client.app.state.engine) as db:
+def test_close_no_code_with_an_unreadable_token(guard_client, guard_world, tmp_path, lost):
+    root, _ = guard_world
+    sid = seed(guard_client, root, work=False)
+    with session_scope(guard_client.app.state.engine) as db:
         project = db.get(Project, db.get(Story, sid).project_id)
         project.pr_token_file = str(tmp_path / "missing")
     if lost:
         patches = runner.data_dir_for_artifacts() / "headless" / sid
         patches.mkdir(parents=True)
         (patches / "1-lost-work.patch").write_text("x\n")
-    response = close(client, sid, reason="r")
+    response = close(guard_client, sid, reason="r")
     assert response.status_code == 409, response.text
     assert response.json()["detail"].startswith(
         "cannot close as no code: a lost-work patch exists"
@@ -846,22 +800,22 @@ def test_retry_landing_needs_an_approved_commit(pr):
     assert "approve again" in refused.value.detail
 
 
-def test_retry_landing_keeps_the_approval(pr, client):
+def test_retry_landing_keeps_the_approval(pr, guard_client):
     db, story, _ = pr
     approved = story.approved_sha
     story.status = StoryStatus.FAILED
     db.add(story)
     db.commit()
-    response = client.post(
+    response = guard_client.post(
         f"/api/v1/stories/{story.id}/retry", json={"stage": "landing", "by": "t"}
     )
     assert response.status_code == 200, response.text
     assert response.json()["approved_sha"] == approved
 
 
-def test_landed_diff_note_is_written_once_and_only_after_the_proof(pr, world):
+def test_landed_diff_note_is_written_once_and_only_after_the_proof(pr, guard_world):
     db, story, forge = pr
-    root, _ = world
+    root, _ = guard_world
     forge.pull = {"merged": True, "merge_commit_sha": "f" * 40}
     poll(db, story)
     assert notes(db, story, "landed_diff_unchecked") == []
@@ -899,17 +853,17 @@ def test_migration_copies_the_pushed_sha_of_stories_in_flight(tmp_path):
 
 
 @pytest.mark.parametrize("seeded_head", [True, False])
-def test_remote_default_branch_names_the_branch(world, seeded_head):
-    root, _ = world
+def test_remote_default_branch_names_the_branch(guard_world, seeded_head):
+    root, _ = guard_world
     git(root, "fetch", "-q", "origin")
     if seeded_head:
         git(root, "remote", "set-head", "origin", "main")
     assert workspaces.remote_default_branch(str(root)) == "main"
 
 
-def test_train_flush_waits_on_an_unknown_commit_check(client, world, monkeypatch):
-    root, bare = world
-    with session_scope(client.app.state.engine) as db:
+def test_train_flush_waits_on_an_unknown_commit_check(guard_client, guard_world, monkeypatch):
+    root, bare = guard_world
+    with session_scope(guard_client.app.state.engine) as db:
         project = Project(name="p", root=str(root), delivery=ProjectDelivery.PUSH,
                           pr_base_branch="main")
         db.add(project)
@@ -1000,9 +954,9 @@ def land_directly(db, story, forge, head: str, path: str) -> None:
 
 
 @pytest.mark.parametrize("path", ["outcome", "up_to_date"])
-def test_no_merge_call_for_commits_after_the_approval(quiet, pr, world, monkeypatch, path):
+def test_no_merge_call_for_commits_after_the_approval(quiet, pr, guard_world, monkeypatch, path):
     db, story, _ = pr
-    root, bare = world
+    root, bare = guard_world
     forge = MergingForge(bare)
     monkeypatch.setattr("app.forge.forge_for", lambda project: forge)
     extra = extra_commit(root)
@@ -1015,9 +969,9 @@ def test_no_merge_call_for_commits_after_the_approval(quiet, pr, world, monkeypa
 
 
 @pytest.mark.parametrize("path", ["outcome", "up_to_date"])
-def test_no_merge_call_while_the_commit_check_is_unknown(quiet, pr, world, monkeypatch, path):
+def test_no_merge_call_while_the_commit_check_is_unknown(quiet, pr, guard_world, monkeypatch, path):
     db, story, _ = pr
-    root, bare = world
+    root, bare = guard_world
     forge = MergingForge(bare)
     monkeypatch.setattr("app.forge.forge_for", lambda project: forge)
     extra = extra_commit(root)
@@ -1056,10 +1010,10 @@ def train_member(client, root, *, extra: bool):
         return project.id, story.id, batch.id
 
 
-def test_train_flush_bounces_commits_after_the_approval(quiet, client, world):
-    root, bare = world
-    pid, sid, bid = train_member(client, root, extra=True)
-    with session_scope(client.app.state.engine) as db:
+def test_train_flush_bounces_commits_after_the_approval(quiet, guard_client, guard_world):
+    root, bare = guard_world
+    pid, sid, bid = train_member(guard_client, root, extra=True)
+    with session_scope(guard_client.app.state.engine) as db:
         train._flush(db, db.get(Project, pid), db.get(TrainBatch, bid))
         story = db.get(Story, sid)
         assert story.status == StoryStatus.HUMAN_REVIEW
@@ -1077,9 +1031,9 @@ def squash(root, ref: str) -> str:
     return git(root, "rev-parse", "main")
 
 
-def test_confirm_refuses_an_unrelated_commit_after_the_work_landed(pr, world):
+def test_confirm_refuses_an_unrelated_commit_after_the_work_landed(pr, guard_world):
     db, story, _ = pr
-    root, _ = world
+    root, _ = guard_world
     land(root, "fubala/s1")
     unrelated = commit_file(root, "other.txt")
     publish(root)
@@ -1087,44 +1041,180 @@ def test_confirm_refuses_an_unrelated_commit_after_the_work_landed(pr, world):
 
 
 @pytest.mark.parametrize("how", [land, squash])
-def test_confirm_refuses_later_commits(pr, world, how):
+def test_confirm_refuses_later_commits(pr, guard_world, how):
     db, story, _ = pr
-    root, _ = world
+    root, _ = guard_world
     extra_commit(root)
     proof = finish.prove_confirm(db, story, how(root, "fubala/s1"))
     assert proof.ok is False and "approve again" in proof.error, proof
 
 
-def test_confirm_accepts_an_exact_squash(pr, world):
+def test_confirm_accepts_an_exact_squash(pr, guard_world):
     db, story, _ = pr
-    root, _ = world
+    root, _ = guard_world
     merge = squash(root, "fubala/s1")
     proof = finish.prove_confirm(db, story, merge)
     assert (proof.ok, proof.sha) == (True, merge), proof
 
 
-def test_confirm_refusal_names_the_cause(client, pr, world):
+def test_confirm_refusal_names_the_cause(guard_client, pr, guard_world):
     db, story, _ = pr
-    root, _ = world
+    root, _ = guard_world
     extra_commit(root)
     merge = land(root, "fubala/s1")
     story.status, story.error = StoryStatus.HUMAN_REVIEW, "land failed: x"
     db.add(story)
     runner.record_event(db, story.id, "note", {"approved_files": ["fubala/s1.txt", "s1.txt"]})
     db.commit()
-    response = client.post(
+    response = guard_client.post(
         f"/api/v1/stories/{story.id}/confirm-landed",
         json={"merge_sha": merge, "by": "t"},
     )
     assert response.status_code == 409 and "approve again" in response.text, response.text
 
 
+def failed_landing(db, story) -> None:
+    """Park the story of `pr` as a failed land that may be confirmed."""
+    story.status, story.error = StoryStatus.HUMAN_REVIEW, "land failed: x"
+    db.add(story)
+    runner.record_event(db, story.id, "note", {"approved_files": ["fubala/s1.txt", "s1.txt"]})
+    db.commit()
+
+
+def confirm(client, sid: str, sha: str):
+    return client.post(f"/api/v1/stories/{sid}/confirm-landed", json={"merge_sha": sha, "by": "t"})
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_confirm_runs_git_without_a_session(
+    quiet, guard_client, pr, guard_world, monkeypatch, fallback
+):
+    db, story, _ = pr
+    root, _ = guard_world
+    if fallback:  # a squash with a later commit reaches the branch-tip fallback
+        extra_commit(root)
+        merge = squash(root, "fubala/s1")
+    else:
+        merge = land(root, "fubala/s1")
+    failed_landing(db, story)
+    sid = story.id
+    db.commit()
+    held: dict[int, int] = {}  # connection record -> the thread that took it
+    calls: list[tuple[str, bool]] = []
+
+    def checkout(conn, record, proxy):
+        held[id(record)] = threading.get_ident()
+
+    def checkin(conn, record):
+        held.pop(id(record), None)
+
+    def watch(name):
+        real = getattr(workspaces, name)
+
+        def wrapped(*args, **kwargs):
+            calls.append((name, threading.get_ident() in held.values()))
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(workspaces, name, wrapped)
+
+    watch("verify_landed")
+    watch("fetch_branch")
+    engine = guard_client.app.state.engine
+    event.listen(engine, "checkout", checkout)
+    event.listen(engine, "checkin", checkin)
+    try:
+        response = confirm(guard_client, sid, merge)
+    finally:
+        event.remove(engine, "checkout", checkout)
+        event.remove(engine, "checkin", checkin)
+    if fallback:
+        assert response.status_code == 409 and "approve again" in response.text, response.text
+    else:
+        assert response.status_code == 200, response.text
+    assert {name for name, _ in calls} == {"verify_landed", "fetch_branch"}
+    assert not any(holding for _, holding in calls), calls
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "detail"),
+    [
+        ("approved_sha", "f" * 40, "the approval changed during the check; try again"),
+        ("status", StoryStatus.SUPERSEDED, "only a human_review story"),
+        ("error", "other", "only a human_review story"),
+    ],
+)
+def test_confirm_refuses_a_story_changed_during_the_check(
+    quiet, guard_client, pr, guard_world, monkeypatch, field, value, detail
+):
+    db, story, _ = pr
+    root, _ = guard_world
+    merge = land(root, "fubala/s1")
+    failed_landing(db, story)
+    sid = story.id
+    before = {name: getattr(story, name) for name in ("status", "error", "approved_sha")}
+    db.commit()
+    real = workspaces.fetch_branch
+
+    def fetch(*args, **kwargs):
+        with session_scope(guard_client.app.state.engine) as other:
+            setattr(other.get(Story, sid), field, value)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(workspaces, "fetch_branch", fetch)
+    response = confirm(guard_client, sid, merge)
+    assert response.status_code == 409 and detail in response.text, response.text
+    db.refresh(story)
+    assert {name: getattr(story, name) for name in before} == {**before, field: value}
+    assert story.merged is not True
+    assert notes(db, story, "confirm_landed") == []
+
+
+def test_confirm_with_an_unreadable_token(quiet, guard_client, pr, guard_world, tmp_path):
+    db, story, _ = pr
+    root, _ = guard_world
+    merge = land(root, "fubala/s1")
+    failed_landing(db, story)
+    db.get(Project, story.project_id).pr_token_file = str(tmp_path / "missing")
+    db.commit()
+    response = confirm(guard_client, story.id, merge)
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"].startswith(
+        f"{merge} does not prove the approved commit {story.approved_sha} is on main: "
+        "cannot read token file"
+    )
+
+
+def test_confirm_with_repo_credentials(quiet, guard_client, pr, guard_world, monkeypatch):
+    db, story, _ = pr
+    root, bare = guard_world
+    merge = land(root, "fubala/s1")
+    failed_landing(db, story)
+    repo = Repo(name="r", clone_url=str(bare), cred_kind=RepoCredKind.TOKEN,
+                cred_blob=secretbox.encrypt("tok"))
+    db.add(repo)
+    db.flush()
+    db.get(Project, story.project_id).primary_repo_id = repo.id
+    db.commit()
+    real, askpass = workspaces._git, []
+
+    def spy(path, *args, **kwargs):
+        # the proof's fetches name a refspec; verify_landed's does not
+        if args[0] == "fetch" and args[-1].startswith("+"):
+            askpass.append("GIT_ASKPASS" in (kwargs.get("env") or {}))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(workspaces, "_git", spy)
+    response = confirm(guard_client, story.id, merge)
+    assert response.status_code == 200, response.text
+    assert askpass and all(askpass)
+
+
 # ---- a lasting unknown check, and a deleted target ---------------------------
 
 
-def test_the_third_unknown_check_writes_one_note_and_shows(quiet, pr, world):
+def test_the_third_unknown_check_writes_one_note_and_shows(quiet, pr, guard_world):
     db, story, forge = pr
-    root, bare = world
+    root, bare = guard_world
     forge.pull["head_sha"] = extra_commit(root)
     git(root, "fetch", "-q", "origin")
     git(root, "update-ref", "-d", "refs/remotes/origin/main")
@@ -1158,22 +1248,22 @@ def test_the_third_unknown_check_writes_one_note_and_shows(quiet, pr, world):
     assert finish.land_wait(story) is None
 
 
-def test_train_counts_a_dead_remote(quiet, client, world):
-    root, bare = world
-    pid, sid, bid = train_member(client, root, extra=False)
+def test_train_counts_a_dead_remote(quiet, guard_client, guard_world):
+    root, bare = guard_world
+    pid, sid, bid = train_member(guard_client, root, extra=False)
     bare.rename(bare.with_name("away.git"))
-    with session_scope(client.app.state.engine) as db:
+    with session_scope(guard_client.app.state.engine) as db:
         for _ in range(4):
             train._flush(db, db.get(Project, pid), db.get(TrainBatch, bid))
         story = db.get(Story, sid)
         assert len(notes(db, story, "commit_check_unknown")) == 1
         assert finish.land_wait(story)
-    assert get(client, sid)["status"] == "landing"
+    assert get(guard_client, sid)["status"] == "landing"
 
 
-def test_a_deleted_target_branch_is_named(quiet, client, pr, world, monkeypatch):
+def test_a_deleted_target_branch_is_named(quiet, guard_client, pr, guard_world, monkeypatch):
     db, story, _ = pr
-    root, bare = world
+    root, bare = guard_world
     git(root, "branch", "proto/x")
     git(root, "push", "-q", "origin", "proto/x")
     project = db.get(Project, story.project_id)
@@ -1218,8 +1308,8 @@ def break_ancestry(monkeypatch, old: str, new: str) -> list:
     return hits
 
 
-def test_is_ancestor_is_none_on_a_git_error(world, monkeypatch):
-    root, _ = world
+def test_is_ancestor_is_none_on_a_git_error(guard_world, monkeypatch):
+    root, _ = guard_world
     old = git(root, "rev-parse", "main")
     new = commit_file(root, "next.txt")
     assert workspaces.is_ancestor(str(root), old, new) is True
@@ -1230,8 +1320,8 @@ def test_is_ancestor_is_none_on_a_git_error(world, monkeypatch):
 
 
 @pytest.mark.parametrize("broken", ["approved", "side"])
-def test_only_target_merges_is_unknown_on_a_git_error(world, monkeypatch, broken):
-    root, _ = world
+def test_only_target_merges_is_unknown_on_a_git_error(guard_world, monkeypatch, broken):
+    root, _ = guard_world
     approved = branch_with(root, "story")
     target = commit_file(root, "main2.txt")
     git(root, "checkout", "-q", "story")
@@ -1251,9 +1341,9 @@ def test_only_target_merges_is_unknown_on_a_git_error(world, monkeypatch, broken
 
 
 @pytest.mark.parametrize("how", [land, squash])
-def test_prove_pr_is_unknown_on_a_git_error(quiet, pr, world, monkeypatch, how):
+def test_prove_pr_is_unknown_on_a_git_error(quiet, pr, guard_world, monkeypatch, how):
     db, story, forge = pr
-    root, _ = world
+    root, _ = guard_world
     head = story.approved_sha
     merge = how(root, "fubala/s1")
     # land: (approved, second parent); squash: (approved, head)
@@ -1278,9 +1368,9 @@ def train_landing(root) -> tuple[str, str]:
 
 
 @pytest.mark.parametrize("check", ["merge_on_target", "pushed_in_landed", "pushed_in_base"])
-def test_prove_member_is_unknown_on_a_git_error(pr, world, monkeypatch, check):
+def test_prove_member_is_unknown_on_a_git_error(pr, guard_world, monkeypatch, check):
     db, story, _ = pr
-    root, _ = world
+    root, _ = guard_world
     head, merge = train_landing(root)
     pair = {
         "merge_on_target": (merge, workspaces.tracking("main")),
@@ -1293,9 +1383,9 @@ def test_prove_member_is_unknown_on_a_git_error(pr, world, monkeypatch, check):
     assert hits
 
 
-def test_land_batch_keeps_a_member_landing_on_a_git_error(quiet, pr, world, monkeypatch):
+def test_land_batch_keeps_a_member_landing_on_a_git_error(quiet, pr, guard_world, monkeypatch):
     db, story, _ = pr
-    root, _ = world
+    root, _ = guard_world
     head, merge = train_landing(root)
     project = db.get(Project, story.project_id)
     batch = TrainBatch(project_id=project.id, state=TrainBatchState.OPEN,
@@ -1314,9 +1404,9 @@ def test_land_batch_keeps_a_member_landing_on_a_git_error(quiet, pr, world, monk
     assert (story.status, story.merged) == (StoryStatus.LANDING, None)
 
 
-def test_an_unknown_old_target_tip_is_not_extra(pr, world, monkeypatch):
+def test_an_unknown_old_target_tip_is_not_extra(pr, guard_world, monkeypatch):
     db, story, _ = pr
-    root, _ = world
+    root, _ = guard_world
     tip = commit_file(root, "main2.txt")
     publish(root)
     finish.record_approval(db, story, story.approved_sha, "t")  # notes the tip
@@ -1331,9 +1421,9 @@ def test_an_unknown_old_target_tip_is_not_extra(pr, world, monkeypatch):
 
 
 @pytest.mark.parametrize("landed", [False, True])
-def test_check_approval_cannot_check_on_a_git_error(pr, world, monkeypatch, landed):
+def test_check_approval_cannot_check_on_a_git_error(pr, guard_world, monkeypatch, landed):
     db, story, _ = pr
-    root, _ = world
+    root, _ = guard_world
     head = story.approved_sha
     if landed:
         land(root, "fubala/s1")

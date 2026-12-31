@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import glob
 import hashlib
 import json
@@ -153,6 +154,19 @@ class _LimitRequeued(_HeadlessRequeued):
     code stage also undoes its own branch moves of this attempt."""
 
 
+# start of every "no worker pod" wait note
+POD_WAIT_PREFIX = "waiting for a worker pod"
+# a conflict round that waits for a pod is picked up again after this long
+CONFLICT_ROUND_POD_RETRY_S = 60.0
+
+
+def _pod_wait_key(note: str) -> str:
+    """A wait note's cause without its variable part (exception text, quota
+    numbers): a repeated wait is judged by this, not by the whole text."""
+    cause = note.removeprefix(f"{POD_WAIT_PREFIX}: ").removeprefix("waiting: ")
+    return re.split(r"[:(]", cause, maxsplit=1)[0].strip()
+
+
 class _ConflictRoundHeld(Exception):
     """Internal control flow: the conflict round's coder hit a probable Max
     limit and the provider is held. The round stays pending (no park); the
@@ -244,6 +258,27 @@ class _ReviewTurn:
     turn_cap: bool = False
 
 
+def _test_path_prompt(wrong: list[review_evidence.TestPath]) -> str:
+    """The correction turn for MUTATIONS test paths that name no single file."""
+    return "\n".join(
+        [
+            "=== CODE REVIEW TEST PATHS ===",
+            "These `tests` paths in your MUTATIONS block are wrong:",
+            *(
+                f"- {t.old}: "
+                + (
+                    f"matches several files: {', '.join(t.candidates)}"
+                    if t.candidates
+                    else "no file matches"
+                )
+                for t in wrong
+            ),
+            "Reply with the full MUTATIONS block again, with every `tests` path "
+            "starting at the repository root. No verdict yet.",
+        ]
+    )
+
+
 class _FixRoundParked(Exception):
     """Internal control flow: a headless verify fix round crashed and the
     story was already parked in human_review. The caller must not finish it."""
@@ -267,10 +302,16 @@ REVIEW_POD_REQUEUE_CAP = 1
 # short fixed wait of a run bounced by the backend-node fallback cap (a
 # capacity wait, not a provider error)
 FALLBACK_WAIT_SECONDS = 60
-# a slot waiter older than this goes before every urgent/weight rule
+# a slot waiter older than this goes before every urgent/weight rule, except
+# that in the test pool urgent waiters and aged normal ones share the grants
 SLOT_WAIT_LIMIT_S = 3600.0
 # how often short runs may take a slot ahead of one waiting full run
 SHORT_OVERTAKES_MAX = 2
+# test pool: one in this many contested grants goes to an aged normal waiter
+AGED_NORMAL_EVERY = 4
+# a story parked for pod room looks again after this long while that costs at
+# most one read (quota full, or another story is ahead)
+POD_ROOM_POLL_S = 10
 # a worker pod that waits this long for a test slot is given back
 POD_RETURN_WAIT_S = 1800.0
 # start of story.error of a story the test queue holds back
@@ -388,6 +429,51 @@ _LAND_GREEN_UNMERGED = "land_green"
 LAND_LOCK_MAX_HOLD = float(os.environ.get("FUBALA_LAND_LOCK_MAX_HOLD", "3600.0"))
 _LAND_POLICY_EXPIRED = "land_policy_expired"
 _CI_PR_NOTE = "CI PR green, waiting for the coordinator's force-merge"
+# A landing re-armed on a red head: "land_after:<json>" holds the head sha, the
+# approve time and the newest status key of that head at that time (null when
+# the forge cannot list statuses). Only a newer status judges the new landing.
+_LAND_AFTER = "land_after:"
+
+
+def _status_key(entry: dict) -> tuple[str, int]:
+    """The order of pr.latest_context_states: update time, then id."""
+    try:
+        ident = int(entry.get("id") or 0)
+    except (TypeError, ValueError):
+        ident = 0
+    return str(entry.get("updated_at") or entry.get("created_at") or ""), ident
+
+
+def _land_after_stamp(head_sha: str, now: datetime, statuses: list | None) -> str:
+    key = None if statuses is None else max(map(_status_key, statuses), default=("", 0))
+    return _LAND_AFTER + json.dumps([head_sha, as_utc_iso(now), key])
+
+
+def _land_after(land_state: str | None) -> tuple[str, datetime, tuple[str, int] | None] | None:
+    """(head sha, approve time, newest old status key), or None for an
+    absent/unparsable stamp."""
+    if not land_state or not land_state.startswith(_LAND_AFTER):
+        return None
+    try:
+        head_sha, stamp, key = json.loads(land_state[len(_LAND_AFTER) :])
+        since = datetime.fromisoformat(stamp)
+        if key is not None:
+            key = (str(key[0]), int(key[1]))
+    except (ValueError, TypeError, IndexError, KeyError):
+        return None
+    if since.tzinfo is None:
+        since = since.replace(tzinfo=UTC)
+    return str(head_sha), since, key
+
+
+def _fresh_statuses(statuses: list, after: tuple[str, int]) -> list[dict]:
+    """The latest entry of each context, where it is newer than `after`."""
+    latest: dict[str, dict] = {}
+    for entry in statuses:
+        context = str(entry.get("context") or "default")
+        if context not in latest or _status_key(entry) > _status_key(latest[context]):
+            latest[context] = entry
+    return [entry for entry in latest.values() if _status_key(entry) > after]
 
 
 def _land_stamp_since(marker: str, land_state: str | None) -> datetime | None:
@@ -580,6 +666,7 @@ def _local_merge_main(
         # remote tip so the next land push is not read as foreign commits
         story.pushed_sha = sha
     if status != "up_to_date":
+        old = workspaces.parents(project.root, sha)[:1] if status == "merged" else []
         record_event(
             db,
             story.id,
@@ -587,6 +674,7 @@ def _local_merge_main(
             {
                 "local_merge_main": status,
                 "sha": sha,
+                **({"head_from": old[0]} if old else {}),
                 **({"conflicts": conflicts} if conflicts else {}),
             },
         )
@@ -1221,10 +1309,13 @@ def _is_human_reject_note(note, *, allow_agents: bool = False) -> bool:
     no `kind` key (diagnostics such as `proc_cleanup` carry one), is not
     `feedback: False` bookkeeping and is not authored by a pipeline agent
     (`allow_agents`: the coder's rework prompt also wants the code reviewer's
-    rejection)."""
+    rejection). A `phase: verify` note without `by` is the advisory
+    test-count flag, never a reason (stored ones have no `feedback`)."""
     if not isinstance(note, dict) or not note.get("reason"):
         return False
     if "kind" in note or note.get("feedback") is False:
+        return False
+    if note.get("phase") == "verify" and not note.get("by"):
         return False
     return allow_agents or note.get("by") not in AGENT_AUTHORS
 
@@ -1864,7 +1955,9 @@ def fair_order_key(story: Story, now: datetime) -> tuple[int, int, int, float, s
     annotate positions with exactly the launch order `_tick` uses.
     Launched stories then wait in `SlotPool`, whose fair-share grant
     (held/weight per project, `max_slots` cap) decides who runs first;
-    in the test pool landing stories go first (see `SlotPool`).
+    in the test pool landing stories go first, and urgent waiters share the
+    grants with normal ones past the limit, so neither group shuts out the
+    other (see `SlotPool`).
     Legacy rows with NULL queued_at fall back to updated_at."""
     if story.resumed_turn is not None:
         urgency = 0 if story.priority == StoryPriority.URGENT else 1
@@ -2348,6 +2441,8 @@ def _run_verify_command(
     project_root: str | None = None,
     story_id: str | None = None,
     executor: procs.Executor | None = None,
+    *,
+    allow_local: bool,
 ) -> tuple[int, str]:
     """Run the operator-configured verify command in the worktree (trusted:
     configured explicitly, unlike agent-requested commands).
@@ -2371,10 +2466,22 @@ def _run_verify_command(
     lock stamps are bypassed. Any pod problem (PodUnavailable) reruns THIS
     verify in-process, and the executor stays disabled for the rest of the run.
 
+    `allow_local=False` (run_executor=pod): nothing runs in the server process;
+    every local path raises FallbackCapFull with the reason in `.note`.
+
     Sync signature kept on purpose (test_event_loop_responsiveness pins it):
     the verify stage runs it through asyncio.to_thread.
     """
-    if executor is not None and executor.is_pod and not getattr(executor, "disabled", False):
+    reason = getattr(executor, "unavailable_reason", None) or "no worker pod executor"
+    disabled = getattr(executor, "disabled", False)
+    if (
+        allow_local
+        and disabled
+        and executor.is_pod
+        and pods.local_fallback_disabled(executor.settings)
+    ):
+        raise pods.FallbackCapFull("fallback cap 0: no local verify")
+    if executor is not None and executor.is_pod and not disabled:
         try:
             executor.prepare()
             executor.sync_workspace(workspace_path)  # type: ignore[attr-defined]
@@ -2385,12 +2492,19 @@ def _run_verify_command(
                 timeout,
             )
         except pods.PodUnavailable as e:
-            if pods.local_fallback_disabled(executor.settings):
+            reason = str(e)
+            if allow_local and pods.local_fallback_disabled(executor.settings):
                 raise pods.FallbackCapFull("fallback cap 0: no local verify") from e
             # fall through to the in-process path below
         except (OSError, subprocess.SubprocessError) as e:
             executor.close()
-            log.warning("worker pod verify failed (%s); running in-process", e)
+            reason = str(e)
+            then = "running in-process" if allow_local else "the run waits"
+            log.warning("worker pod verify failed (%s); %s", e, then)
+    if not allow_local:
+        waiting = pods.FallbackCapFull(f"{POD_WAIT_PREFIX}: {reason}")
+        waiting.note = redact_secrets(str(waiting))
+        raise waiting
     guarded, note = (
         _prepare_verify(workspace_path, command) if project_root else (command, "")
     )
@@ -3367,6 +3481,28 @@ def _landing_publish(
     unblock.publish(resumed)
 
 
+_MERGE_ANSWER_RE = re.compile(
+    r"merge API returned (\d{3})[^\n]*\n"
+    r"(?:(?:\S+Z[ \t]+)?merge failed:[^\n]*\n)?"
+    r"(?:\S+Z[ \t]+)?(\{[^\n]*)"
+)
+
+
+def _merge_refusal(output: str) -> str | None:
+    """The forge's message of the last refused merge a land job printed."""
+    refusal = None
+    for code, body in _MERGE_ANSWER_RE.findall(output):
+        if code.startswith("2"):
+            continue
+        try:
+            message = json.loads(body).get("message")
+        except ValueError:
+            continue
+        if message:
+            refusal = str(message)
+    return refusal
+
+
 def _land_infra_retry(
     db: Session,
     story: Story,
@@ -3392,14 +3528,18 @@ def _land_infra_retry(
         return False
     from . import train as train_module
 
-    if train_module._classify_ci_failure(description or "", logs) != "infra":
+    # the job says why its merge was refused: no rerun can change that answer
+    refusal = _merge_refusal(train_module._output_lines(logs))
+    if not refusal and train_module._classify_ci_failure(description or "", logs) != "infra":
         return False
     n = _land_infra_attempts(story.land_state)
     prev = story.status
-    if n >= PR_LAND_INFRA_RETRY_CAP:
+    if refusal or n >= PR_LAND_INFRA_RETRY_CAP:
         story.status = StoryStatus.HUMAN_REVIEW
         story.error = (
-            f"land failed: CI pod timeout (infra retry cap {PR_LAND_INFRA_RETRY_CAP} "
+            f"land failed: merge refused: {redact_secrets(refusal)}"
+            if refusal
+            else f"land failed: CI pod timeout (infra retry cap {PR_LAND_INFRA_RETRY_CAP} "
             f"reached): {description or 'CI status failure'}"
         )
         story.land_state = None
@@ -3771,6 +3911,9 @@ MAX_CONFLICT_ROUNDS = 2
 CONFLICT_ROUND_DEADLINE_S = 3600
 # after Fubala's verify starts: the verify timeout plus this (AI review, re-land)
 CONFLICT_ROUND_VERIFY_GRACE_S = 900
+# the old head's CI run: test and land job, 60 min each
+CONFLICT_ROUND_RUN_WAIT_CAP_S = 7200
+CONFLICT_ROUND_RUN_WAIT_POLL_S = 30
 # one AI review per conflict round: about 2 x 6k input tokens (the resolution
 # delta and the story diff, the latter truncated to the cap) plus 2k output,
 # under about 16k tokens. A larger resolution always parks.
@@ -3982,6 +4125,27 @@ def _conflict_verify_retried(db: Session, story_id: str) -> bool:
     return False
 
 
+def _conflict_round_value(db: Session, story_id: str, key: str) -> Any:
+    """The newest `key` of the round's notes (newer than the pending note)."""
+    rows = db.exec(
+        select(StoryEvent)
+        .where(StoryEvent.story_id == story_id, StoryEvent.kind == "note")
+        .order_by(StoryEvent.id.desc())
+    ).all()
+    for row in rows:
+        try:
+            data = json.loads(row.data or "{}")
+        except ValueError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        if data.get("conflict_round_pending"):
+            break
+        if data.get(key):
+            return data[key]
+    return None
+
+
 def _conflict_verify_scope(
     conflicted: bool,
     paths: list[str],
@@ -4040,7 +4204,12 @@ def _conflict_round_phase(db: Session, story_id: str) -> dict[str, Any]:
         if data.get("conflict_round_coder_done") and not coder_s:
             coder_s = int(data.get("coder_elapsed_s") or 0)
         if marker is None and (
-            data.get("conflict_round_coder_done") or data.get("conflict_round_verify_started")
+            data.get("conflict_round_coder_done")
+            or data.get("conflict_round_verify_started")
+            or data.get("conflict_round_pod_wait")
+            or data.get("conflict_round_pod_preparing")
+            or data.get("conflict_round_pod_ready")
+            or data.get("conflict_round_run_wait")
         ):
             marker = data
             marker_at = row.created_at
@@ -4277,6 +4446,10 @@ def _watch_one_landing(db: Session, story: Story) -> None:
     combined commit status on the PR's CURRENT head sha (fallback
     pushed_sha) -> gate with the status description. Anything else leaves
     the story landing.
+
+    A landing re-armed on a red head (land_after stamp) is judged only by
+    statuses newer than the stamp while the head is unchanged; with none
+    after LAND_GREEN_UNMERGED_MIN_DWELL it goes to the gate.
     """
     from .forge import ForgeUnsupported, forge_for, touches_ci_paths
 
@@ -4378,6 +4551,55 @@ def _watch_one_landing(db: Session, story: Story) -> None:
         # is recoverable without a human: update the PR branch with main
         # and let the new CI run land it — at most LAND_RACE_MAX_ATTEMPTS
         # times. Every detection miss falls through to today's bounce.
+        after = _land_after(story.land_state)
+        if after is not None and head_sha == after[0]:
+            # the head was red when the landing was re-armed: only a status
+            # newer than that is a verdict
+            fresh: list[dict] = []
+            if after[2] is not None:
+                try:
+                    fresh = _fresh_statuses(
+                        forge_for(project).all_statuses(
+                            project.pr_api_base, project.pr_repo, token, str(head_sha)
+                        ),
+                        after[2],
+                    )
+                except forge_errors.PullRequestError as e:
+                    log.warning("land poll for story %s failed: %s", story.id, e)
+                    return
+            states = [(str(e.get("status") or e.get("state") or ""), e) for e in fresh]
+            red = [e for state, e in states if state in ("failure", "error")]
+            if red:
+                description = max(red, key=_status_key).get("description")
+            elif (
+                any(state == "pending" for state, _ in states)
+                or (now - after[1]).total_seconds() < LAND_GREEN_UNMERGED_MIN_DWELL
+            ):
+                story.updated_at = now
+                db.add(story)
+                db.commit()
+                return
+            else:
+                prev = story.status
+                story.status = StoryStatus.HUMAN_REVIEW
+                story.error = (
+                    f"land failed: no new CI result on {head_sha} since the approve"
+                )
+                story.land_state = None
+                _landing_publish(
+                    db,
+                    story,
+                    prev,
+                    {
+                        "from": prev,
+                        "to": StoryStatus.HUMAN_REVIEW,
+                        "landing": True,
+                        "error": story.error,
+                        "pr_index": story.pr_index,
+                        "pr_url": story.pr_url,
+                    },
+                )
+                return
         infra_stamp = _land_infra_stale(story.land_state)
         if (
             infra_stamp is not None
@@ -5189,7 +5411,8 @@ def _park_on_landed_diff(
 
 
 def _record_landed(db: Session, story: Story, sha: str | None) -> None:
-    """Remember the commit a reported merge put on main (landed_sha).
+    """Remember the commit a reported merge put on main (landed_sha), for the
+    landed-diff parking path only; a done story gets it from finish.set_final.
 
     Epic-branch stories (target_branch) never reach main this way; a missing
     sha stays None."""
@@ -5259,7 +5482,6 @@ def _finish_merged_pull(
         return False
     story.error = None
     story.land_state = None
-    _record_landed(db, story, info.get("merge_commit_sha"))
     if note is not None:
         record_event(db, story.id, "note", note)
     _landing_publish(
@@ -5435,7 +5657,6 @@ def _reconcile_one_failed(db: Session, story: Story) -> None:
     story.pushed_sha = head
     prev = story.status
     finish.set_final(db, story, StoryStatus.DONE, proof=proof)
-    _record_landed(db, story, merge_sha)
     story.error = None
     story.land_state = None
     record_event(
@@ -5502,6 +5723,7 @@ class _SlotWaiter:
     short: bool = False  # runs named test files only; only the test pool
     overtaken: int = 0  # grants lost to short waiters
     turn: float | None = None  # Story.resumed_turn: in flight at a restart
+    parked: bool = False  # gave its slot up until its pod can be made
 
 
 class SlotPool:
@@ -5514,17 +5736,25 @@ class SlotPool:
        not, and the scan continues past them);
     2. if any candidate is landing (its story is in status `landing`), the one
        of those that has waited longest wins (`waited_s` counts; tie: lowest
-       sequence number), ahead of aged ones too; rules 3-7 are skipped;
+       sequence number), ahead of aged ones too; rules 3-8 are skipped;
     3. if any candidate was in flight at a restart (`turn` set), urgent ones of
-       those go first, then the earliest turn wins; rules 4-7 are skipped;
-    4. if any candidate has waited SLOT_WAIT_LIMIT_S or longer (the start wait
+       those go first, then the earliest turn wins; rules 4-8 are skipped;
+    4. test pool only (`aged_normal_every` set): if the candidates include
+       both an urgent one and a normal one that has waited SLOT_WAIT_LIMIT_S
+       or longer, the aged normal one that has waited longest wins when at
+       least `aged_normal_every` - 1 urgent grants were made since the last
+       normal grant, else the urgent one that has waited longest, aged or not
+       (tie: lowest sequence number); rules 5-8 are skipped. Every grant to a
+       waiter counts, except to a landing or `turn` one; grants without
+       waiting (the `acquire` fast path, `try_acquire`) do not;
+    5. if any candidate has waited SLOT_WAIT_LIMIT_S or longer (the start wait
        it brought along, `waited_s`, counts), urgent ones of those go first,
        then the one that has waited longest wins (tie: lowest sequence
-       number); rules 5-7 are skipped;
-    5. if any candidate is urgent, only urgent candidates compete;
-    6. the lowest held/weight ratio wins (cross-multiplied, no floats);
-    7. a tie goes to the lowest sequence number, i.e. the longest wait;
-    8. if the winner is neither landing nor short and was overtaken fewer
+       number); rules 6-8 are skipped;
+    6. if any candidate is urgent, only urgent candidates compete;
+    7. the lowest held/weight ratio wins (cross-multiplied, no floats);
+    8. a tie goes to the lowest sequence number, i.e. the longest wait;
+    9. if the winner is neither landing nor short and was overtaken fewer
        than SHORT_OVERTAKES_MAX times, the short candidate (urgent only, if
        the winner is urgent) that has waited longest takes the slot instead,
        and the winner counts one more overtake. This holds for a restart or
@@ -5539,7 +5769,12 @@ class SlotPool:
     landing stories only come from code approvals, so their supply is finite.
     The pool records which story (and project) holds each slot. `resize()`
     (called every tick) never interrupts a holder; a smaller size only blocks
-    new grants."""
+    new grants.
+    A holder whose worker pod cannot be made yet may `park()`: it gives the
+    slot up but keeps its record (place, age, overtakes), is skipped by grants
+    and still counts as waiting, until it `resume()`s or `leave()`s. Parked
+    stories and a holder that wants a new pod share one line for pod room,
+    ranked by rules 1-8 (`room_leader`); only its first may try."""
 
     def __init__(
         self,
@@ -5547,13 +5782,18 @@ class SlotPool:
         size: int,
         on_change: Callable[[], None] | None = None,
         clock: Callable[[], float] = time.monotonic,
+        aged_normal_every: int | None = None,
     ) -> None:
         self.clock = clock
         self.name = name
+        self.aged_normal_every = aged_normal_every
+        # urgent grants since the last normal one (rule 4)
+        self._urgent_run = 0
         self.size = max(1, int(size))
         self.on_change = on_change
         self._holders: list[tuple[str, str | None]] = []
         self._waiters: list[_SlotWaiter] = []
+        self._records: dict[str, _SlotWaiter] = {}  # one per holder
         self._seq = 0
         # drain: holders keep their slots, nobody new is granted one
         self.paused = False
@@ -5588,36 +5828,41 @@ class SlotPool:
         short: bool = False,
         turn: float | None = None,
     ) -> None:
-        if (
+        free = (
             not self.paused
             and not any(not w.future.done() for w in self._waiters)
             and len(self._holders) < self.size
             and (max_slots is None or self._held(project_id) < max_slots)
-        ):
-            self._holders.append((story_id, project_id))
-            self._changed()
-            return
+        )
         fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         self._seq += 1
         now = self.clock()
-        self._waiters.append(
-            _SlotWaiter(
-                story_id,
-                project_id,
-                weight,
-                max_slots,
-                urgent,
-                self._seq,
-                fut,
-                enqueued_at=now,
-                aged_from=now - waited_s,
-                landing=landing,
-                short=short,
-                turn=turn,
-            )
+        record = _SlotWaiter(
+            story_id,
+            project_id,
+            weight,
+            max_slots,
+            urgent,
+            self._seq,
+            fut,
+            enqueued_at=now,
+            aged_from=now - waited_s,
+            landing=landing,
+            short=short,
+            turn=turn,
         )
+        if free:
+            fut.set_result(None)
+            self._records[story_id] = record
+            self._holders.append((story_id, project_id))
+            self._changed()
+            return
+        self._waiters.append(record)
         # a new waiter can be eligible even when every earlier one is capped
         self._grant()
+        await self._await_grant(story_id, fut)
+
+    async def _await_grant(self, story_id: str, fut: asyncio.Future[None]) -> None:
         try:
             await fut
         except asyncio.CancelledError:
@@ -5630,6 +5875,89 @@ class SlotPool:
                 self._grant()
             raise
 
+    def park(self, story_id: str) -> None:
+        """Give the holder's slot up and put its record back in its place."""
+        record = self._records.pop(story_id)
+        self._drop_holder(story_id)
+        record.parked = True
+        record.future = asyncio.get_running_loop().create_future()
+        at = next(
+            (i for i, w in enumerate(self._waiters) if w.seq > record.seq),
+            len(self._waiters),
+        )
+        self._waiters.insert(at, record)
+        self._grant()
+
+    async def resume(self, story_id: str) -> None:
+        """A parked story wants a slot again, by the usual grant rules."""
+        record = next(w for w in self._waiters if w.story_id == story_id and w.parked)
+        record.parked = False
+        self._grant()
+        await self._await_grant(story_id, record.future)
+
+    def leave(self, story_id: str) -> None:
+        """Remove the story's parked record, when it has one."""
+        for w in self._waiters:
+            if w.story_id == story_id and w.parked:
+                self._waiters.remove(w)
+                w.future.cancel()
+                self._grant()
+                return
+
+    def room_leader(self, story_id: str) -> str | None:
+        """Who is first in the line for pod room when `story_id` asks: the
+        parked stories and the asker. A slot the asker holds is not counted."""
+        line = [w for w in self._waiters if w.parked and not w.future.done()]
+        own = self._records.get(story_id)
+        if own is not None:
+            line.append(own)
+        held: dict[str | None, int] = {}
+        for sid, pid in self._holders:
+            if sid != story_id:
+                held[pid] = held.get(pid, 0) + 1
+        picked = self._pick(line, held)
+        return picked[0].story_id if picked else None
+
+    def _pick(
+        self, waiters: list[_SlotWaiter], held: dict[str | None, int]
+    ) -> tuple[_SlotWaiter, list[_SlotWaiter]] | None:
+        """(best candidate by rules 1-8, all candidates of rule 1); None when
+        every waiter's project is at its cap. Changes nothing."""
+        cands = [
+            w
+            for w in waiters
+            if w.max_slots is None or held.get(w.project_id, 0) < w.max_slots
+        ]
+        if not cands:
+            return None
+        eligible = cands
+        now = self.clock()
+        landing = [w for w in cands if w.landing]
+        marked = [w for w in cands if w.turn is not None]
+        aged = [w for w in cands if now - w.aged_from >= SLOT_WAIT_LIMIT_S]
+        urgent = [w for w in cands if w.urgent]
+        aged_normal = [w for w in aged if not w.urgent]
+        if landing:
+            cands = [min(landing, key=lambda w: (w.aged_from, w.seq))]
+        elif marked:
+            cands = [min(marked, key=lambda w: (not w.urgent, w.turn, w.seq))]
+        elif self.aged_normal_every is not None and urgent and aged_normal:
+            due = self._urgent_run >= self.aged_normal_every - 1
+            group = aged_normal if due else urgent
+            cands = [min(group, key=lambda w: (w.aged_from, w.seq))]
+        elif aged:
+            cands = [min(aged, key=lambda w: (not w.urgent, w.aged_from, w.seq))]
+        elif urgent:
+            cands = urgent
+        best = cands[0]
+        for w in cands[1:]:
+            # held_w/weight_w < held_best/weight_best, cross-multiplied
+            lhs = held.get(w.project_id, 0) * best.weight
+            rhs = held.get(best.project_id, 0) * w.weight
+            if lhs < rhs or (lhs == rhs and w.seq < best.seq):
+                best = w
+        return best, eligible
+
     def try_acquire(self, story_id: str) -> bool:
         """A slot only when one is free and nobody waits; never queues."""
         if self.paused or self.waiting() or len(self._holders) >= self.size:
@@ -5639,11 +5967,15 @@ class SlotPool:
         return True
 
     def release(self, story_id: str) -> None:
+        self._records.pop(story_id, None)
+        self._drop_holder(story_id)
+        self._grant()
+
+    def _drop_holder(self, story_id: str) -> None:
         for i, (sid, _) in enumerate(self._holders):
             if sid == story_id:
                 del self._holders[i]
                 break
-        self._grant()
 
     def _grant(self) -> None:
         self._waiters = [w for w in self._waiters if not w.future.done()]
@@ -5651,39 +5983,19 @@ class SlotPool:
             held: dict[str | None, int] = {}
             for _, pid in self._holders:
                 held[pid] = held.get(pid, 0) + 1
-            cands = [
-                w
-                for w in self._waiters
-                if w.max_slots is None or held.get(w.project_id, 0) < w.max_slots
-            ]
-            if not cands:
+            picked = self._pick([w for w in self._waiters if not w.parked], held)
+            if picked is None:
                 break
-            eligible = cands
-            now = self.clock()
-            landing = [w for w in cands if w.landing]
-            marked = [w for w in cands if w.turn is not None]
-            aged = [w for w in cands if now - w.aged_from >= SLOT_WAIT_LIMIT_S]
-            if landing:
-                cands = [min(landing, key=lambda w: (w.aged_from, w.seq))]
-            elif marked:
-                cands = [min(marked, key=lambda w: (not w.urgent, w.turn, w.seq))]
-            elif aged:
-                cands = [min(aged, key=lambda w: (not w.urgent, w.aged_from, w.seq))]
-            elif any(w.urgent for w in cands):
-                cands = [w for w in cands if w.urgent]
-            best = cands[0]
-            for w in cands[1:]:
-                # held_w/weight_w < held_best/weight_best, cross-multiplied
-                lhs = held.get(w.project_id, 0) * best.weight
-                rhs = held.get(best.project_id, 0) * w.weight
-                if lhs < rhs or (lhs == rhs and w.seq < best.seq):
-                    best = w
+            best, eligible = picked
             if not (best.landing or best.short) and best.overtaken < SHORT_OVERTAKES_MAX:
                 shorts = [w for w in eligible if w.short and (w.urgent or not best.urgent)]
                 if shorts:
                     best.overtaken += 1
                     best = min(shorts, key=lambda w: (w.aged_from, w.seq))
+            if not (best.landing or best.turn is not None):
+                self._urgent_run = self._urgent_run + 1 if best.urgent else 0
             self._waiters.remove(best)
+            self._records[best.story_id] = best
             self._holders.append((best.story_id, best.project_id))
             best.future.set_result(None)
         self._changed()
@@ -5838,6 +6150,15 @@ class StoryRunner:
         # worker pods: one verify-only executor per coder run (run_executor
         # verify|pod); absent = the run verifies in-process
         self._executors: dict[str, pods.PodExecutor] = {}
+        # why the last executor build of a story failed (pod mode waits on it)
+        self._executor_errors: dict[str, str] = {}
+        # conflict rounds keep their pod apart: the slot code would send a
+        # landing story in _executors through the run gate
+        self._conflict_executors: dict[str, pods.PodExecutor] = {}
+        self._conflict_retry_at: dict[str, float] = {}
+        # the last wait reason noted per story waiting in ai_review: a retry
+        # that passes the gate and fails again writes no second note
+        self._review_wait_noted: dict[str, str] = {}
         # staged story refs per run: (dir outside every git tree, manifest)
         self._refs: dict[str, tuple[Path, list[dict]]] = {}
         # side-work report bodies of the story's current execution, for review
@@ -5852,7 +6173,10 @@ class StoryRunner:
             "model", int(DEFAULTS["model_slots"]), self._on_pool_change
         )
         self._test_pool = SlotPool(
-            "test", int(DEFAULTS["test_slots"]), self._on_pool_change
+            "test",
+            int(DEFAULTS["test_slots"]),
+            self._on_pool_change,
+            aged_normal_every=AGED_NORMAL_EVERY,
         )
         self._slot_states: dict[str, str] = {}
         # post-merge check: the in-flight run task per project, and the
@@ -6116,9 +6440,9 @@ class StoryRunner:
             slot_held = True
             executor: pods.PodExecutor | None = None
             try:
+                settings = load_settings(self.engine)
+                mode = str(settings.get("run_executor") or "in_process")
                 try:
-                    settings = load_settings(self.engine)
-                    mode = str(settings.get("run_executor") or "in_process")
                     if mode in ("verify", "pod"):
                         executor = await asyncio.to_thread(
                             pods.build_executor,
@@ -6129,12 +6453,21 @@ class StoryRunner:
                                 "post-merge %s: %s", pid, text.strip()
                             ),
                         )
+                except pods.PodUnavailable as e:
+                    log.info("post-merge run for project %s waits for a pod: %s", pid, e)
                 except Exception:  # noqa: BLE001 - a pod problem must not stop the run
                     log.exception("post-merge executor for project %s not built", pid)
                     executor = None
                 try:
                     rc, output = await asyncio.to_thread(
-                        _run_verify_command, wt, command, timeout, root, slot_key, executor
+                        _run_verify_command,
+                        wt,
+                        command,
+                        timeout,
+                        root,
+                        slot_key,
+                        executor,
+                        allow_local=mode != "pod",
                     )
                 finally:
                     if executor is not None:
@@ -6193,7 +6526,7 @@ class StoryRunner:
             if not green and covered:
                 bus.publish("post_merge_red", {"project_id": pid, "run_id": run_id})
         except pods.FallbackCapFull:
-            log.info("post-merge run for project %s skipped: fallback cap full", pid)
+            log.info("post-merge run for project %s skipped: no pod or fallback cap full", pid)
             self._postmerge_retry_at[pid] = time.monotonic() + 60.0
             if run_id is not None:
                 try:
@@ -6300,9 +6633,14 @@ class StoryRunner:
             self._model_pool.release(story_id)
 
     @contextlib.asynccontextmanager
-    async def _test_slot(self, story_id: str, *, short: bool = False) -> AsyncIterator[None]:
+    async def _test_slot(
+        self, story_id: str, *, short: bool = False, executor: Any = None
+    ) -> AsyncIterator[None]:
         """Held for one whole verify run (in-process or in the worker pod).
-        Never taken while the story holds a model slot."""
+        Never taken while the story holds a model slot. With the `executor`
+        the run will use, its pod is made inside the slot; while there is no
+        room for it the story waits parked, without the slot and without
+        losing its place."""
         queued_at = self._test_pool.clock()
         wait_over = asyncio.Event()
         give_back: asyncio.Task | None = None
@@ -6322,18 +6660,77 @@ class StoryRunner:
             wait_over.set()
             if give_back is not None:
                 await give_back
-            waited = self._test_pool.clock() - queued_at
-            if story_id in self._running:
-                self._last_event[story_id] = time.monotonic()
-            needed_s = None
-            if waited >= SLOT_WAIT_LIMIT_S:
-                settings = load_settings(self.engine)
-                needed_s = pods.EXEC_MARGIN + float(settings.get("verify_timeout", 600))
-            # the verify itself creates the replacement pod
-            await self._drop_ended_pod(story_id, needed_s)
+            await self._after_test_grant(story_id, queued_at)
+            await self._wait_for_pod_room(story_id, executor, queued_at)
             yield
         finally:
+            self._test_pool.leave(story_id)
             self._test_pool.release(story_id)
+
+    async def _after_test_grant(self, story_id: str, queued_at: float) -> None:
+        waited = self._test_pool.clock() - queued_at
+        if story_id in self._running:
+            self._last_event[story_id] = time.monotonic()
+        needed_s = None
+        if waited >= SLOT_WAIT_LIMIT_S:
+            settings = load_settings(self.engine)
+            needed_s = pods.EXEC_MARGIN + float(settings.get("verify_timeout", 600))
+        # the verify itself creates the replacement pod
+        await self._drop_ended_pod(story_id, needed_s)
+
+    async def _wait_for_pod_room(
+        self, story_id: str, executor: Any, queued_at: float
+    ) -> None:
+        """Make the executor's pod for a granted test slot. Returns holding a
+        slot: with the pod up, or for the call site's own `prepare()` to deal
+        with whatever else went wrong."""
+        prepare = getattr(executor, "prepare_in_wait", None)
+        if prepare is None:
+            return
+        pool = self._test_pool
+        parked = noted = False
+        while not executor.disabled:
+            pause: float = POD_ROOM_POLL_S
+            reason = None
+            if parked and (self._draining or pool.room_leader(story_id) != story_id):
+                pass
+            elif (
+                not parked
+                and executor.pod_name is None
+                and (leader := pool.room_leader(story_id)) != story_id
+            ):
+                reason = f"waiting for pod room: behind parked story {leader}"
+            else:
+                limit = pods.pending_limit(load_settings(self.engine))
+                self._set_watchdog_floor(story_id, max(limit, pods.PENDING_LIMIT))
+                try:
+                    await asyncio.to_thread(prepare)
+                except pods.FallbackCapFull as e:
+                    reason = getattr(e, "note", None) or f"waiting for pod room: {e}"
+                    if not isinstance(e, pods.QuotaFull):
+                        pause = FALLBACK_WAIT_SECONDS  # that attempt made a pod
+                except Exception as e:  # noqa: BLE001 - the call site's prepare() decides
+                    log.debug("pod for story %s not made in the test slot: %s", story_id, e)
+                    break
+                else:
+                    if not parked:
+                        return
+                    await pool.resume(story_id)
+                    parked = False
+                    await self._after_test_grant(story_id, queued_at)
+                    continue
+                finally:
+                    self._clear_watchdog_floor(story_id)
+            if not parked:
+                pool.park(story_id)
+                parked = True
+                if not noted:
+                    noted = True
+                    self._pod_note(story_id, "pod_note", {"message": redact_secrets(reason)})
+            await asyncio.sleep(pause)
+        if parked:
+            await pool.resume(story_id)
+            await self._after_test_grant(story_id, queued_at)
 
     async def _return_pod_in_wait(self, story_id: str, wait_over: asyncio.Event) -> None:
         """One attempt per test-slot wait: after POD_RETURN_WAIT_S give the
@@ -6467,6 +6864,17 @@ class StoryRunner:
             db.commit()
 
     async def start(self) -> None:
+        mode = str(load_settings(self.engine).get("run_executor") or "in_process")
+        if mode == "in_process":
+            log.warning(
+                "run_executor=in_process: AI-written code runs on this server with "
+                "the server user's rights"
+            )
+        elif mode == "verify":
+            log.warning(
+                "run_executor=verify: the coder still runs AI-written code on this "
+                "server with the server user's rights"
+            )
         procs.set_reporter(self._report_proc_cleanup)
         # the watchdog taps the existing bus instead of every call site:
         # story_log / story_progress already carry story_id on every round,
@@ -6745,10 +7153,15 @@ class StoryRunner:
         # covers executors whose pod was never registered as live
         await asyncio.to_thread(
             pods.close_executors_bounded,
-            [ex for ex in self._executors.values() if not ex._closed],
+            [
+                ex
+                for ex in (*self._executors.values(), *self._conflict_executors.values())
+                if not ex._closed
+            ],
             max(0.0, close_deadline - time.monotonic()),
         )
         self._executors.clear()
+        self._conflict_executors.clear()
         if self._tasks:
             try:
                 await asyncio.wait(list(self._tasks.values()), timeout=2.0)
@@ -6789,6 +7202,8 @@ class StoryRunner:
         self._watchdog_floor.pop(story_id, None)
         self._prompt_tokens.pop(story_id, None)
         self._gated.discard(story_id)
+        self._executor_errors.pop(story_id, None)
+        self._review_wait_noted.pop(story_id, None)
         executor = self._executors.pop(story_id, None)
         if executor is not None:
             self._close_executor(executor)
@@ -7192,7 +7607,7 @@ class StoryRunner:
         if now < self._next_pod_beat:
             return
         self._next_pod_beat = now + pods.HEARTBEAT_EVERY
-        if not self._executors:
+        if not self._executors and not self._conflict_executors:
             return
         try:
             await asyncio.to_thread(pods.heartbeat_all)
@@ -7618,7 +8033,7 @@ class StoryRunner:
                 waiter = db.get(Story, sid)
                 if (
                     waiter is None
-                    or waiter.status != StoryStatus.QUEUED
+                    or waiter.status not in (StoryStatus.QUEUED, StoryStatus.AI_REVIEW)
                     or not self._deps_met(db, waiter)
                 ):
                     self._devnode_wait_drop(sid)
@@ -7827,6 +8242,11 @@ class StoryRunner:
                         log.info("story %s stays queued: %s", story.id, message)
                     continue
                 self._hold_logged.pop(story.id, None)
+                if prev == StoryStatus.AI_REVIEW and story.id in self._devnode_wait_since:
+                    # a review that waited in place: no status event, and the
+                    # wait entry stays until the gate passes
+                    launches.append((story_payload(story), is_coder))
+                    continue
                 if prev == StoryStatus.QUEUED and story.startable_since is None:
                     story.startable_since = utcnow()
                     db.add(story)
@@ -8081,6 +8501,7 @@ class StoryRunner:
         Verify runs in a worker thread and `bus.publish` is not thread-safe
         (asyncio.Queue.put_nowait), so everything the executor emits goes
         through `loop.call_soon_threadsafe`."""
+        self._executor_errors.pop(story_id, None)
         try:
             settings = load_settings(self.engine)
             mode = str(settings.get("run_executor") or "in_process")
@@ -8120,8 +8541,12 @@ class StoryRunner:
                 on_devnode_wait=on_devnode_wait,
                 on_pod_event=on_pod_event,
             )
-        except Exception:  # noqa: BLE001 - fall back to in-process
+        except pods.PodUnavailable as e:
+            self._executor_errors[story_id] = str(e)
+            return None
+        except Exception as e:  # noqa: BLE001 - pod mode waits, verify runs in-process
             log.exception("building the worker pod executor for %s failed", story_id)
+            self._executor_errors[story_id] = f"{type(e).__name__}: {e}"
             return None
 
     def _discard_run(self, story_id: str) -> None:
@@ -8136,6 +8561,7 @@ class StoryRunner:
         self._tasks.pop(story_id, None)
         pods.release_fallback(story_id)
         self._gated.discard(story_id)
+        self._executor_errors.pop(story_id, None)
         self._drop_phase(story_id)
         if story_id in self._silent_pickup:
             self._silent_pickup.discard(story_id)
@@ -8156,6 +8582,7 @@ class StoryRunner:
         # story drops it so a later manual re-queue starts at attempt 1
         if story_id not in self._backoff:
             self._attempts.pop(story_id, None)
+            self._review_wait_noted.pop(story_id, None)
 
     def _handle_gateway_error(self, story_id: str, e: GatewayError) -> None:
         """Route a provider failure by its classification: rate limits requeue
@@ -8242,7 +8669,39 @@ class StoryRunner:
             self._drop_phase(story_id)
         return passed
 
+    def _pod_mode(self) -> bool:
+        return str(load_settings(self.engine).get("run_executor") or "") == "pod"
+
+    def _pod_reason(self, story_id: str) -> str:
+        """Why the run of a story has no usable worker pod."""
+        executor = self._executors.get(story_id)
+        return (
+            getattr(executor, "unavailable_reason", None)
+            or self._executor_errors.get(story_id)
+            or "no worker pod executor"
+        )
+
+    def _wait_for_pod(self, story_id: str, cause: str | None = None) -> None:
+        note = redact_secrets(f"{POD_WAIT_PREFIX}: {cause or self._pod_reason(story_id)}")
+        self._requeue_fallback_wait(story_id, 0, note=note)
+
+    @staticmethod
+    def _pod_wait_cause(e: pods.FallbackCapFull) -> str:
+        return str(getattr(e, "note", None) or e).removeprefix(f"{POD_WAIT_PREFIX}: ")
+
+    def _requeue_verify_wait(self, story_id: str, e: pods.FallbackCapFull) -> None:
+        if story_id in self._executor_errors:
+            self._wait_for_pod(story_id)
+        else:
+            self._requeue_fallback_wait(story_id, 0, note=getattr(e, "note", None))
+
     async def _fallback_gate_check(self, story_id: str) -> bool:
+        pod_mode = self._pod_mode()
+        if pod_mode:
+            executor = self._executors.get(story_id)
+            if executor is None or getattr(executor, "disabled", False):
+                self._wait_for_pod(story_id)  # never an in-process slot
+                return False
         if not pods.backend_node():
             self._devnode_wait_end(story_id)
             return self._commit_pickup(story_id)
@@ -8269,8 +8728,11 @@ class StoryRunner:
             except pods.FallbackCapFull as e:
                 self._requeue_fallback_wait(story_id, cap, note=getattr(e, "note", None))
                 return False
-            except pods.PodUnavailable:
-                pass  # in-process from here on
+            except pods.PodUnavailable as e:
+                if pod_mode:
+                    self._wait_for_pod(story_id, str(e))
+                    return False
+                # in-process from here on
             kube = executor._kube
         if await asyncio.to_thread(pods.try_claim_fallback, story_id, cap, kube):
             self._devnode_wait_end(story_id)
@@ -8391,13 +8853,17 @@ class StoryRunner:
         past_limit: str | None = None,
     ) -> None:
         """Back to `queued` with a fixed short backoff; never counts as a
-        provider attempt or a pod loss."""
+        provider attempt or a pod loss. A story in `ai_review` keeps its status
+        (a requeue would run the coder or spec writer again): the run ends and
+        the tick picks it up again after the backoff."""
         entry_statuses = (
             StoryStatus.IN_PROGRESS,
             StoryStatus.AI_REVIEW,
             StoryStatus.EXECUTING,
         )
         key, wait_note = ("quota", note) if note else ("cap", None)
+        if note and note.startswith(POD_WAIT_PREFIX):
+            key = _pod_wait_key(note)
         if waiting_for is not None:
             key = f"urgent:{waiting_for}"
             wait_note = f"waiting behind urgent story {waiting_for}"
@@ -8410,6 +8876,26 @@ class StoryRunner:
                     key = f"restart:{past_limit}"
                     wait_note = f"waiting behind story {past_limit}, started before a restart"
         note = wait_note or f"waiting: dev node full or absent, fallback cap {cap}"
+        payload = None
+        with session_scope(self.engine) as db:
+            story = db.get(Story, story_id)
+            in_review = story is not None and story.status == StoryStatus.AI_REVIEW
+            if in_review:
+                self._backoff[story_id] = (
+                    time.monotonic() + FALLBACK_WAIT_SECONDS,
+                    self._attempts.get(story_id, 0),
+                )
+                self._devnode_wait_since.setdefault(story_id, utcnow())
+                if self._review_wait_noted.get(story_id) != _pod_wait_key(note):
+                    self._review_wait_noted[story_id] = _pod_wait_key(note)
+                    record_event(db, story_id, "note", {"note": note, "feedback": False})
+                    db.add(StoryNote(story_id=story_id, body=note, author="fubala"))
+                    payload = story_payload(story)
+        if in_review:
+            if payload is not None:
+                bus.publish("story", {"story": payload})
+                log.info("story %s %s", story_id, note)
+            return
         with session_scope(self.engine) as db:
             story = db.get(Story, story_id)
             silent = (
@@ -8752,10 +9238,11 @@ class StoryRunner:
         *,
         what: str = "worker pod lost mid-run",
     ) -> bool:
-        """Put a story whose worker pod was lost mid-run back in `queued`,
-        once (POD_LOST_REQUEUE_CAP). False, with nothing changed, when the
-        story is no longer this run's (a cancel closes the pod, which raises
-        the same PodRunLost) or the cap is used."""
+        """Put a story whose worker pod was lost mid-run back in `queued`
+        (a story in `ai_review` keeps its status), once (POD_LOST_REQUEUE_CAP).
+        False, with nothing changed, when the story is no longer this run's (a
+        cancel closes the pod, which raises the same PodRunLost) or the cap is
+        used."""
         entry_statuses = (
             StoryStatus.IN_PROGRESS,
             StoryStatus.AI_REVIEW,
@@ -8774,7 +9261,8 @@ class StoryRunner:
             if story is None or story.status not in entry_statuses:
                 return False
             prev = story.status
-            story.status = StoryStatus.QUEUED
+            if prev != StoryStatus.AI_REVIEW:
+                story.status = StoryStatus.QUEUED
             story.error = None
             story.updated_at = utcnow()
             db.add(story)
@@ -8784,7 +9272,7 @@ class StoryRunner:
                 "status",
                 {
                     "from": prev,
-                    "to": StoryStatus.QUEUED,
+                    "to": story.status,
                     "note": note,
                     "pod_lost_requeue": True,
                     "attempt": attempt,
@@ -10161,6 +10649,7 @@ class StoryRunner:
                     self._executors[story_id] = executor
             if not await self._fallback_gate(story_id):
                 raise _HeadlessRequeued()  # requeued: the dev node is full
+            self._gated.add(story_id)  # a review in this run reuses the pod
         try:
             text, usage = await self._spec_cli_session(
                 story_id, target, messages, spec_root, settings,
@@ -10194,8 +10683,9 @@ class StoryRunner:
     ) -> tuple[str, Any]:
         """One spec-phase `claude -p` session: in the run's worker pod when
         there is one, else (no pod, or PodUnavailable before the exec started)
-        as a local child process. PodRunLost after it started is never rerun
-        locally: the first loss requeues the story, a second fails it."""
+        as a local child process; in pod mode the story waits instead.
+        PodRunLost after it started is never rerun locally: the first loss
+        requeues the story, a second fails it."""
         ceiling = int(settings.get("spec_token_ceiling") or 0)
         try:
             return await self._spec_cli_run(
@@ -10229,6 +10719,15 @@ class StoryRunner:
             else "FUBALA_MAX_OUTPUT_TOKENS"
         )
         pod_ex = self._spec_pod(story_id, spec_root)
+        pod_only = str(settings.get("run_executor") or "") == "pod"
+        if pod_only and pod_ex is None:
+            if not spec_root:  # waiting cannot fix this
+                self._fail_infrastructure(
+                    story_id, "run_executor=pod needs a project root for the spec session"
+                )
+                raise _HeadlessAborted()
+            self._wait_for_pod(story_id)
+            raise _HeadlessRequeued()
         refs_dir = self._refs_dir(story_id)
         if pod_ex is not None:
             graph_on = bool(cli_tools) and self._code_graph_project(story_id)[1]
@@ -10252,9 +10751,15 @@ class StoryRunner:
                     pod_ex.run_cli_session, argv, env, prompt, timeout, Path(spec_root),
                     ceiling,
                 )
-            except pods.PodUnavailable:
+            except pods.FallbackCapFull as e:
+                self._requeue_fallback_wait(story_id, 0, note=getattr(e, "note", None))
+                raise _HeadlessRequeued() from None
+            except pods.PodUnavailable as e:
                 # before the exec started: run locally (logged once by the pod),
-                # unless the fallback cap is 0
+                # unless pod mode or a fallback cap of 0 forbids it
+                if pod_only:
+                    self._wait_for_pod(story_id, str(e))
+                    raise _HeadlessRequeued() from None
                 if pods.local_fallback_disabled(settings):
                     self._requeue_fallback_wait(story_id, 0)
                     raise _HeadlessRequeued() from None
@@ -10600,6 +11105,33 @@ class StoryRunner:
             record_event(db, story_id, "note", {"warning": message, "by": "fubala"})
         bus.publish("story_log", {"story_id": story_id, "text": f"[default-ref] {message}\n"})
 
+    def _record_take_in(
+        self,
+        story_id: str,
+        phase: str,
+        head_from: str,
+        head_to: str,
+        base_from: str | None,
+        base_to: str | None,
+    ) -> None:
+        """A note for a take-in of the base that moved the story's head."""
+        if head_from == head_to:
+            return
+        with session_scope(self.engine) as db:
+            record_event(
+                db,
+                story_id,
+                "note",
+                {
+                    "phase": phase,
+                    "head_from": head_from,
+                    "head_to": head_to,
+                    "base_ref_from": base_from,
+                    "base_ref_to": base_to,
+                    "feedback": False,
+                },
+            )
+
     async def _sync_push_root_async(
         self, project_id: str | None, story_id: str, project_root: str
     ) -> None:
@@ -10614,7 +11146,8 @@ class StoryRunner:
         and no live task: new rounds, and rounds a restart cut off. The cap
         follows the round's newest phase marker: none (coder part) parks past
         `CONFLICT_ROUND_DEADLINE_S` from the pending note; coder-done (waiting
-        for a test slot) has no cap; verify-started parks past its
+        for a test slot) has no cap, nor has run-wait (the wait for the old
+        head's CI run caps itself); verify-started parks past its
         `verify_timeout_s` + `CONFLICT_ROUND_VERIFY_GRACE_S` from the marker.
         A round without a pending note is parked too; tasks of stories that
         left the round (unland, cancel) are reaped."""
@@ -10646,8 +11179,17 @@ class StoryRunner:
             marker = phase["marker"]
             marker_at = phase["marker_at"]
             part, cap, since = "coder", CONFLICT_ROUND_DEADLINE_S, at
-            if marker is not None and marker.get("conflict_round_coder_done"):
+            if marker is not None and (
+                marker.get("conflict_round_pod_wait")
+                or marker.get("conflict_round_pod_preparing")
+            ):
+                part, cap, since = "pod wait", None, None  # a pod wait has no cap
+            elif marker is not None and marker.get("conflict_round_pod_ready"):
+                since = marker_at  # the coder clock starts with the pod
+            elif marker is not None and marker.get("conflict_round_coder_done"):
                 part, cap, since = "slot wait", None, None  # a slot wait has no cap
+            elif marker is not None and marker.get("conflict_round_run_wait"):
+                part, cap, since = "run wait", None, None
             elif marker is not None:
                 part, since = "verify", marker_at
                 cap = int(marker.get("verify_timeout_s") or 0) + CONFLICT_ROUND_VERIFY_GRACE_S
@@ -10667,7 +11209,7 @@ class StoryRunner:
                     coder_s = phase["coder_elapsed_s"]
                     verify_s = int((now - marker_at).total_seconds())
                 else:
-                    coder_s, verify_s = int((now - at).total_seconds()), 0
+                    coder_s, verify_s = int((now - since).total_seconds()), 0
                 self._park_conflict_round(
                     sid,
                     f"land failed: conflict round exceeded {cap} s in the {part} part "
@@ -10679,7 +11221,11 @@ class StoryRunner:
                     },
                 )
                 continue
-            if (task is None or task.done()) and self._hold_for(models[sid]) is None:
+            if (
+                (task is None or task.done())
+                and self._hold_for(models[sid]) is None
+                and time.monotonic() >= self._conflict_retry_at.get(sid, 0.0)
+            ):
                 self._conflict_tasks[sid] = asyncio.create_task(
                     self._run_conflict_round(sid)
                 )
@@ -10730,12 +11276,151 @@ class StoryRunner:
         except asyncio.CancelledError:
             raise  # shutdown: land_state keeps the round pending for the boot pickup
         except _ConflictRoundHeld:
-            return  # provider held: land_state keeps the round pending for the pickup
+            return  # provider held or no pod: land_state keeps the round pending
         except Exception as e:  # noqa: BLE001 - a round never leaves the story hanging
             log.exception("conflict round for story %s failed", story_id)
             self._park_conflict_round(
                 story_id, f"land failed: conflict round crashed: {redact_secrets(str(e))}"
             )
+        finally:
+            executor = self._conflict_executors.pop(story_id, None)
+            if executor is not None:
+                self._close_executor(executor)
+            self._executor_errors.pop(story_id, None)
+
+    def _hold_conflict_round(self, story_id: str, cause: str, *, lost: bool = False) -> None:
+        """No pod for the round: note why (once per reason), retry later.
+        Always raises _ConflictRoundHeld."""
+        reason = redact_secrets(f"{POD_WAIT_PREFIX}: {cause}")
+        key = _pod_wait_key(reason)
+        with session_scope(self.engine) as db:
+            if lost or _conflict_round_value(db, story_id, "pod_wait_key") != key:
+                data = {"conflict_round_pod_wait": reason, "reason": reason, "by": "fubala"}
+                data["pod_wait_key"] = key
+                if lost:
+                    data["conflict_round_pod_lost"] = True
+                record_event(db, story_id, "note", data)
+                db.add(StoryNote(story_id=story_id, body=reason[:8192], author="fubala"))
+        self._conflict_pod_waiting(story_id)  # a repeat writes no note
+        self._conflict_retry_at[story_id] = time.monotonic() + CONFLICT_ROUND_POD_RETRY_S
+        raise _ConflictRoundHeld()
+
+    def _conflict_pod_waiting(self, story_id: str) -> None:
+        """From here the round waits for a pod: no deadline runs."""
+        with Session(self.engine) as db:
+            marker = _conflict_round_phase(db, story_id)["marker"] or {}
+        if not (
+            marker.get("conflict_round_pod_wait") or marker.get("conflict_round_pod_preparing")
+        ):
+            self._conflict_marker(story_id, {"conflict_round_pod_preparing": True})
+
+    async def _conflict_prepare(self, story_id: str, executor: pods.PodExecutor) -> None:
+        """Get the round its pod, the first or a replacement. The wait has no
+        deadline; the coder clock restarts once the pod is there."""
+        if executor.pod_name is not None and executor.node_name is not None:
+            return
+        self._conflict_pod_waiting(story_id)
+        try:
+            await asyncio.to_thread(executor.prepare)
+        except (pods.PodUnavailable, pods.FallbackCapFull) as e:
+            self._hold_conflict_round(story_id, str(e))
+        self._conflict_marker(story_id, {"conflict_round_pod_ready": True})
+
+    def _conflict_pod_lost(self, story_id: str, error: str) -> None:
+        """A pod lost mid-session holds the round once; the second loss raises
+        WorkspaceError, which parks it."""
+        with Session(self.engine) as db:
+            again = _conflict_round_value(db, story_id, "conflict_round_pod_lost")
+        if again:
+            raise workspaces.WorkspaceError(f"worker pod lost mid-run: {error}")
+        self._hold_conflict_round(story_id, f"worker pod lost mid-run: {error}", lost=True)
+
+    async def _conflict_pod(self, story_id: str) -> pods.PodExecutor:
+        """The round's own worker pod, prepared inside a short model slot."""
+        executor = self._make_executor(story_id, asyncio.get_running_loop())
+        if executor is None:
+            self._hold_conflict_round(story_id, self._pod_reason(story_id))
+        self._conflict_executors[story_id] = executor
+        self._conflict_pod_waiting(story_id)  # the slot wait is part of it
+        async with self._model_slot(story_id):
+            await self._conflict_prepare(story_id, executor)
+        return executor
+
+    async def _wait_for_old_run(
+        self, story_id: str, project_root: str, pushed_sha: str | None
+    ) -> None:
+        """Before a conflict round moves the PR head: wait while the CI run of
+        the old head is queued or running. Its land job would test the new head
+        and leave the pending row of the new head's run without an end."""
+        from .forge import ForgeUnsupported, forge_for, project_push_env
+
+        with Session(self.engine) as db:
+            story = db.get(Story, story_id)
+            project = db.get(Project, story.project_id) if story and story.project_id else None
+            if project is None or not (
+                project.pr_api_base and project.pr_repo and project.pr_token_file
+            ):
+                return
+            repo = (
+                db.get(Repo, project.primary_repo_id) if project.primary_repo_id else None
+            )
+            if repo is not None:
+                db.expunge(repo)
+            try:
+                forge = forge_for(project)
+                token = forge_errors.read_token(project.pr_token_file)
+                env = project_push_env(project)
+            except (ForgeUnsupported, forge_errors.PullRequestError):
+                return
+            api_base, pr_repo = project.pr_api_base, project.pr_repo
+
+        def running() -> bool:
+            heads = {pushed_sha} if pushed_sha else set()
+            if workspaces.has_origin(project_root):
+                listed = workspaces._git_remote(
+                    repo,
+                    project_root,
+                    "ls-remote",
+                    "origin",
+                    f"refs/heads/fubala/{story_id}",
+                    extra_env=env,
+                ).split()
+                heads.update(listed[:1])
+            for head in heads:
+                run_id = forge.find_latest_workflow_run(api_base, pr_repo, token, head)
+                if run_id is None:
+                    continue
+                run = forge.workflow_run(api_base, pr_repo, token, run_id)
+                if run and run.get("status") in ("queued", "in_progress"):
+                    return True
+            return False
+
+        deadline = time.monotonic() + CONFLICT_ROUND_RUN_WAIT_CAP_S
+        waiting = False
+        while True:
+            try:
+                if not await asyncio.to_thread(running):
+                    return
+            except (workspaces.WorkspaceError, forge_errors.TransientPullRequestError) as e:
+                log.info("story %s: old CI run unknown: %s", story_id, redact_secrets(str(e)))
+            except (ForgeUnsupported, forge_errors.PullRequestError) as e:
+                log.info("story %s: not waiting for CI: %s", story_id, redact_secrets(str(e)))
+                return
+            if time.monotonic() >= deadline:
+                break
+            if not waiting:
+                waiting = True
+                self._conflict_marker(story_id, {"conflict_round_run_wait": True})
+            await asyncio.sleep(CONFLICT_ROUND_RUN_WAIT_POLL_S)
+        self._conflict_marker(
+            story_id,
+            {
+                "reason": (
+                    "the CI run of the old head did not end within "
+                    f"{CONFLICT_ROUND_RUN_WAIT_CAP_S} s; pushing the new head anyway"
+                )
+            },
+        )
 
     def _conflict_marker(self, story_id: str, data: dict[str, Any]) -> None:
         """A conflict-round phase marker note, same style as the pending note."""
@@ -10820,10 +11505,16 @@ class StoryRunner:
         )
 
     async def _conflict_coder_round(
-        self, story_id: str, project_root: str, wt: Path, prompt: str
+        self,
+        story_id: str,
+        project_root: str,
+        wt: Path,
+        prompt: str,
+        resolved: list[str] | None = None,
     ) -> None:
-        """One headless coder round in the merged worktree. Anything but a
-        clean finish raises WorkspaceError (the round parks)."""
+        """One headless coder round in the merged worktree (pod mode: in the
+        round's pod; `resolved` = paths already regenerated here). Anything but
+        a clean finish raises WorkspaceError (the round parks)."""
         with Session(self.engine) as db:
             story = db.get(Story, story_id)
             model = (story.model if story else None) or ""
@@ -10834,12 +11525,12 @@ class StoryRunner:
         limit_reset_tz = "UTC"
         oauth = False
         try:
-            resolved = self.registry.resolve(model)
-            oauth = resolved.provider.kind == "claude_code"
-            base_url = None if oauth else resolved.provider.base_url
-            api_key = self.registry.effective_key(resolved.provider)
-            small_fast = self._flash_model_for_provider(resolved)
-            limit_reset_tz = limit_reset_zone(resolved.provider)
+            info = self.registry.resolve(model)
+            oauth = info.provider.kind == "claude_code"
+            base_url = None if oauth else info.provider.base_url
+            api_key = self.registry.effective_key(info.provider)
+            small_fast = self._flash_model_for_provider(info)
+            limit_reset_tz = limit_reset_zone(info.provider)
         except UnknownModelError:
             pass
         config = headless_exec.HeadlessConfig(
@@ -10866,15 +11557,54 @@ class StoryRunner:
                 {**payload, "phase": "coder", "executor": StoryExecution.HEADLESS},
             )
 
-        async with self._model_slot(story_id):
-            outcome = await asyncio.to_thread(
-                headless_exec.run_code_stage,
-                story_id=story_id,
-                worktree=wt,
-                prompt=headless_exec.with_rules(prompt),
-                config=config,
-                on_event=on_stream,
-            )
+        pod_ex = self._conflict_executors.get(story_id)
+        if pod_ex is None:
+            if self._pod_mode():
+                self._hold_conflict_round(story_id, self._pod_reason(story_id))
+            async with self._model_slot(story_id):
+                outcome = await asyncio.to_thread(
+                    headless_exec.run_code_stage,
+                    story_id=story_id,
+                    worktree=wt,
+                    prompt=headless_exec.with_rules(prompt),
+                    config=config,
+                    on_event=on_stream,
+                )
+        else:
+            target = self._story_target(story_id)[0]
+            pod_ex.target_branch = target
+            merge_head = await asyncio.to_thread(workspaces.merge_head_sha, wt)
+            async with self._model_slot(story_id):
+                await asyncio.to_thread(
+                    pod_ex.drop_if_ended, pods.EXEC_MARGIN + config.timeout_seconds
+                )
+                await self._conflict_prepare(story_id, pod_ex)
+                try:
+                    outcome = await asyncio.to_thread(
+                        pod_ex.run_headless,
+                        headless_exec.with_rules(prompt),
+                        config,
+                        on_stream,
+                        workspace=wt,
+                        project_root=project_root,
+                        commit_message=_take_in_subject(story_id, target),
+                        on_artefacts=_artefact_note_writer(self, story_id),
+                        base_ref=_story_base_ref(self, story_id),
+                        merge_head=merge_head,
+                        resolved=resolved or [],
+                    )
+                except workspaces.ConflictMarkersRefused:
+                    return  # the local merge is still open: the caller parks it
+                except (pods.PodUnavailable, pods.FallbackCapFull) as e:
+                    self._hold_conflict_round(story_id, str(e))
+                except pods.PodRunLost as e:
+                    self._conflict_pod_lost(story_id, str(e))
+                except pods.PodWorkLost as e:
+                    raise workspaces.WorkspaceError(
+                        "coder work did not reach the story branch: " + ", ".join(e.paths)
+                    ) from None
+                finally:
+                    self._report_side_work(story_id, pod_ex, headless_exec.run_secrets(config))
         if (
             outcome.outcome == "transient"
             and outcome.transient_kind == "unrecognized_model"
@@ -10973,9 +11703,21 @@ class StoryRunner:
         landed_ids = await asyncio.to_thread(
             workspaces.landed_story_ids, project_root, old_base, story_id, pending_ids
         )
+        pod_ex = await self._conflict_pod(story_id) if self._pod_mode() else None
+        coder_since = utcnow() if pod_ex is not None else pending_at
+        head_from = await asyncio.to_thread(workspaces.worktree_head, wt)
         conflicted, paths = await asyncio.to_thread(
             workspaces.take_in_main, project_root, story_id
         )
+
+        async def note_take_in() -> None:
+            head_to = await asyncio.to_thread(workspaces.worktree_head, wt)
+            self._record_take_in(
+                story_id, "conflict-round-take-in", head_from, head_to, old_base, main_head
+            )
+
+        if not conflicted:
+            await note_take_in()
         files = list(paths) or pending_files
         mode = "coder" if conflicted else "clean merge"
 
@@ -11019,6 +11761,7 @@ class StoryRunner:
                             verify_timeout,
                             project_root,
                             story_id,
+                            allow_local=True,  # still on the server in every mode
                         )
                     if rc != 0:
                         park(
@@ -11040,7 +11783,13 @@ class StoryRunner:
                 title, rest, excerpts, target or "main", verify_command
             )
             if rest:
-                await self._conflict_coder_round(story_id, project_root, wt, prompt)
+                await self._conflict_coder_round(
+                    story_id,
+                    project_root,
+                    wt,
+                    prompt,
+                    **({"resolved": regen} if pod_ex is not None else {}),
+                )
             unresolved = await asyncio.to_thread(
                 workspaces.unmerged, project_root, story_id, paths
             )
@@ -11056,6 +11805,7 @@ class StoryRunner:
                 story_id,
                 _take_in_subject(story_id, target),
             )
+            await note_take_in()
             await self._push_round(story_id)
             if await asyncio.to_thread(workspaces.merge_in_progress, wt):
                 park("land failed: conflict resolution could not be committed")
@@ -11096,12 +11846,28 @@ class StoryRunner:
             )
             # the coder clock stops before any slot wait; the verify clock
             # starts inside the slot (see _pickup_conflict_rounds)
-            coder_s = int((utcnow() - pending_at).total_seconds()) if pending_at else 0
+            coder_s = int((utcnow() - coder_since).total_seconds()) if coder_since else 0
             self._conflict_marker(
                 story_id, {"conflict_round_coder_done": True, "coder_elapsed_s": coder_s}
             )
-            while True:
+            reused = None
+            if pod_ex is not None:
+                # a green verify of this command and tree is not run again
+                current = await self._worktree_tree(wt)
+                with Session(self.engine) as db:
+                    stored = _conflict_round_value(db, story_id, "conflict_round_verified")
+                if stored and current and (stored["command"], stored["tree"]) == (
+                    ran_command,
+                    current,
+                ):
+                    reused, output, attempts = stored, stored["output"], stored["attempts"]
+            while reused is None:
                 async with self._test_slot(story_id):
+                    if pod_ex is not None:
+                        await asyncio.to_thread(
+                            pod_ex.drop_if_ended, pods.EXEC_MARGIN + verify_timeout
+                        )
+                        await self._conflict_prepare(story_id, pod_ex)
                     self._conflict_marker(
                         story_id,
                         {
@@ -11110,14 +11876,19 @@ class StoryRunner:
                         },
                     )
                     attempts += 1
-                    rc, output = await asyncio.to_thread(
-                        _run_verify_command,
-                        wt,
-                        ran_command,
-                        verify_timeout,
-                        project_root,
-                        story_id,
-                    )
+                    try:
+                        rc, output = await asyncio.to_thread(
+                            _run_verify_command,
+                            wt,
+                            ran_command,
+                            verify_timeout,
+                            project_root,
+                            story_id,
+                            pod_ex,
+                            allow_local=pod_ex is None,
+                        )
+                    except pods.FallbackCapFull as e:
+                        self._hold_conflict_round(story_id, self._pod_wait_cause(e))
                 if rc != 124 or attempts > 1:
                     break
                 with session_scope(self.engine) as db:
@@ -11153,6 +11924,8 @@ class StoryRunner:
             self._store_verify_result(story_id, verify_result)
             park("land failed: conflict resolution verify red")
             return
+        if pod_ex is not None and verify_command:
+            self._conflict_marker(story_id, {"conflict_round_verified": verify_result})
 
         # AI review of the resolution delta; runs for every mode (a restart
         # after the merge commit re-runs the round as a clean merge)
@@ -11170,7 +11943,10 @@ class StoryRunner:
             verdict, reason = await self._conflict_delta_review(
                 story_id, title, story_model, story_diff, delta,
                 base=target or "main", files=files,
+                **({"worktree": wt} if pod_ex is not None else {}),
             )
+        except _ConflictRoundHeld:
+            raise
         except Exception as e:  # noqa: BLE001 - any failure parks, never lands
             park(f"land failed: conflict review unavailable: {redact_secrets(str(e))}")
             return
@@ -11178,6 +11954,7 @@ class StoryRunner:
             park(f"land failed: conflict review rejected: {reason or 'no verdict'}")
             return
 
+        await self._wait_for_old_run(story_id, project_root, pushed_sha)
         try:
             await asyncio.to_thread(workspaces.assert_first_parent, wt, start_head)
         except workspaces.HeadGuardError as e:
@@ -11275,6 +12052,7 @@ class StoryRunner:
         delta: str,
         base: str = "main",
         files: list[str] | None = None,
+        worktree: Path | None = None,
     ) -> tuple[str | None, str | None]:
         """One capped AI review of a conflict resolution: (verdict, reason).
         Raises when no model can be resolved or the call fails."""
@@ -11286,20 +12064,48 @@ class StoryRunner:
         system_prompt, user_prompt = _conflict_review_prompts(
             title, story_diff, delta, base, files
         )
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        pod_ex = self._conflict_executors.get(story_id)
+        cli_target = (
+            self._claude_code_target(model) if pod_ex is not None or self._pod_mode() else None
+        )
         parts: list[str] = []
         try:
-            async for event in self._stream(
-                model,
-                [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                story_id,
-                effort,
-                max_output_tokens=CONFLICT_REVIEW_MAX_OUTPUT_TOKENS,
-            ):
-                if isinstance(event, Delta):
-                    parts.append(event.text)
+            if cli_target is None:
+                async for event in self._stream(
+                    model,
+                    messages,
+                    story_id,
+                    effort,
+                    max_output_tokens=CONFLICT_REVIEW_MAX_OUTPUT_TOKENS,
+                ):
+                    if isinstance(event, Delta):
+                        parts.append(event.text)
+            else:
+                if pod_ex is None or worktree is None:
+                    self._hold_conflict_round(story_id, self._pod_reason(story_id))
+                timeout = float(settings.get("review_session_timeout_seconds") or 900)
+                async with self._model_slot(story_id):
+                    await asyncio.to_thread(pod_ex.drop_if_ended, pods.EXEC_MARGIN + timeout)
+                    await self._conflict_prepare(story_id, pod_ex)
+                    try:
+                        turn = await self._pod_cli_session(
+                            story_id, pod_ex, cli_target, messages, worktree,
+                            cli_tools="", max_turns=None, timeout=timeout, effort=effort,
+                            max_output_tokens=CONFLICT_REVIEW_MAX_OUTPUT_TOKENS,
+                        )
+                    except (pods.PodUnavailable, pods.FallbackCapFull) as e:
+                        self._hold_conflict_round(story_id, str(e))
+                    except pods.PodRunLost as e:
+                        self._conflict_pod_lost(story_id, str(e))
+                if turn.timed_out:
+                    raise GatewayError(
+                        f"[{cli_target[0].provider.id}] claude CLI timed out after {timeout:.0f}s"
+                    )
+                parts.append(turn.text)
         except OutputLimitError as e:
             raise OutputLimitError(
                 f"answer over the output limit ({CONFLICT_REVIEW_MAX_OUTPUT_TOKENS}, "
@@ -11473,10 +12279,11 @@ class StoryRunner:
             if resumed:
                 if resume_status == "merged":
                     wt = workspaces.worktree_path(project_root, story_id)
-                    record_move(
-                        workspaces._git(wt, "rev-parse", "HEAD^1").strip(),
-                        workspaces.worktree_head(wt),
-                        prior_base,
+                    head_from = workspaces._git(wt, "rev-parse", "HEAD^1").strip()
+                    head_to = workspaces.worktree_head(wt)
+                    record_move(head_from, head_to, prior_base)
+                    self._record_take_in(
+                        story_id, "resume-take-in", head_from, head_to, prior_base, resume_base
                     )
                 resume_note = {
                     "resume_pushed": pushed_sha,
@@ -11509,6 +12316,15 @@ class StoryRunner:
                 if realigned:
                     wt = workspaces.worktree_path(project_root, story_id)
                     record_move(old_head, workspaces.worktree_head(wt), prior_base)
+                    if realign_status == "merged":
+                        self._record_take_in(
+                            story_id,
+                            "realign-take-in",
+                            workspaces._git(wt, "rev-parse", "HEAD^1").strip(),
+                            workspaces.worktree_head(wt),
+                            prior_base,
+                            realign_base,
+                        )
                     resume_base = realign_base
                     resume_note = {
                         "resume_pushed": pushed_sha,
@@ -11660,7 +12476,51 @@ class StoryRunner:
             )
         refs_dir = self._refs_dir(story_id)
 
-        async def take_in_main_and_resolve() -> bool:
+        async def green_suite_stands() -> bool:
+            from .train import landing_tested
+
+            with Session(self.engine) as db:
+                project = db.get(Project, project_id) if project_id else None
+                if not landing_tested(project):
+                    return False
+                command, _ = resolve_verify_command(db, project_id, story_id)
+            if not await asyncio.to_thread(workspaces.behind_main, project_root, story_id):
+                return False
+            if await self._reusable_suite(story_id, workspace_path, command) is None:
+                return False
+            clean = await asyncio.to_thread(workspaces.merges_cleanly, project_root, story_id)
+            return clean is True
+
+        async def post_round_take_in() -> bool:
+            """Take the base in after a coder round; False: the story is parked."""
+            head_from = await asyncio.to_thread(workspaces.worktree_head, workspace_path)
+            old_base = _story_base_ref(self, story_id)
+            if not await take_in_main_and_resolve(keep_green=True):
+                self._note_exec_return(story_id, "take-in-main unresolved")
+                return False
+            # concluding commit: after a coder-RESOLVED conflict MERGE_HEAD is
+            # still set, so this is what finishes the merge; when git
+            # auto-merged cleanly it already committed and this is a no-op
+            # (empty status → commit() returns early)
+            await asyncio.to_thread(
+                workspaces.commit,
+                project_root,
+                story_id,
+                _take_in_subject(story_id, target),
+                base_ref=_story_base_ref(self, story_id),
+            )
+            head_to = await asyncio.to_thread(workspaces.worktree_head, workspace_path)
+            if head_to != head_from:
+                base_to = await asyncio.to_thread(
+                    workspaces.merge_base_with_target, project_root, story_id
+                )
+                self._record_take_in(
+                    story_id, "post-round-take-in", head_from, head_to, old_base, base_to
+                )
+            await self._push_round(story_id)
+            return True
+
+        async def take_in_main_and_resolve(*, keep_green: bool = False) -> bool:
             """Merge the project root's current HEAD into the story worktree.
 
             Returns True when the story may continue (merge clean, or
@@ -11672,10 +12532,24 @@ class StoryRunner:
             worse than a human looking at it. Any git-level failure raises
             WorkspaceError (the story fails; we never merge blind). Main
             advancing during the later verify-fix loop is NOT re-taken —
-            that small window is picked up by the next coder round."""
+            that small window is picked up by the next coder round.
+
+            With `keep_green` (the post-round calls) a behind branch is left
+            as it is when a green in-round suite covers its tree, the target
+            merges cleanly and the landing tests the merged result."""
             # push delivery: take in the remote's current default tip, not a
             # stale local HEAD
             await self._sync_push_root_async(proj_id, story_id, project_root)
+            if keep_green and await green_suite_stands():
+                bus.publish(
+                    "story_log",
+                    {
+                        "story_id": story_id,
+                        "text": "[coder] base moved without a conflict; take-in skipped, "
+                        "the green suite stands\n",
+                    },
+                )
+                return True
             tip_before = await asyncio.to_thread(workspaces.worktree_head, workspace_path)
             old_base = _story_base_ref(self, story_id)
             conflicted, paths = await asyncio.to_thread(
@@ -11892,6 +12766,15 @@ class StoryRunner:
                         # worktree
                         seg_prompt = f"{prompt}\n\n{seg_prompt}"
                         resume = None
+                    pod_only = str(settings_now.get("run_executor") or "") == "pod"
+                    if pod_only and not (use_pod and (resume is None or resume[2])):
+                        if not project_root:
+                            self._fail_infrastructure(
+                                story_id, "run_executor=pod needs a project root for the coder"
+                            )
+                            raise _HeadlessAborted()
+                        self._wait_for_pod(story_id)
+                        raise _HeadlessRequeued()
                     if resume is not None:
                         # the session lives where the first segment ran
                         if resume[2] and not use_pod:
@@ -11949,7 +12832,15 @@ class StoryRunner:
                                         else {}
                                     ),
                                 )
-                            except pods.PodUnavailable:
+                            except pods.FallbackCapFull as e:
+                                self._requeue_fallback_wait(
+                                    story_id, 0, note=getattr(e, "note", None)
+                                )
+                                raise _HeadlessRequeued() from None
+                            except pods.PodUnavailable as e:
+                                if pod_only:
+                                    self._wait_for_pod(story_id, str(e))
+                                    raise _HeadlessRequeued() from None
                                 if resume is not None:
                                     return (
                                         headless_exec.HeadlessOutcome(
@@ -12012,9 +12903,7 @@ class StoryRunner:
                         if graph_on:
                             code_graph.cleanup(story_id)
 
-            async def run_suite(pod_mode: bool) -> tuple[int, str, list[str], int]:
-                """The full verify command outside the session: the model
-                slot is already released, a test slot is held instead."""
+            def check_cancelled(pod_mode: bool) -> None:
                 pod_ex = self._executors.get(story_id)
                 if story_id not in self._running or (
                     pod_ex is not None
@@ -12022,7 +12911,17 @@ class StoryRunner:
                     and not self._still_this_run(story_id, pod_ex)
                 ):
                     raise _HeadlessAborted()
-                async with self._test_slot(story_id):
+
+            async def run_suite(
+                pod_mode: bool, unchanged_rerun: bool
+            ) -> tuple[int, str, list[str], int]:
+                """The full verify command outside the session: the model
+                slot is already released, a test slot is held instead."""
+                check_cancelled(pod_mode)
+                pod_ex = self._executors.get(story_id)
+                async with self._test_slot(
+                    story_id, executor=pod_ex if pod_mode else None
+                ):
                     self._set_watchdog_floor(story_id, verify_timeout)
                     try:
                         # hashed first: files the suite writes stay out of it
@@ -12035,9 +12934,10 @@ class StoryRunner:
                             project_root,
                             story_id,
                             pod_ex if pod_mode else None,
+                            allow_local=not self._pod_mode(),
                         )
                     except pods.FallbackCapFull as e:
-                        self._requeue_fallback_wait(story_id, 0, note=getattr(e, "note", None))
+                        self._requeue_verify_wait(story_id, e)
                         raise _HeadlessRequeued() from None
                     finally:
                         self._clear_watchdog_floor(story_id)
@@ -12059,9 +12959,25 @@ class StoryRunner:
                         "failed_tests_omitted": omitted,
                         "suite_tree": suite_tree,
                         "ran_at": as_utc_iso(utcnow()),
+                        **({"unchanged_rerun": True} if unchanged_rerun else {}),
                     },
                 )
                 return rc, output, ids, omitted
+
+            def test_result_prompt(
+                command: str, rc: int, output: str, ids: list[str], omitted: int,
+                closing: str,
+            ) -> str:
+                block = failed_tests_block(ids, omitted)
+                return (
+                    "=== TEST RESULT ===\n"
+                    + (f"{block}\n" if block else "")
+                    + f"Command: {command}\n"
+                    f"Exit code: {rc}\n"
+                    "Output (tail):\n"
+                    + output[-HEADLESS_TEST_RESULT_CAP:]
+                    + f"\n\n{closing}"
+                )
 
             async def tree_hash() -> str | None:
                 # not _suite_tree: that is None during a pending merge
@@ -12140,26 +13056,54 @@ class StoryRunner:
                         break
                     requests += 1
                     assert outcome.session_id and outcome.config_dir
+                    resume = (outcome.session_id, outcome.config_dir, in_pod)
+                    prior = await self._unchanged_suite(
+                        story_id, workspace_path, verify_command
+                    )
+                    # an unchanged red tree gets one more run: it may be a flaky test
+                    if prior is not None and (
+                        prior.get("passed") or prior.get("unchanged_rerun")
+                    ):
+                        check_cancelled(in_pod)
+                        bus.publish(
+                            "story_log",
+                            {
+                                "story_id": story_id,
+                                "text": (
+                                    "[coder:headless] tree unchanged since the suite "
+                                    f"of {prior['ran_at']}; not run again\n"
+                                ),
+                            },
+                        )
+                        resume_prompt = test_result_prompt(
+                            prior["command"],
+                            prior["exit_code"],
+                            prior["output"],
+                            prior["failed_tests"],
+                            prior["failed_tests_omitted"],
+                            f"Nothing changed since this run of {prior['ran_at']}, so "
+                            "it was not run again. End your turn without "
+                            f"{headless_exec.RUN_TESTS_MARKER} when the work is done.",
+                        )
+                        continue
                     # a restart during the suite finds the code finished
                     if not side_round:
                         self._pod_note(story_id, "coder_suite_wait", {"feedback": False})
-                    rc, suite_output, ids, omitted = await run_suite(in_pod)
+                    rc, suite_output, ids, omitted = await run_suite(
+                        in_pod, prior is not None
+                    )
                     if not side_round:
                         self._pod_note(story_id, "coder_suite_result", {"feedback": False})
-                    suite_output = headless_exec._redact(suite_output, secrets)
-                    block = failed_tests_block(ids, omitted)
-                    resume_prompt = (
-                        "=== TEST RESULT ===\n"
-                        + (f"{block}\n" if block else "")
-                        + f"Command: {verify_command}\n"
-                        f"Exit code: {rc}\n"
-                        "Output (tail):\n"
-                        + suite_output[-HEADLESS_TEST_RESULT_CAP:]
-                        + "\n\nContinue the story. End your turn with "
+                    resume_prompt = test_result_prompt(
+                        verify_command,
+                        rc,
+                        headless_exec._redact(suite_output, secrets),
+                        ids,
+                        omitted,
+                        "Continue the story. End your turn with "
                         f"{headless_exec.RUN_TESTS_MARKER} as the last line "
-                        "to run the suite again."
+                        "to run the suite again.",
                     )
-                    resume = (outcome.session_id, outcome.config_dir, in_pod)
             finally:
                 if kept_local_dir:
                     shutil.rmtree(kept_local_dir, ignore_errors=True)
@@ -12548,6 +13492,7 @@ class StoryRunner:
                     base_ref=_story_base_ref(self, story_id),
                 )
                 await self._push_round(story_id)
+                head_from = await asyncio.to_thread(workspaces.worktree_head, workspace_path)
                 if not await take_in_main_and_resolve():
                     self._note_exec_return(story_id, "take-in-main unresolved")
                     return
@@ -12567,6 +13512,7 @@ class StoryRunner:
                     "HEAD",
                 )
                 new_base = new_base.strip()
+                head_to = await asyncio.to_thread(workspaces.worktree_head, workspace_path)
                 with session_scope(self.engine) as db:
                     story = db.get(Story, story_id)
                     old_base = story.base_ref if story else None
@@ -12579,6 +13525,8 @@ class StoryRunner:
                         "note",
                         {
                             "phase": "pre-round-take-in",
+                            "head_from": head_from,
+                            "head_to": head_to,
                             "base_ref_from": old_base,
                             "base_ref_to": new_base,
                             "feedback": False,
@@ -12616,21 +13564,8 @@ class StoryRunner:
                 base_ref=_story_base_ref(self, story_id),
             )
             await self._push_round(story_id)
-            if not await take_in_main_and_resolve():
-                self._note_exec_return(story_id, "take-in-main unresolved")
+            if not await post_round_take_in():
                 return
-            # concluding commit: after a coder-RESOLVED conflict MERGE_HEAD is
-            # still set, so this is what finishes the merge; when git
-            # auto-merged cleanly it already committed and this is a no-op
-            # (empty status → commit() returns early)
-            await asyncio.to_thread(
-                workspaces.commit,
-                project_root,
-                story_id,
-                _take_in_subject(story_id, target),
-                base_ref=_story_base_ref(self, story_id),
-            )
-            await self._push_round(story_id)
             bus.publish(
                 "story_log", {"story_id": story_id, "text": "[coder] changes committed\n"}
             )
@@ -12685,18 +13620,8 @@ class StoryRunner:
                     base_ref=_story_base_ref(self, story_id),
                 )
                 await self._push_round(story_id)
-                if project_root:
-                    if not await take_in_main_and_resolve():
-                        self._note_exec_return(story_id, "take-in-main unresolved")
-                        return
-                    await asyncio.to_thread(
-                        workspaces.commit,
-                        project_root,
-                        story_id,
-                        _take_in_subject(story_id, target),
-                        base_ref=_story_base_ref(self, story_id),
-                    )
-                    await self._push_round(story_id)
+                if project_root and not await post_round_take_in():
+                    return
                 recount = await asyncio.to_thread(
                     workspaces.commits_since, project_root, story_id, code_reject_head
                 )
@@ -12899,7 +13824,10 @@ class StoryRunner:
         """Flag a clear drop in tests run against the newest green DONE story
         of the same project, with the same target branch (`main` when the
         story has none) and the same verify command. Advisory: never changes
-        `passed`. No baseline story = nothing flagged."""
+        `passed`. No baseline story = nothing flagged. A command with the
+        `--affected` flag runs a selection, so it is never compared."""
+        if re.search(r"""(?<![^\s'"])--affected(?![^\s'"=;&|()<>])""", command):
+            return None
         with Session(self.engine) as db:
             story = db.get(Story, story_id)
             if story is None:
@@ -13152,7 +14080,7 @@ class StoryRunner:
             command, timeout = resolve_verify_command(db, project_id, story_id)
         if not command:
             raise _TurnCapHit(reason)
-        async with self._test_slot(story_id):
+        async with self._test_slot(story_id, executor=self._executors.get(story_id)):
             self._set_watchdog_floor(story_id, timeout)
             try:
                 rc, output = await asyncio.to_thread(
@@ -13163,9 +14091,10 @@ class StoryRunner:
                     project_root,
                     story_id,
                     self._executors.get(story_id),
+                    allow_local=not self._pod_mode(),
                 )
             except pods.FallbackCapFull as e:
-                self._requeue_fallback_wait(story_id, 0, note=getattr(e, "note", None))
+                self._requeue_verify_wait(story_id, e)
                 raise _HeadlessRequeued() from None
             finally:
                 self._clear_watchdog_floor(story_id)
@@ -13277,6 +14206,29 @@ class StoryRunner:
             return None
         return prior
 
+    async def _unchanged_suite(
+        self, story_id: str, workspace_path: Path, command: str
+    ) -> dict[str, Any] | None:
+        """The stored in-round result, green or red, when it ran this command
+        on exactly the current tree, else None."""
+        with Session(self.engine) as db:
+            story = db.get(Story, story_id)
+            raw = story.verify_result if story is not None else None
+        try:
+            prior = json.loads(raw or "")
+        except ValueError:
+            return None
+        if not (
+            isinstance(prior, dict)
+            and prior.get("suite_tree")
+            and prior.get("ran_at")
+            and prior.get("command") == command
+        ):
+            return None
+        if prior["suite_tree"] != await self._suite_tree(workspace_path):
+            return None
+        return prior
+
     async def _verify_and_fix(
         self,
         story_id: str,
@@ -13323,9 +14275,10 @@ class StoryRunner:
                 raise
             except workspaces.WorkspaceError:
                 pass  # no git workspace (bare verify): nothing to commit
-            # a green in-round suite of this very tree stands in for the first run
+            # a green in-round suite of this very tree stands in for this run, in
+            # any attempt: the proof does not depend on the attempt number
             prior = None
-            if attempts == 1 and committed:
+            if committed:
                 prior = await self._reusable_suite(story_id, workspace_path, command)
             if prior is None:
                 # `_run_verify_command` stays sync (test_warm_verify.py pins its
@@ -13340,7 +14293,9 @@ class StoryRunner:
                 # pod), and no model slot: the story asks for one again only for
                 # a fix round, queueing behind everyone already waiting.
                 await self._wait_for_train_ci(story_id)
-                async with self._test_slot(story_id):
+                async with self._test_slot(
+                    story_id, executor=self._executors.get(story_id)
+                ):
                     self._set_watchdog_floor(story_id, timeout)
                     try:
                         rc, output = await asyncio.to_thread(
@@ -13351,9 +14306,10 @@ class StoryRunner:
                             project_root,
                             story_id,
                             self._executors.get(story_id),
+                            allow_local=not self._pod_mode(),
                         )
                     except pods.FallbackCapFull as e:
-                        self._requeue_fallback_wait(story_id, 0, note=getattr(e, "note", None))
+                        self._requeue_verify_wait(story_id, e)
                         raise _HeadlessRequeued() from None
                     finally:
                         self._clear_watchdog_floor(story_id)
@@ -13387,7 +14343,10 @@ class StoryRunner:
                 "tree": await self._worktree_tree(workspace_path),
             }
             if prior is not None:
-                result.update(reused=True, ran_at=prior["ran_at"])
+                base = await asyncio.to_thread(
+                    workspaces.merge_base_with_target, project_root, story_id
+                )
+                result.update(reused=True, ran_at=prior["ran_at"], base=base)
             if passed and counts:
                 baseline = await asyncio.to_thread(
                     self._verify_baseline_flag,
@@ -13404,7 +14363,11 @@ class StoryRunner:
                             db,
                             story_id,
                             "note",
-                            {"phase": "verify", "reason": baseline["flag"]},
+                            {
+                                "phase": "verify",
+                                "reason": baseline["flag"],
+                                "feedback": False,
+                            },
                         )
             totals = (counts or {}).get("totals") or {}
             count_text = (
@@ -13433,7 +14396,7 @@ class StoryRunner:
                         "exit_code": rc,
                         "counts": totals if counts else None,
                         "mismatch": mismatch,
-                        **({"reused": True} if prior is not None else {}),
+                        **({"reused": True, "base": base} if prior is not None else {}),
                     },
                 )
                 self._store_verify_result(story_id, result, db)
@@ -14033,6 +14996,28 @@ class StoryRunner:
             if not (flags.timed_out or flags.turn_cap):
                 # ---- phase B: evidence (test slot, no model slot) ------------
                 ledger.mutations_block, entries = review_evidence.parse_mutations(review_a)
+                resolve = functools.partial(
+                    review_evidence.resolve_entry_tests,
+                    worktree=worktree, command=test_command, frontend=frontend_active,
+                )
+                entries, ledger.test_paths = await asyncio.to_thread(resolve, entries)
+                wrong = [t for t in ledger.test_paths if t.new is None]
+                if wrong:
+                    # one turn to correct them while it still counts
+                    fix = await self._review_turn(
+                        story_id,
+                        [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt},
+                            {"role": "assistant", "content": review_a or "(no output)"},
+                            {"role": "user", "content": _test_path_prompt(wrong)},
+                        ],
+                        tools_on=True, phase="code_review_nudge", **turn,
+                    )
+                    _, fixed = review_evidence.parse_mutations(fix.text)
+                    if fixed and not (fix.timed_out or fix.turn_cap):
+                        review_a = "\n\n".join([review_a, fix.text])
+                        entries, ledger.test_paths = await asyncio.to_thread(resolve, fixed)
                 await self._review_evidence(
                     story_id, ledger, entries,
                     worktree=worktree, project_root=project_root,
@@ -14366,12 +15351,10 @@ class StoryRunner:
 
     @staticmethod
     def _review_local_forbidden(settings: dict) -> bool:
-        """In the cluster, with pod execution on (verify or pod), the review
-        never runs tests, mutations or graph builds on the server pod."""
-        return (
-            str(settings.get("run_executor") or "") in ("verify", "pod")
-            and bool(pods.backend_node())
-        )
+        """In pod mode, and in the cluster in verify mode, the review never
+        runs tests, mutations or graph builds on the server."""
+        mode = str(settings.get("run_executor") or "")
+        return mode == "pod" or (mode == "verify" and bool(pods.backend_node()))
 
     async def _ensure_review_pod(self, story_id: str, settings: dict) -> None:
         """The review's worker pod, placed like the spec phase's: built lazily,
@@ -14402,8 +15385,9 @@ class StoryRunner:
     def _review_pod_unavailable(
         self, story_id: str, executor: pods.PodExecutor | None, cause: str
     ) -> None:
-        """PodUnavailable in pod mode: requeue the story once (raises
-        _HeadlessRequeued); the second time raise _ReviewPodGone so the review
+        """No worker pod for the review. In pod mode the story waits in
+        ai_review, without a cap (raises _HeadlessRequeued). In verify mode it
+        is requeued once; the second time raise _ReviewPodGone so the review
         ends `incomplete`. Never runs anything locally."""
         if executor is None:
             gone = story_id not in self._running
@@ -14411,6 +15395,14 @@ class StoryRunner:
             gone = not self._still_this_run(story_id, executor)
         if gone:
             raise _HeadlessAborted()  # cancel took the story over
+        if self._pod_mode():
+            with session_scope(self.engine) as db:
+                story = db.get(Story, story_id)
+                if story is None or story.status != StoryStatus.AI_REVIEW:
+                    raise _HeadlessAborted()
+            reason = self._pod_reason(story_id)
+            self._wait_for_pod(story_id, reason if executor is None else f"{cause} ({reason})")
+            raise _HeadlessRequeued()
         attempt = self._status_flag_count(story_id, "review_pod_requeue") + 1
         if attempt > REVIEW_POD_REQUEUE_CAP:
             raise _ReviewPodGone()
@@ -14487,42 +15479,11 @@ class StoryRunner:
         max_turns = cap if tools_on else None
         await self._ensure_review_pod(story_id, settings)
         self._flush_phase(story_id)
-        pod_ex = self._executors.get(story_id)
-        in_pod = (
-            str(settings.get("run_executor") or "") == "pod"
-            and pod_ex is not None
-            and pod_ex.mode == "pod"
-        )
-        if in_pod:
-            graph_on = bool(cli_tools) and self._code_graph_project(story_id)[1]
-            argv, env, prompt = cc.build_cli_session(
-                resolved, key, messages, cli_tools=cli_tools, max_turns=max_turns,
-                effort=effort,
-                mcp_config=code_graph.pod_mcp_config_json(pods.REPO_DIR) if graph_on else None,
+        if str(settings.get("run_executor") or "") == "pod":
+            return await self._review_pod_session(
+                story_id, target, messages, worktree, cli_tools=cli_tools,
+                max_turns=max_turns, timeout=timeout, effort=effort,
             )
-            self._set_watchdog_floor(story_id, timeout + pods.EXEC_MARGIN + 300.0)
-            try:
-                rc, out, err = await asyncio.to_thread(
-                    pod_ex.run_cli_session, argv, env, prompt, timeout, worktree
-                )
-            except pods.PodUnavailable:
-                self._review_pod_unavailable(story_id, pod_ex, "the session could not start")
-            except pods.PodRunLost as e:
-                if self._requeue_pod_lost(story_id, str(e), pod_ex):
-                    raise _HeadlessRequeued() from None
-                if self._still_this_run(story_id, pod_ex):
-                    self._fail_infrastructure(story_id, f"worker pod lost mid-run: {e}")
-                raise _HeadlessAborted() from None
-            finally:
-                self._clear_watchdog_floor(story_id)
-            if rc == 124:
-                return _ReviewTurn(timed_out=True)
-            text, usage = cc.parse_cli_result(
-                resolved.provider.id, key, rc, out, err, allow_turn_cap=True,
-                model=resolved.canonical,
-            )
-            bus.publish("story_log", {"story_id": story_id, "text": text})
-            return _ReviewTurn(text=text, turn_cap=usage.turn_cap)
         tag = f"{story_id}-{phase}"
         try:
             mcp_config = (
@@ -14541,6 +15502,61 @@ class StoryRunner:
             code_graph.cleanup(tag)
         bus.publish("story_log", {"story_id": story_id, "text": text})
         return _ReviewTurn(text=text, turn_cap=usage.turn_cap)
+
+    async def _pod_cli_session(
+        self, story_id, pod_ex, target, messages, worktree, *,
+        cli_tools, max_turns, timeout, effort, max_output_tokens=None,
+    ) -> _ReviewTurn:
+        """One `claude -p` review session in a worker pod. The pod exceptions
+        are the caller's to handle."""
+        from .providers import claude_code as cc
+
+        resolved, key = target
+        graph_on = bool(cli_tools) and self._code_graph_project(story_id)[1]
+        argv, env, prompt = cc.build_cli_session(
+            resolved, key, messages, cli_tools=cli_tools, max_turns=max_turns,
+            effort=effort, max_output_tokens=max_output_tokens,
+            mcp_config=code_graph.pod_mcp_config_json(pods.REPO_DIR) if graph_on else None,
+        )
+        self._set_watchdog_floor(story_id, timeout + pods.EXEC_MARGIN + 300.0)
+        try:
+            rc, out, err = await asyncio.to_thread(
+                pod_ex.run_cli_session, argv, env, prompt, timeout, worktree
+            )
+        finally:
+            self._clear_watchdog_floor(story_id)
+        if rc == 124:
+            return _ReviewTurn(timed_out=True)
+        text, usage = cc.parse_cli_result(
+            resolved.provider.id, key, rc, out, err, allow_turn_cap=True,
+            model=resolved.canonical, max_output_tokens=max_output_tokens,
+        )
+        bus.publish("story_log", {"story_id": story_id, "text": text})
+        return _ReviewTurn(text=text, turn_cap=usage.turn_cap)
+
+    async def _review_pod_session(
+        self, story_id, target, messages, worktree, *, cli_tools, max_turns, timeout, effort
+    ) -> _ReviewTurn:
+        """`_pod_cli_session` in the run's pod, for a spec or code review."""
+        pod_ex = self._executors.get(story_id)
+        if pod_ex is None or pod_ex.mode != "pod":
+            self._review_pod_unavailable(story_id, pod_ex, "no worker pod executor")
+        try:
+            return await self._pod_cli_session(
+                story_id, pod_ex, target, messages, worktree, cli_tools=cli_tools,
+                max_turns=max_turns, timeout=timeout, effort=effort,
+            )
+        except pods.PodUnavailable:
+            self._review_pod_unavailable(story_id, pod_ex, "the session could not start")
+        except pods.FallbackCapFull as e:
+            self._requeue_fallback_wait(story_id, 0, note=getattr(e, "note", None))
+            raise _HeadlessRequeued() from None
+        except pods.PodRunLost as e:
+            if self._requeue_pod_lost(story_id, str(e), pod_ex):
+                raise _HeadlessRequeued() from None
+            if self._still_this_run(story_id, pod_ex):
+                self._fail_infrastructure(story_id, f"worker pod lost mid-run: {e}")
+            raise _HeadlessAborted() from None
 
     async def _review_agent_turn(
         self, story_id, model, messages, worktree, settings, *,
@@ -14715,7 +15731,7 @@ class StoryRunner:
             review_evidence.short_review_run,
             test_command, ledger.changed_tests, [m for m, _ in valid], worktree, frontend,
         )
-        async with self._test_slot(story_id, short=short):
+        async with self._test_slot(story_id, short=short, executor=executor):
             # a frontend baseline may follow the backend one, each up to `budget`,
             # and a timed-out backend one is followed by the named files
             baselines = (
@@ -15038,17 +16054,6 @@ class StoryRunner:
                 rc, out = run_mutation(mutation, data, command, per_mutation)
                 # the memory watcher killed a runaway process: the mutant counts as killed
                 capped = bool(executor is not None and getattr(executor, "memcap_hit", False))
-                if rc == 4 and not front and not capped:
-                    # a test path that does not exist: resolve it and run once more
-                    paths = review_evidence.resolve_test_paths(
-                        tests or ledger.changed_tests, worktree
-                    )
-                    if paths:
-                        command = review_evidence.scope_command(test_command, paths)
-                        rc, out = run_mutation(mutation, data, command, per_mutation)
-                        capped = bool(
-                            executor is not None and getattr(executor, "memcap_hit", False)
-                        )
                 ledger.mutations.append(
                     review_evidence.MutationRun(
                         mutation,
@@ -15164,6 +16169,7 @@ class StoryRunner:
                 verdict = reason = None
 
         review_effort: str | None = None
+        cli_target = None
         if model is not None:
             # the reviewer has its own model and effort settings; empty = the
             # story's model / no flag
@@ -15177,23 +16183,30 @@ class StoryRunner:
                 "story_log",
                 {"story_id": story_id, "text": f"[ai-review] using model {model}\n"},
             )
-            self._record_phase(story_id, "ai_review", model, review_effort)
+            # a CLI model in pod mode reviews in the run's pod, and records the
+            # phase only once the gate passed
+            if self._pod_mode():
+                cli_target = self._claude_code_target(model)
+            if cli_target is None:
+                self._record_phase(story_id, "ai_review", model, review_effort)
 
         if model is not None:
-            parts: list[str] = []
-            async for event in self._stream(
-                model,
-                [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                story_id,
-                review_effort,
-            ):
-                if isinstance(event, Delta):
-                    parts.append(event.text)
-
-            review = "".join(parts)
+            messages = [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ]
+            if cli_target is not None:
+                review = await self._pod_ai_review(
+                    story_id, cli_target, messages, model, review_effort
+                )
+                if review is None:
+                    return
+            else:
+                parts: list[str] = []
+                async for event in self._stream(model, messages, story_id, review_effort):
+                    if isinstance(event, Delta):
+                        parts.append(event.text)
+                review = "".join(parts)
             verdict, reason = parse_verdict(review)
             # per-AC coverage: an explicitly uncovered criterion overrides
             # even an approving verdict. A reply with no coverage block at
@@ -15358,6 +16371,35 @@ class StoryRunner:
             reason=reason,
             spec_review=True,
         )
+
+    async def _pod_ai_review(
+        self, story_id, target, messages, model, effort
+    ) -> str | None:
+        """The spec review of a CLI model in pod mode: one session without
+        tools in the run's pod, on the project root. None = the story failed."""
+        settings = load_settings(self.engine)
+        with session_scope(self.engine) as db:
+            story = db.get(Story, story_id)
+            project_id = story.project_id if story is not None else None
+        root = self._project_roots(project_id)[0] or settings.get("project_root")
+        if not root:  # waiting cannot fix this
+            self._fail_infrastructure(
+                story_id, "run_executor=pod needs a project root for the AI review"
+            )
+            return None
+        timeout = float(settings.get("review_session_timeout_seconds") or 900)
+        async with self._model_slot(story_id):
+            await self._ensure_review_pod(story_id, settings)
+            self._record_phase(story_id, "ai_review", model, effort)
+            turn = await self._review_pod_session(
+                story_id, target, messages, Path(root), cli_tools="",
+                max_turns=None, timeout=timeout, effort=effort,
+            )
+        if turn.timed_out:  # an empty review would count as approved
+            raise GatewayError(
+                f"[{target[0].provider.id}] claude CLI timed out after {timeout:.0f}s"
+            )
+        return turn.text
 
     def _story_kind(self, story_id: str) -> str:
         with session_scope(self.engine) as db:

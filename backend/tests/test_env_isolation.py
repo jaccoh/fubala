@@ -1,13 +1,18 @@
 """The suite must not depend on the host's git identity (a worker pod has none)."""
 
+import asyncio
 import os
 import subprocess
 
-from sqlmodel import Session, select
+import pytest
+from sqlmodel import Session, create_engine, select
 from test_land_conflict_round import Env
 
-from app import procs, review_evidence, runner, workspaces
+from app import headless, procs, review_evidence, runner, workspaces
+from app.db import init_db
 from app.models import Project
+from app.providers import claude_code
+from app.registry import ProviderRegistry
 
 
 def _git(cwd, *args):
@@ -64,8 +69,8 @@ def test_verify_env_has_no_git_identity(tmp_path, monkeypatch):
         return 0, ""
 
     monkeypatch.setattr(procs.LocalExecutor, "run", fake_run)
-    runner._run_verify_command(tmp_path, "true", 5, project_root=root)
-    runner._run_verify_command(tmp_path, "true", 5, project_root=None)
+    runner._run_verify_command(tmp_path, "true", 5, project_root=root, allow_local=True)
+    runner._run_verify_command(tmp_path, "true", 5, project_root=None, allow_local=True)
 
     assert len(seen) == 2
     for env in (*seen, workspaces.scrub_child_env({**os.environ})):
@@ -98,7 +103,7 @@ def test_verify_child_has_no_server_env(tmp_path, monkeypatch):
     work = tmp_path / "work"
     work.mkdir()
 
-    rc, output = runner._run_verify_command(work, f"env > '{out}'", 30)
+    rc, output = runner._run_verify_command(work, f"env > '{out}'", 30, allow_local=True)
 
     assert rc == 0, output
     assert not _child_env_names(out) & SENTINELS.keys()
@@ -159,3 +164,77 @@ def test_ssh_agent_names_pass_only_with_git():
 
     assert workspaces.scrub_child_env(ambient, git=True) == agent
     assert workspaces.scrub_child_env(ambient) == {}
+
+
+# the in-process CLI children: coder, spec and review against a stub `claude`
+
+SERVER_ONLY = {**SENTINELS, "FUBALA_SESSION_COOKIE": "sentinel-session-cookie"}
+
+
+def _stub_claude(tmp_path, monkeypatch):
+    """A `claude` on PATH that dumps its environment to the returned file."""
+    out = tmp_path / "cli-env.txt"
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    script = bindir / "claude"
+    result = (
+        '{"type":"result","subtype":"success","is_error":false,'
+        '"result":"done","num_turns":1,"usage":{}}'
+    )
+    script.write_text(f"#!/bin/sh\nenv > '{out}'\necho '{result}'\n")
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
+    for key, value in SERVER_ONLY.items():
+        monkeypatch.setenv(key, value)
+    return out
+
+
+def _assert_no_server_env(out):
+    assert not _child_env_names(out) & SERVER_ONLY.keys()
+    dump = out.read_text()
+    assert [v for v in SERVER_ONLY.values() if v in dump] == []
+
+
+def test_coder_cli_child_has_no_server_env(tmp_path, monkeypatch):
+    out = _stub_claude(tmp_path, monkeypatch)
+    work = tmp_path / "work"
+    work.mkdir()
+
+    headless.run_code_stage(
+        story_id="envcoder",
+        worktree=work,
+        prompt="do it",
+        config=headless.HeadlessConfig(
+            base_url="https://api.example.com/anthropic",
+            api_key="the-providers-own-key",
+            model="zai/glm",
+            max_turns=2,
+            timeout_seconds=30.0,
+        ),
+    )
+
+    _assert_no_server_env(out)
+
+
+@pytest.mark.parametrize(
+    "cli_tools", [claude_code.READ_ONLY_CLI_TOOLS, ""], ids=["spec", "review"]
+)
+def test_spec_and_review_cli_children_have_no_server_env(tmp_path, monkeypatch, cli_tools):
+    out = _stub_claude(tmp_path, monkeypatch)
+    engine = create_engine(f"sqlite:///{tmp_path / 'p.db'}")
+    init_db(engine)
+    registry = ProviderRegistry(engine)
+    registry.seed_if_empty()
+
+    asyncio.run(
+        claude_code.run_cli_agent(
+            registry.resolve("claude-max/claude-sonnet-5-5"),
+            "sk-ant-oat01-the-providers-own-token",
+            [{"role": "user", "content": "hello"}],
+            cwd=str(tmp_path),
+            cli_tools=cli_tools,
+            timeout=30.0,
+        )
+    )
+
+    _assert_no_server_env(out)

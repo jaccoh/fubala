@@ -20,6 +20,7 @@ import sys
 from datetime import timedelta
 
 import pytest
+from headless_helpers import WAIT_LIMIT_S
 from sqlalchemy.exc import OperationalError
 
 from app.events import bus
@@ -64,7 +65,7 @@ async def _drain_until_status(
         bus.unsubscribe(queue)
 
 
-def wait_for_status(client, story_id: str, want: str, timeout: float = 30.0) -> dict:
+def _wait_for_pickup(client, story_id: str, want: str, timeout: float = WAIT_LIMIT_S) -> dict:
     """Event-based status wait. Subscribes on the app's own event loop through
     the TestClient portal and blocks until the transition frame arrives — no
     polling loop, no sleeps."""
@@ -115,7 +116,7 @@ def test_loop_survives_locked_database(client, monkeypatch):
 
     # only a live scheduler loop moves queued -> in_progress: this fails
     # against the unfixed _loop (the task is dead, no frame ever comes)
-    wait_for_status(client, story["id"], "in_progress")
+    _wait_for_pickup(client, story["id"], "in_progress")
     assert fired["locked"], "the locked error never reached the loop top"
 
     runner = client.app.state.story_runner
@@ -146,7 +147,7 @@ def test_loop_survives_arbitrary_tick_error(client, monkeypatch):
 
     story = create_story(client)
     assert client.post(f"/api/v1/stories/{story['id']}/queue").status_code == 200
-    wait_for_status(client, story["id"], "in_progress")
+    _wait_for_pickup(client, story["id"], "in_progress")
     assert not boom["armed"], "the exploding tick never ran"
 
     runner = client.app.state.story_runner

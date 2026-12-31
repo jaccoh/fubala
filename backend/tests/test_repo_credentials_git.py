@@ -149,7 +149,7 @@ def test_credentials_never_reach_scrubbed_or_verify_env(tmp_path, monkeypatch):
         return 0, ""
 
     monkeypatch.setattr(procs.LocalExecutor, "run", fake_run)
-    runner._run_verify_command(tmp_path, "true", 5, project_root=root)
+    runner._run_verify_command(tmp_path, "true", 5, project_root=root, allow_local=True)
     for env in (scrubbed, seen["env"]):
         assert not any(k in env for k in banned)
         assert all(TOKEN not in v for v in env.values())

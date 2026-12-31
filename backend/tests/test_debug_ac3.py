@@ -10,9 +10,9 @@ from headless_helpers import (
     _takein_story_to_review_gate,
     cli_prompts,
     use_script_fake,
+    wait_for_status,
 )
 from test_execution import (
-    _takein_wait_terminal,
     init_repo,
 )
 
@@ -74,7 +74,7 @@ def test_code_review_override_requeues_and_recovers(tmp_path, monkeypatch, legac
             json={"reason": "needs more logging and a docstring"},
         )
 
-        final = _takein_wait_terminal(client, sid, timeout=60)
+        final = wait_for_status(client, sid, ("human_review", "failed", "done"))
         assert final["status"] == "human_review", final.get("error")
         detail = client.get(f"/api/v1/stories/{sid}").json()
         after = detail["events"][pre_events:]

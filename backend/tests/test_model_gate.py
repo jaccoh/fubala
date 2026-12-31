@@ -8,24 +8,17 @@ changes, and MCP's story_action only forwards a non-empty model.
 
 import asyncio
 import json
-import time
 
 import pytest
-from headless_helpers import TakeInGW, cli_calls, use_script_fake
+from headless_helpers import (
+    TakeInGW,
+    cli_calls,
+    use_script_fake,
+    wait_for_status,
+)
 
 from app import mcp_tools as mcp
 from app.models import Story
-
-
-def _wait_for_status(client, story_id: str, want: tuple[str, ...], timeout: float = 30.0):
-    deadline = time.time() + timeout
-    current = client.get(f"/api/v1/stories/{story_id}").json()
-    while time.time() < deadline:
-        current = client.get(f"/api/v1/stories/{story_id}").json()
-        if current["status"] in want:
-            return current
-        time.sleep(0.05)
-    return current
 
 
 def _events(story: dict, kind: str) -> list[dict]:
@@ -64,7 +57,7 @@ def test_spec_gate_patch_model_runs_coder_on_it(tmp_path, monkeypatch):
             "/api/v1/stories", json={"title": "feature X", "execution": "headless"}
         ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
-        current = _wait_for_status(client, story["id"], ("human_review", "failed"))
+        current = wait_for_status(client, story["id"], ("human_review", "failed"))
         assert current["status"] == "human_review", current.get("error")
 
         assert current["model"] == "echo/dev"
@@ -86,7 +79,7 @@ def test_spec_gate_patch_model_runs_coder_on_it(tmp_path, monkeypatch):
 
         # approving runs the coder on the switched model
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
-        _wait_for_status(client, story["id"], ("human_review", "failed", "done"))
+        wait_for_status(client, story["id"], ("human_review", "failed", "done"))
         rows = cli_calls(log, "code")
         assert rows, "the fake CLI never ran a code round"
         assert all(r["model"] == "alt" for r in rows), rows
@@ -120,11 +113,11 @@ def test_code_gate_patch_model_is_409(tmp_path, monkeypatch):
             "/api/v1/stories", json={"title": "feature X", "execution": "headless"}
         ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
-        current = _wait_for_status(client, story["id"], ("human_review", "failed"))
+        current = wait_for_status(client, story["id"], ("human_review", "failed"))
         assert current["status"] == "human_review", current.get("error")
 
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
-        current = _wait_for_status(client, story["id"], ("human_review", "failed"))
+        current = wait_for_status(client, story["id"], ("human_review", "failed"))
         assert current["status"] == "human_review" and current["base_ref"], current
 
         first = cli_calls(log, "code")
@@ -165,7 +158,7 @@ def test_spec_gate_approve_with_model_runs_coder_on_it(tmp_path, monkeypatch):
             "/api/v1/stories", json={"title": "feature X", "execution": "headless"}
         ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
-        current = _wait_for_status(client, story["id"], ("human_review", "failed"))
+        current = wait_for_status(client, story["id"], ("human_review", "failed"))
         assert current["status"] == "human_review", current.get("error")
 
         assert current["model"] == "echo/dev"
@@ -186,7 +179,7 @@ def test_spec_gate_approve_with_model_runs_coder_on_it(tmp_path, monkeypatch):
             n.get("model_switch") and n.get("to") == "echo/alt" for n in notes
         ), notes
 
-        _wait_for_status(client, story["id"], ("human_review", "failed", "done"))
+        wait_for_status(client, story["id"], ("human_review", "failed", "done"))
         rows = cli_calls(log, "code")
         assert rows, "the fake CLI never ran a code round"
         assert all(r["model"] == "alt" for r in rows), rows
@@ -221,11 +214,11 @@ def test_code_gate_approve_with_model_is_409(tmp_path, monkeypatch):
             "/api/v1/stories", json={"title": "feature X", "execution": "headless"}
         ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
-        current = _wait_for_status(client, story["id"], ("human_review", "failed"))
+        current = wait_for_status(client, story["id"], ("human_review", "failed"))
         assert current["status"] == "human_review", current.get("error")
 
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
-        current = _wait_for_status(client, story["id"], ("human_review", "failed"))
+        current = wait_for_status(client, story["id"], ("human_review", "failed"))
         assert current["status"] == "human_review" and current["base_ref"], current
 
         first = cli_calls(log, "code")
@@ -305,7 +298,7 @@ def test_spec_gate_patch_other_fields_stay_locked(tmp_path, monkeypatch):
         )
         story = client.post("/api/v1/stories", json={"title": "feature X"}).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
-        current = _wait_for_status(client, story["id"], ("human_review", "failed"))
+        current = wait_for_status(client, story["id"], ("human_review", "failed"))
         assert current["status"] == "human_review", current.get("error")
         # the default model is stamped on the story
         assert current["model"] == "echo/dev"
@@ -457,7 +450,7 @@ def test_mcp_approve_with_model_end_to_end(tmp_path, monkeypatch):
             "/api/v1/stories", json={"title": "feature X", "execution": "headless"}
         ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
-        current = _wait_for_status(client, story["id"], ("human_review", "failed"))
+        current = wait_for_status(client, story["id"], ("human_review", "failed"))
         assert current["status"] == "human_review", current.get("error")
 
         assert current["model"] == "echo/dev"
@@ -474,7 +467,7 @@ def test_mcp_approve_with_model_end_to_end(tmp_path, monkeypatch):
         notes = _events(body, "note")
         assert any(n.get("model_switch") for n in notes), notes
 
-        _wait_for_status(client, story["id"], ("human_review", "failed", "done"))
+        wait_for_status(client, story["id"], ("human_review", "failed", "done"))
         rows = cli_calls(log, "code")
         assert rows, "the fake CLI never ran a code round"
         assert all(r["model"] == "alt" for r in rows), rows

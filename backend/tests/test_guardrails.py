@@ -2,6 +2,7 @@
 
 
 import pytest
+from headless_helpers import wait_for_status
 
 from app.guardrails import path_denied, redact_secrets
 
@@ -62,14 +63,6 @@ def test_spec_tools_can_be_disabled(client, monkeypatch, tmp_path):
         story = c.post("/api/v1/stories", json={"title": "t"}).json()
         c.post(f"/api/v1/stories/{story['id']}/queue")
 
-        import time
-
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            if c.get(f"/api/v1/stories/{story['id']}").json()["status"] in (
-                "human_review", "failed", "done"
-            ):
-                break
-            time.sleep(0.05)
+        wait_for_status(c, story["id"], ("human_review", "failed", "done"))
         # the spec call was made with NO tools offered
         assert gateway.calls[0]["tools"] is None

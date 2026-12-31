@@ -49,29 +49,35 @@ Run the second instance on a different port than the first if both are on one ma
 
 ## 2. Auth bootstrap
 
-`api_auth_enabled` (`settings_store.py:98`, default `False`) turns the token wall on for
-`/api/v1/*` and `/mcp` (`main.py:116`). Loopback clients and a valid session cookie still pass
-(`auth.py:105-112`), so bootstrap from the local machine:
+A new instance starts with `api_auth_enabled` on and `run_executor` `pod`. The token wall
+covers `/api/v1/*` and `/mcp` for every address, localhost included; MCP on localhost needs a
+token too.
 
-1. Generate the token: Settings in the UI, or `POST /api/v1/auth/token` (`routers/auth.py:41`).
-   The full token is returned exactly once. Store it in a password manager; do not print it into
-   logs or commit it. `GET /api/v1/auth/token` returns only the last 4 characters.
-2. Turn auth on: `PATCH /api/v1/settings` with `{"api_auth_enabled": true}`
-   (`routers/settings.py:282`), or the Settings page.
-3. Rotating (`POST /auth/token` again) invalidates every Bearer client, MCP included, until
-   their config is updated. `DELETE /auth/token` clears it.
+1. Export `FUBALA_OWNER_BOOTSTRAP` (a secret of your own) and start the instance.
+2. `POST /api/v1/auth/bootstrap` with `{"label": "owner", "secret": "<secret>"}` returns the
+   first human token, once. Store it in a password manager; do not print it into logs or
+   commit it.
+3. Sign in on the board with the human token.
+4. Generate the API token: Settings in the UI, or `POST /api/v1/auth/token`. The full token is
+   returned exactly once. `GET /api/v1/auth/token` returns only the last 4 characters.
+5. Rotating (`POST /auth/token` again) invalidates every Bearer client of the API token, MCP
+   included, until their config is updated. `DELETE /auth/token` clears it.
 
-If the instance binds a non-loopback host, enable auth before exposing the port.
+Without a cluster, set `run_executor` to `in_process`, or runs wait.
+
+Locked out: set a new `FUBALA_OWNER_BOOTSTRAP`, restart, and repeat from step 2.
+
+If the instance binds a non-loopback host, keep auth on.
 `/api/v1/health` and `/api/v1/health/live` stay open (`main.py:106`).
 
 ## 3. Execution without Kubernetes
 
-Defaults already work without a cluster. Settings (stored in the DB, change via the UI or
+A new instance starts in `pod` mode: set `run_executor` to `in_process`. Settings (stored in the DB, change via the UI or
 `PATCH /api/v1/settings`):
 
 | Setting | Default | Meaning | Source |
 |---|---|---|---|
-| `run_executor` | `in_process` | `in_process` runs everything in the backend process; `verify` / `pod` use per-run worker pods | `settings_store.py:109` |
+| `run_executor` | `in_process` | `in_process` runs everything in the backend process, AI-written code with the server user's rights; `verify` runs verify in worker pods (the coder stays in the backend); `pod` runs spec, coder, verify and review in worker pods and waits when there is none | `settings_store.py:109` |
 | `worker_image` | empty | image tag for pods; empty = no pods; the coordinator moves it via the settings API after a green `worker-image.yaml` run, `latest` is never followed, `/health` warns when it is older than the newest published tag | `settings_store.py:111` |
 | `worker_fallback_parallel` | `2` | most coder runs on the backend's own node at once; `0` is only accepted with `run_executor=pod` (400 otherwise) | `settings_store.py:114`, `routers/settings.py:323-328` |
 | `self_update_enabled` | `False` | laptop self-update; leave off for a server install | `settings_store.py:78` |
@@ -90,7 +96,8 @@ the current model round may finish before stop.
 
 Needs: a Kubernetes cluster, a namespaced ServiceAccount whose Role covers `pods`, `pods/exec`
 and `pods/log` (see `CLAUDE.md`), and a worker image registry that the cluster nodes can pull from
-on that network. Without the SA token the backend runs everything in-process. Env, read at
+on that network. Without the SA token, `in_process` and `verify` run everything in-process; `pod` mode does not
+fall back: its runs wait until a pod can be had. Env, read at
 call time:
 
 | Variable | Default | Purpose | Source |

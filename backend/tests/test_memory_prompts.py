@@ -11,9 +11,9 @@ from conftest import MINIMAL_SPEC
 from fastapi.testclient import TestClient
 from headless_helpers import (
     TakeInGW,
-    _takein_wait_status,
     cli_prompts,
     use_script_fake,
+    wait_for_status,
 )
 from sqlalchemy import insert, inspect, select
 from sqlmodel import Session
@@ -118,11 +118,11 @@ def _run(client, pid, *, approve=True) -> str:
     )
     sid = res.json()["id"]
     client.post(f"/api/v1/stories/{sid}/queue")
-    cur = _takein_wait_status(client, sid, ("human_review", "failed"))
+    cur = wait_for_status(client, sid, ("human_review", "failed"))
     assert cur["status"] == "human_review", cur.get("error")
     if approve:
         client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
-        cur = _takein_wait_status(client, sid, ("human_review", "failed", "done"), 60)
+        cur = wait_for_status(client, sid, ("human_review", "failed", "done"))
         assert cur["status"] == "human_review", cur.get("error")
     return sid
 

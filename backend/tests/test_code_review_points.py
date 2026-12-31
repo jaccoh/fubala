@@ -19,9 +19,9 @@ from headless_helpers import (
     _takein_story_to_review_gate,
     cli_prompts,
     use_script_fake,
+    wait_for_status,
 )
 from test_execution import (
-    _takein_wait_terminal,
     init_repo,
 )
 
@@ -108,7 +108,7 @@ def _run_to_gate_and_reject(client, sid, reason):
     pre_events = len(client.get(f"/api/v1/stories/{sid}").json()["events"])
     rejected = client.post(f"/api/v1/stories/{sid}/reject", json={"reason": reason})
     assert rejected.status_code == 200, rejected.text
-    final = _takein_wait_terminal(client, sid, timeout=60)
+    final = wait_for_status(client, sid, ("human_review", "failed", "done"))
     assert final["status"] == "human_review", final.get("error")
     detail = client.get(f"/api/v1/stories/{sid}").json()
     return detail, detail["events"][pre_events:]

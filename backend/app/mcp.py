@@ -13,8 +13,8 @@ that can only launch a command. It holds no tools: `tools/list` and
 Environment:
     FUBALA_API_URL    API base, default http://localhost:8000/api/v1
     FUBALA_MCP_URL    MCP endpoint, default FUBALA_API_URL with /api/v1 -> /mcp
-    FUBALA_API_TOKEN  Bearer token (needed when api_auth_enabled and the URL
-                      is not loopback)
+    FUBALA_API_TOKEN  Bearer token (needed when api_auth_enabled, also on
+                      localhost)
 
 Everything the bridge says goes to stderr: stdout carries the protocol.
 """

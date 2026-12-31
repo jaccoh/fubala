@@ -2,6 +2,7 @@
 
 import json
 
+from headless_helpers import wait_for_status
 from sqlmodel import Session, select
 from test_deliverable_guard import (
     VALID_SPEC,
@@ -9,7 +10,6 @@ from test_deliverable_guard import (
     _app_with,
     _close_clients,  # noqa: F401 - autouse: stops the app _app_with started
     _usage,
-    wait_for_status,
 )
 
 from app.models import Project, ProjectScopeVersion, Story, StoryEvent

@@ -80,7 +80,7 @@ def test_conflict_round_verifies_with_the_epic_command(tmp_path, monkeypatch, la
     async def slot(self, story_id):
         yield
 
-    def fake_verify(wt, command, timeout, *rest):
+    def fake_verify(wt, command, timeout, *rest, **kw):
         commands.append(command)
         return 0, "ok"
 

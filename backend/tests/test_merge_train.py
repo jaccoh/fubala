@@ -19,15 +19,15 @@ import pytest
 from conftest import MINIMAL_SPEC
 from db_rows import read_rows, write_sql
 from fastapi.testclient import TestClient
-from headless_helpers import install_fake_claude, use_script_fake
+from headless_helpers import (
+    WAIT_LIMIT_S,
+    install_fake_claude,
+    use_script_fake,
+    wait_for_condition,
+    wait_for_status,
+)
 
 from app.main import create_app
-
-# A hang must FAIL with a traceback, never swallow the worker to the job
-# timeout (the land run hung at 83 % for 37 minutes). 120 s is well above the
-# slowest of these tests — the whole pipeline plus a real git remote — and far
-# below the session budget, so a wedged test dies loudly instead of silently.
-pytestmark = pytest.mark.timeout(120)
 
 # ---- git helpers (shared shape with test_delivery_push) --------------------
 
@@ -359,7 +359,7 @@ def _fake_train_gitea():
 
 def _assert_retired(server, batch: dict) -> None:
     """The replaced batch's PR was closed and its branch deleted."""
-    wait_for(
+    wait_for_condition(
         lambda: f"train/{batch['id']}" in server.deleted_branches,
         what=f"branch of {batch['id']} deleted",
     )
@@ -390,18 +390,6 @@ def _fast_polls(monkeypatch):
     monkeypatch.setattr(runner_module, "LAND_POLL_MIN_INTERVAL", 0.0)
     monkeypatch.setenv("FUBALA_PR_MAX_ATTEMPTS", "1")
     monkeypatch.setenv("FUBALA_PR_BACKOFF_BASE", "0")
-
-
-def wait_for(predicate, timeout=60.0, what="condition"):
-    """60 s, not the 30 s other files use: these tests drive the whole
-    pipeline (spec → code → review → land) through a real git remote, and
-    under a loaded CI node a single 30 s window can expire mid-flight."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if predicate():
-            return True
-        time.sleep(0.05)
-    pytest.fail(f"timed out waiting for {what}")
 
 
 class Train:
@@ -512,16 +500,8 @@ def _run_story(client, project_id: str) -> str:
     # two gates: the spec gate's approve starts execution, the code gate's
     # approve lands the branch. Loop until an approve actually lands.
     for _ in range(4):
-        current = None
-        deadline = time.time() + 60
-        while time.time() < deadline:
-            current = client.get(f"/api/v1/stories/{sid}").json()
-            if current["status"] in ("human_review", "failed"):
-                break
-            time.sleep(0.05)
-        assert current is not None and current["status"] == "human_review", (
-            current and current.get("error")
-        )
+        current = wait_for_status(client, sid, ("human_review", "failed"))
+        assert current["status"] == "human_review", current.get("error")
         approved = client.post(
             f"/api/v1/stories/{sid}/approve", json={"by": "t"}
         ).json()
@@ -559,7 +539,7 @@ def _run_stories_together(client, project_id: str, count: int) -> list[str]:
         client.post(f"/api/v1/stories/{story['id']}/queue")
         sids.append(story["id"])
     landed: dict[str, dict] = {}
-    deadline = time.time() + 90.0
+    deadline = time.time() + WAIT_LIMIT_S
     # spec gate -> execution -> code gate, all N at once. A story sits at
     # human_review TWICE (spec gate, then code gate): the first approve only
     # starts execution, so a story counts as done when an approve answers
@@ -644,7 +624,7 @@ def _depart(t, joined: int, *, what: str, open_members: int | None = None) -> di
             if b["state"] == "open" and len(b["members"]) == expect
         ]
 
-    wait_for(lambda: len(departed()) == 1, what=what)
+    wait_for_condition(lambda: len(departed()) == 1, what=what)
     return departed()[0]
 
 
@@ -664,7 +644,7 @@ def _wait_one_batch(t, want: int, *, what: str) -> dict:
             b for b in t.batches() if b["state"] == "forming"
         ]
 
-    wait_for(one_full_batch, what=what)
+    wait_for_condition(one_full_batch, what=what)
     return next(
         b for b in t.batches() if b["state"] == "open" and len(b["members"]) == want
     )
@@ -872,7 +852,7 @@ def test_three_green_stories_land_through_one_batch_pr(tmp_path, monkeypatch):
         _git(repo, "reset", "-q", "--hard", "origin/main")
 
         for sid in sids:
-            wait_for(
+            wait_for_condition(
                 lambda sid=sid: client.get(f"/api/v1/stories/{sid}").json()["status"]
                 == "done",
                 what=f"{sid} done",
@@ -903,7 +883,7 @@ def test_train_report_endpoint_lists_forming_members(tmp_path, monkeypatch):
         )
         t = Train(client, server, project["id"])
         sid = _run_story(client, project["id"])
-        wait_for(lambda: len(t.batches()) == 1, what="a forming batch")
+        wait_for_condition(lambda: len(t.batches()) == 1, what="a forming batch")
         batch = t.batches()[0]
         assert batch["state"] == "forming"
         assert batch["pr_url"] is None
@@ -933,7 +913,7 @@ def test_red_once_then_green_lands_everyone_with_the_re_run_note(
 
         # first red on the judged head: exactly ONE re-run
         t.seed_batch_pr("failure", "flaky worker")
-        wait_for(lambda: server.update_calls == 1, what="the re-run")
+        wait_for_condition(lambda: server.update_calls == 1, what="the re-run")
         # the re-run moved the head: CI on the OLD head must not count
         new_head = f"{batch['head_sha']}-updated"
         server.branches[f"train/{batch['id']}"] = new_head
@@ -942,7 +922,7 @@ def test_red_once_then_green_lands_everyone_with_the_re_run_note(
             "statuses": [{"status": "success", "description": "green now"}],
         }
         for sid in sids:
-            wait_for(
+            wait_for_condition(
                 lambda sid=sid: any(
                     n.get("re_run") for n in t.story(sid)["_notes"]
                 ),
@@ -959,7 +939,7 @@ def test_red_once_then_green_lands_everyone_with_the_re_run_note(
         _git(repo, "push", "-q", "origin", "HEAD:refs/heads/main")
         _git(repo, "reset", "-q", "--hard", "origin/main")
         for sid in sids:
-            wait_for(
+            wait_for_condition(
                 lambda sid=sid: client.get(f"/api/v1/stories/{sid}").json()["status"]
                 == "done",
                 what=f"{sid} done",
@@ -986,9 +966,9 @@ def test_red_twice_bisects_into_two_children(tmp_path, monkeypatch):
 
         # red, re-run (still red on the re-run head), then red again = bisect
         t.seed_batch_pr("failure", "bad test")
-        wait_for(lambda: server.update_calls == 1, what="the first re-run")
+        wait_for_condition(lambda: server.update_calls == 1, what="the first re-run")
         # the re-run keeps the same head, still red -> second confirmed red
-        wait_for(
+        wait_for_condition(
             lambda: len([b for b in t.batches() if b["parent_batch_id"]]) == 2,
             what="the two child batches",
         )
@@ -1025,8 +1005,8 @@ def test_single_member_batch_red_twice_bounces_to_the_coder(tmp_path, monkeypatc
         assert len(batch["members"]) == 1
 
         t.seed_batch_pr("failure", "unit test xyz failed")
-        wait_for(lambda: server.update_calls == 1, what="the re-run")
-        wait_for(
+        wait_for_condition(lambda: server.update_calls == 1, what="the re-run")
+        wait_for_condition(
             lambda: client.get(f"/api/v1/stories/{sid}").json()["status"]
             == "human_review",
             what="the bounce to the coder",
@@ -1104,7 +1084,7 @@ def test_merged_batch_resumes_members_left_landing_by_a_crash(
         _git(repo, "reset", "-q", "--hard", "origin/main")
 
         for sid in sids:
-            wait_for(
+            wait_for_condition(
                 lambda sid=sid: client.get(f"/api/v1/stories/{sid}").json()[
                     "status"
                 ]
@@ -1157,14 +1137,14 @@ def test_merged_batch_missing_from_main_dwells_before_the_bounce(
         # slept: the poller must have judged the batch AND started the dwell
         # clock on the member (land_state carries the _LAND_MISSING stamp)
         # and the member still sits in landing with no error.
-        wait_for(
+        wait_for_condition(
             lambda: next(b for b in t.batches() if b["id"] == batch["id"])[
                 "state"
             ]
             == "merged",
             what="the merged stamp (the poller judged the batch)",
         )
-        wait_for(
+        wait_for_condition(
             lambda: train_module._LAND_MISSING in str(
                 _story_land_state(tmp_path / "train.db", sid)
             ),
@@ -1175,7 +1155,7 @@ def test_merged_batch_missing_from_main_dwells_before_the_bounce(
         assert story["error"] is None, story
         # the missing persists past the dwell: the bounce fires
         monkeypatch.setattr(train_module, "LAND_MISSING_MIN_DWELL", 0.0)
-        wait_for(
+        wait_for_condition(
             lambda: client.get(f"/api/v1/stories/{sid}").json()["status"]
             == "human_review",
             what="the persisting-missing bounce",
@@ -1247,7 +1227,7 @@ def test_merged_batch_without_the_members_own_commit_bounces(
         _git(repo, "push", "-q", "origin", "HEAD:refs/heads/main")
         _git(repo, "reset", "-q", "--hard", "origin/main")
 
-        wait_for(
+        wait_for_condition(
             lambda: client.get(f"/api/v1/stories/{sid}").json()["status"]
             == "human_review",
             what="the absent-commit bounce",
@@ -1285,7 +1265,7 @@ def test_busy_pipeline_departure_is_bounded_by_train_max_hold_s(
         ticks = _count_train_ticks(monkeypatch)
         t = Train(client, server, project["id"])
         sid = _run_story(client, project["id"])
-        wait_for(
+        wait_for_condition(
             lambda: any(b["state"] == "forming" for b in t.batches()),
             what="the forming batch",
         )
@@ -1320,7 +1300,7 @@ def test_busy_pipeline_departure_is_bounded_by_train_max_hold_s(
                 batch["id"],
             ),
         )
-        wait_for(
+        wait_for_condition(
             lambda: ticks[0] >= 2,
             what="scheduler ticks that kept the batch forming",
         )
@@ -1335,7 +1315,7 @@ def test_busy_pipeline_departure_is_bounded_by_train_max_hold_s(
                 batch["id"],
             ),
         )
-        wait_for(
+        wait_for_condition(
             lambda: t.open_batches(),
             what="the departure at window + TRAIN_MAX_HOLD_S",
         )
@@ -1359,8 +1339,8 @@ def test_bisect_isolates_the_one_red_story_of_four(tmp_path, monkeypatch):
 
         # level 0: the whole batch is red
         t.seed_batch_pr("failure", "level0 red")
-        wait_for(lambda: server.update_calls == 1, what="the level0 re-run")
-        wait_for(
+        wait_for_condition(lambda: server.update_calls == 1, what="the level0 re-run")
+        wait_for_condition(
             lambda: len([b for b in t.batches() if b["parent_batch_id"]]) == 2,
             what="the level0 split",
         )
@@ -1395,7 +1375,7 @@ def test_bisect_isolates_the_one_red_story_of_four(tmp_path, monkeypatch):
             _git(repo, "push", "-q", "origin", "HEAD:refs/heads/main")
             _git(repo, "reset", "-q", "--hard", "origin/main")
 
-        wait_for(lambda: len(_open_of(parent["id"])) == 1, what="first child open")
+        wait_for_condition(lambda: len(_open_of(parent["id"])) == 1, what="first child open")
         green = _open_of(parent["id"])[0]
         assert not [
             b
@@ -1406,7 +1386,7 @@ def test_bisect_isolates_the_one_red_story_of_four(tmp_path, monkeypatch):
         # the green half merges and lands its two members
         _seed(green, "success", "ok", merged=True)
         _ff_main(green)
-        wait_for(
+        wait_for_condition(
             lambda: all(
                 client.get(f"/api/v1/stories/{m['id']}").json()["status"] == "done"
                 for m in green["members"]
@@ -1414,17 +1394,15 @@ def test_bisect_isolates_the_one_red_story_of_four(tmp_path, monkeypatch):
             what="the green half to land",
         )
         # only now does the second child take the slot
-        wait_for(
+        wait_for_condition(
             lambda: len(_open_of(parent["id"], (green["id"],))) == 1,
             what="second child open",
         )
         red = _open_of(parent["id"], (green["id"],))[0]
         _seed(red, "failure", "level1 red", merged=False)
         # the red half: one re-run, then still red -> two 1-member children
-        wait_for(
-            lambda: server.update_calls == 2, what="the level1 re-run"
-        )
-        wait_for(
+        wait_for_condition(lambda: server.update_calls == 2, what="the level1 re-run")
+        wait_for_condition(
             lambda: len(
                 [b for b in t.batches() if b["parent_batch_id"] == red["id"]]
             )
@@ -1436,11 +1414,11 @@ def test_bisect_isolates_the_one_red_story_of_four(tmp_path, monkeypatch):
         # Exactly ONE of the four stories is broken. The green half already
         # landed its two; of the two leaves left, the clean one merges first
         # and lands, then the other takes the slot and is red.
-        wait_for(lambda: len(_open_of(red["id"])) == 1, what="first leaf open")
+        wait_for_condition(lambda: len(_open_of(red["id"])) == 1, what="first leaf open")
         good_leaf = _open_of(red["id"])[0]
         _seed(good_leaf, "success", "ok", merged=True)
         _ff_main(good_leaf)
-        wait_for(
+        wait_for_condition(
             lambda: len(_open_of(red["id"], (good_leaf["id"],))) == 1,
             what="second leaf open",
         )
@@ -1449,17 +1427,9 @@ def test_bisect_isolates_the_one_red_story_of_four(tmp_path, monkeypatch):
 
         # the red leaf burns its one re-run, stays red, and bounces its
         # single member to the coder with the CI failure as the error
-        wait_for(
-            lambda: server.update_calls == 3, what="the leaf re-run"
-        )
+        wait_for_condition(lambda: server.update_calls == 3, what="the leaf re-run")
         bounced = bad_leaf["members"][0]["id"]
-        wait_for(
-            lambda: client.get(f"/api/v1/stories/{bounced}").json()["status"]
-            == "human_review",
-            what="the red leaf to bounce",
-            timeout=40.0,
-        )
-        story = client.get(f"/api/v1/stories/{bounced}").json()
+        story = wait_for_status(client, bounced, "human_review")
         assert story["error"] is not None
         assert "leaf red" in story["error"]
         assert story["error"].startswith("land failed:")
@@ -1471,7 +1441,7 @@ def test_bisect_isolates_the_one_red_story_of_four(tmp_path, monkeypatch):
         for sid in sids:
             if sid == bounced:
                 continue
-            wait_for(
+            wait_for_condition(
                 lambda sid=sid: client.get(f"/api/v1/stories/{sid}").json()["status"]
                 == "done",
                 what=f"{sid} done",
@@ -1482,9 +1452,7 @@ def test_bisect_isolates_the_one_red_story_of_four(tmp_path, monkeypatch):
             if client.get(f"/api/v1/stories/{sid}").json()["status"] == "done"
         ) == 3
         # and no batch is left judging anything
-        wait_for(
-            lambda: not t.open_batches(), what="no batch left open"
-        )
+        wait_for_condition(lambda: not t.open_batches(), what="no batch left open")
     finally:
         if client:
             _close_clients(client)
@@ -1513,14 +1481,14 @@ def test_update_branch_moving_the_head_is_judged_and_not_stranded(
         # merging a moved main): CI then reports on THAT sha only
         moved = f"{batch['head_sha']}-after-update"
         server.update_heads[batch["pr_index"]] = moved
-        wait_for(lambda: server.update_calls == 1, what="the re-run")
-        wait_for(
+        wait_for_condition(lambda: server.update_calls == 1, what="the re-run")
+        wait_for_condition(
             lambda: t.open_batches()
             and t.open_batches()[0]["head_sha"] == moved,
             what="the stored head to become the moved head",
         )
         for sid in sids:
-            wait_for(
+            wait_for_condition(
                 lambda sid=sid: any(
                     n.get("re_run") for n in t.story(sid)["_notes"]
                 ),
@@ -1542,7 +1510,7 @@ def test_update_branch_moving_the_head_is_judged_and_not_stranded(
         _git(repo, "push", "-q", "origin", "HEAD:refs/heads/main")
         _git(repo, "reset", "-q", "--hard", "origin/main")
         for sid in sids:
-            wait_for(
+            wait_for_condition(
                 lambda sid=sid: client.get(f"/api/v1/stories/{sid}").json()["status"]
                 == "done",
                 what=f"{sid} done",
@@ -1569,21 +1537,21 @@ def test_stale_status_on_a_replaced_head_is_never_a_verdict(tmp_path, monkeypatc
         _run_stories_together(client, project["id"], 2)
         batch = _depart(t, 2, what="the batch to open")
         t.seed_batch_pr("failure", "old head red")
-        wait_for(lambda: server.update_calls == 1, what="the re-run")
+        wait_for_condition(lambda: server.update_calls == 1, what="the re-run")
         # the re-run moved the head; the new head has NO status yet
         new_head = "deadbeef"
         server.branches[f"train/{batch['id']}"] = new_head
         # give the poller real polls on the replaced head — but bounded and
         # observed, not a blind sleep: the poller must have READ the new head
         # (head_sha stored) and still done nothing with the stale red.
-        wait_for(
+        wait_for_condition(
             lambda: next(
                 b for b in t.batches() if b["id"] == batch["id"]
             )["head_sha"]
             == new_head,
             what="the poller to read the replaced head",
         )
-        wait_for(
+        wait_for_condition(
             lambda: _polls_on(server, new_head) >= 2,
             what="a second poll on the replaced head",
         )
@@ -1610,7 +1578,7 @@ def test_update_branch_failure_reflushes_from_main(tmp_path, monkeypatch):
         t.seed_batch_pr("failure", "red")
         # the re-run cannot be done server-side: Gitea refuses the update
         server.update_fails = 5
-        wait_for(
+        wait_for_condition(
             lambda: any(
                 b["parent_batch_id"] is None
                 and b["id"] != original["id"]
@@ -1677,7 +1645,7 @@ def test_ci_pod_timeout_retries_the_same_batch_later_without_bisecting(
                 if b["state"] == "forming" and b["id"] != original["id"]
             ]
 
-        wait_for(lambda: len(replacement()) == 1, what="the replacement batch")
+        wait_for_condition(lambda: len(replacement()) == 1, what="the replacement batch")
         repl = replacement()[0]
         assert sorted(m["id"] for m in repl["members"]) == sorted(sids)
         assert repl["infra_retries"] == 1 and repl["not_before"], repl
@@ -1686,14 +1654,14 @@ def test_ci_pod_timeout_retries_the_same_batch_later_without_bisecting(
         ] == "red"
         # backed off: ticks keep running and no PR appears before not_before
         seen = ticks[0]
-        wait_for(lambda: ticks[0] >= seen + 5, what="ticks inside the backoff")
+        wait_for_condition(lambda: ticks[0] >= seen + 5, what="ticks inside the backoff")
         assert server.pr_creates == 1, "the replacement flushed before not_before"
         assert [b["state"] for b in t.batches() if b["id"] == repl["id"]] == [
             "forming"
         ]
         # past the backoff the SAME stories go out in one new PR
         offset[0] = 400.0
-        wait_for(
+        wait_for_condition(
             lambda: any(
                 b["id"] == repl["id"] and b["state"] == "open" for b in t.batches()
             ),
@@ -1731,7 +1699,7 @@ def test_timeout_is_red_and_logged_when_the_logs_api_is_missing(
         _fail_job_log(server, original["head_sha"], "Timeout waiting for test pod")
         t.seed_batch_pr("failure", "Failing after 61s")
         # treated as red: the first red burns the flake re-run
-        wait_for(lambda: server.update_calls == 1, what="the red re-run")
+        wait_for_condition(lambda: server.update_calls == 1, what="the red re-run")
         assert any(
             "cannot classify CI failure, job logs API unavailable" in r.getMessage()
             for r in caplog.records
@@ -1777,7 +1745,7 @@ def test_tests_failed_in_ci_bounces_a_one_member_batch(tmp_path, monkeypatch):
         batch = _depart(t, 1, what="the batch to open")
         _fail_job_log(server, batch["head_sha"], RUN_3549_LOG)
         t.seed_batch_pr("failure", "Failing after 61s")
-        wait_for(
+        wait_for_condition(
             lambda: client.get(f"/api/v1/stories/{sid}").json()["status"]
             == "human_review",
             what="the bounce",
@@ -1810,7 +1778,7 @@ def test_tests_failed_in_ci_bisects_a_two_member_batch(tmp_path, monkeypatch):
         parent = _depart(t, 2, what="the batch to open")
         _fail_job_log(server, parent["head_sha"], RUN_3549_LOG)
         t.seed_batch_pr("failure", "Failing after 61s")
-        wait_for(
+        wait_for_condition(
             lambda: len([b for b in t.batches() if b["parent_batch_id"]]) == 2,
             what="the two child batches",
         )
@@ -1848,7 +1816,7 @@ def test_timeout_without_pytest_output_is_still_an_infra_retry(tmp_path, monkeyp
             server, original["head_sha"], "Timeout waiting for test pod to start"
         )
         t.seed_batch_pr("failure", "Failing after 61s")
-        wait_for(
+        wait_for_condition(
             lambda: any(
                 b["state"] == "forming" and b["id"] != original["id"]
                 for b in t.batches()
@@ -1886,13 +1854,13 @@ def test_a_project_runs_one_train_ci_at_a_time(tmp_path, monkeypatch):
         first = _depart(t, 1, what="the first batch to open")
         # a second batch becomes ready while the first one's CI is in flight
         _run_story(client, project["id"])
-        wait_for(
+        wait_for_condition(
             lambda: len([b for b in t.batches() if b["state"] == "forming"]) == 1,
             what="the second forming batch",
         )
         time.sleep(1.2)  # outlast the 1 s window so the batch is due
         seen = ticks[0]
-        wait_for(lambda: ticks[0] >= seen + 5, what="ticks with the batch due")
+        wait_for_condition(lambda: ticks[0] >= seen + 5, what="ticks with the batch due")
         assert server.pr_creates == 1
         assert len([b for b in t.batches() if b["state"] == "forming"]) == 1
         # the first batch is closed by hand: the slot frees, the second goes
@@ -1902,7 +1870,7 @@ def test_a_project_runs_one_train_ci_at_a_time(tmp_path, monkeypatch):
             "mergeable": True,
             "state": "closed",
         }
-        wait_for(lambda: server.pr_creates == 2, what="the second batch to flush")
+        wait_for_condition(lambda: server.pr_creates == 2, what="the second batch to flush")
         assert f"train/{first['id']}" in server.deleted_branches
     finally:
         if client:
@@ -1942,7 +1910,7 @@ def test_conflicting_story_is_left_out_and_the_rest_still_batch(
         batch = _depart(t, 2, what="the batch to open", open_members=1)
         assert [m["id"] for m in batch["members"]] == [clean]
         # the conflicting story bounced to the gate with a conflict note
-        wait_for(
+        wait_for_condition(
             lambda: client.get(f"/api/v1/stories/{conflicting}").json()["status"]
             == "human_review",
             what="the conflict bounce",
@@ -1973,7 +1941,7 @@ def test_conflicting_story_is_left_out_and_the_rest_still_batch(
         _git(repo, "merge", "--ff-only", f"origin/train/{batch['id']}")
         _git(repo, "push", "-q", "origin", "HEAD:refs/heads/main")
         _git(repo, "reset", "-q", "--hard", "origin/main")
-        wait_for(
+        wait_for_condition(
             lambda: client.get(f"/api/v1/stories/{clean}").json()["status"] == "done",
             what="the clean story to land",
         )
@@ -2015,7 +1983,7 @@ def test_infra_retry_cap_bounces_the_batch_to_the_human_gate(tmp_path, monkeypat
         for n in range(1, 4):
             _fail_job_log(server, batch["head_sha"], f"step 3\n{marker}\n")
             t.seed_batch_pr("failure", "Failing after 61s")
-            wait_for(
+            wait_for_condition(
                 lambda n=n: any(
                     b["state"] == "forming" and b["infra_retries"] == n
                     for b in t.batches()
@@ -2033,7 +2001,7 @@ def test_infra_retry_cap_bounces_the_batch_to_the_human_gate(tmp_path, monkeypat
             assert f"infra retry {n}/3" in notes[-1]["reason"]
             _assert_retired(server, batch)
             offset[0] += 120.0
-            wait_for(
+            wait_for_condition(
                 lambda f=forming: any(
                     b["id"] == f["id"] and b["state"] == "open" for b in t.batches()
                 ),
@@ -2044,7 +2012,7 @@ def test_infra_retry_cap_bounces_the_batch_to_the_human_gate(tmp_path, monkeypat
         _fail_job_log(server, batch["head_sha"], f"step 3\n{marker}\n")
         t.seed_batch_pr("failure", "Failing after 61s")
         for sid in sids:
-            wait_for(
+            wait_for_condition(
                 lambda sid=sid: client.get(f"/api/v1/stories/{sid}").json()["status"]
                 == "human_review",
                 what="story bounced",
@@ -2133,7 +2101,7 @@ def test_started_container_with_nonzero_exit_is_a_code_failure(
         batch = _depart(t, 1, what="the batch to open")
         _fail_job_log(server, batch["head_sha"], (CI_LOGS / name).read_text())
         t.seed_batch_pr("failure", "Failing after 15s")
-        wait_for(
+        wait_for_condition(
             lambda: client.get(f"/api/v1/stories/{sid}").json()["status"]
             == "human_review",
             what="the bounce",
@@ -2164,7 +2132,7 @@ def test_hard_infra_signals_stay_infra_retries(tmp_path, monkeypatch, name):
         original = _depart(t, 2, what="the batch to open")
         _fail_job_log(server, original["head_sha"], (CI_LOGS / name).read_text())
         t.seed_batch_pr("failure", "Failing after 61s")
-        wait_for(
+        wait_for_condition(
             lambda: any(
                 b["state"] == "forming" and b["id"] != original["id"]
                 for b in t.batches()
@@ -2322,7 +2290,7 @@ def test_no_room_on_the_dev_node_is_retried_after_15_minutes(tmp_path, monkeypat
                 if b["state"] == "forming" and b["id"] != original["id"]
             ]
 
-        wait_for(lambda: replacements(), what="the infra replacement")
+        wait_for_condition(lambda: replacements(), what="the infra replacement")
         repl = replacements()[0]
         assert repl["infra_retries"] == 1 and repl["red_runs"] == 0
         ahead = datetime.fromisoformat(repl["not_before"]) - datetime.now(UTC)

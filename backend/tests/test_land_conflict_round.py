@@ -16,7 +16,8 @@ import pytest
 from sqlalchemy import create_engine
 from sqlmodel import Session, select
 
-from app import finish, train, workspaces
+from app import finish, forge_errors, train, workspaces
+from app import pr as pr_module
 from app import runner as runner_module
 from app.db import init_db, session_scope
 from app.models import Project, Story, StoryEvent, StoryStatus
@@ -147,6 +148,12 @@ def stub_coder(monkeypatch, env: Env, resolved: dict[str, str], prompts: list[st
     monkeypatch.setattr(StoryRunner, "_conflict_coder_round", fake)
 
 
+def _take_in_notes(env: Env) -> list[dict]:
+    with Session(env.engine) as db:
+        rows = db.exec(select(StoryEvent).where(StoryEvent.story_id == env.sid)).all()
+    return [json.loads(r.data) for r in rows if "conflict-round-take-in" in r.data]
+
+
 def test_clean_merge_relands_without_a_coder(tmp_path, monkeypatch, land_calls):
     env = Env(tmp_path)
     env.main_commit("b.txt", "b changed on main\n")
@@ -155,9 +162,13 @@ def test_clean_merge_relands_without_a_coder(tmp_path, monkeypatch, land_calls):
     assert env.conflict(["a.txt"], ["x" * 32])
     assert env.story().land_state == "conflict_round:1"
     assert env.story().train_batch_id is None
+    old_head = git(env.wt, "rev-parse", "HEAD").strip()
 
     env.run()
 
+    (take_in,) = _take_in_notes(env)
+    assert take_in["head_from"] == old_head
+    assert take_in["head_to"] == git(env.wt, "rev-parse", "HEAD").strip()
     assert called == []
     assert land_calls == [(env.sid, StoryStatus.LANDING, "auto (conflict round)")]
     assert env.story().status == StoryStatus.DONE
@@ -183,9 +194,13 @@ def test_text_conflict_one_coder_round_with_both_sides_relands(
     prompts: list[str] = []
     stub_coder(monkeypatch, env, {"a.txt": "ONE and uno\ntwo\nthree\n"}, prompts)
     assert env.conflict(["a.txt"])
+    old_head = git(env.wt, "rev-parse", "HEAD").strip()
 
     env.run()
 
+    (take_in,) = _take_in_notes(env)
+    assert take_in["head_from"] == old_head
+    assert take_in["head_to"] == git(env.wt, "rev-parse", "HEAD").strip()
     assert len(prompts) == 1
     assert "a.txt" in prompts[0]
     assert "ONE" in prompts[0] and "uno" in prompts[0]
@@ -761,7 +776,7 @@ def test_markers_bracket_the_slot_and_carry_the_verify_timeout(
         yield
         order.append(("slot exit", kinds()))
 
-    def fake_verify(wt, command, timeout, *rest):
+    def fake_verify(wt, command, timeout, *rest, **kw):
         order.append(("verify", kinds(), timeout))
         return 0, "ok"
 
@@ -1157,7 +1172,7 @@ def _fake_slot(monkeypatch, rcs: list[int]) -> list[str]:
     async def slot(self, story_id):
         yield
 
-    def fake_verify(wt, command, timeout, *rest):
+    def fake_verify(wt, command, timeout, *rest, **kw):
         commands.append(command)
         return rcs[min(len(commands), len(rcs)) - 1], "out"
 
@@ -1310,7 +1325,7 @@ def test_rerun_after_the_merge_commit_still_reviews_the_resolution(
     stub_coder(monkeypatch, env, {"a.txt": "ONE and uno\ntwo\nthree\n"}, prompts)
     env.conflict(["a.txt"])
 
-    def restart(*args):
+    def restart(*args, **kw):
         raise RuntimeError("restart")
 
     with monkeypatch.context() as m:
@@ -1324,3 +1339,116 @@ def test_rerun_after_the_merge_commit_still_reviews_the_resolution(
     assert len(land_calls) == 1
     (call,) = env.gateway.calls
     assert "+ONE and uno" in call["messages"][-1]["content"]
+
+
+# ---- the old head's CI run --------------------------------------------------
+
+
+def _pr_env(tmp_path, monkeypatch, statuses: list, land_calls, **story_fields):
+    """A project with a PR configuration; each poll takes the next status (the
+    last one repeats). Returns (env, polls as (head, lands so far))."""
+    token = tmp_path / "token"
+    token.write_text("t\n")
+    env = Env(
+        tmp_path, pr_api_base="https://forge.test", pr_repo="o/r",
+        pr_token_file=str(token),
+    )
+    env.main_commit("b.txt", "b changed on main\n")
+    with session_scope(env.engine) as db:
+        story = db.get(Story, env.sid)
+        story.pushed_sha = story.approved_sha
+        for key, value in story_fields.items():
+            setattr(story, key, value)
+    polls: list[tuple] = []
+
+    def find(base, repo, token, head, timeout=None):
+        polls.append((head, len(land_calls)))
+        return 41
+
+    def run(base, repo, token, run_id, timeout=None):
+        status = statuses.pop(0) if len(statuses) > 1 else statuses[0]
+        if isinstance(status, Exception):
+            raise status
+        return {"status": status}
+
+    monkeypatch.setattr(pr_module, "find_latest_workflow_run", find)
+    monkeypatch.setattr(pr_module, "workflow_run", run)
+    monkeypatch.setattr(runner_module, "CONFLICT_ROUND_RUN_WAIT_POLL_S", 0, raising=False)
+    env.conflict(["a.txt"])
+    return env, polls
+
+
+def _wait_notes(env: Env) -> list[dict]:
+    return [n for n in env.notes() if n.get("conflict_round_run_wait")]
+
+
+@pytest.mark.parametrize("busy", ["queued", "in_progress"])
+def test_round_pushes_only_after_the_old_run_ended(tmp_path, monkeypatch, land_calls, busy):
+    env, polls = _pr_env(tmp_path, monkeypatch, [busy, busy, "completed"], land_calls)
+
+    env.run()
+
+    assert [lands for _, lands in polls] == [0, 0, 0]
+    assert len(land_calls) == 1
+    assert len(_wait_notes(env)) == 1
+
+
+def test_round_waits_for_the_run_of_the_remote_head(tmp_path, monkeypatch, land_calls):
+    env, polls = _pr_env(
+        tmp_path, monkeypatch, ["in_progress", "completed"], land_calls, pushed_sha=None
+    )
+    bare = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+    git(env.repo, "remote", "add", "origin", str(bare))
+    head = git(env.wt, "rev-parse", "HEAD").strip()
+    git(env.wt, "push", "-q", "origin", f"HEAD:refs/heads/fubala/{env.sid}")
+
+    env.run()
+
+    assert polls == [(head, 0), (head, 0)]
+    assert len(land_calls) == 1
+
+
+def test_round_pushes_at_the_wait_cap_and_says_so(tmp_path, monkeypatch, land_calls):
+    assert runner_module.CONFLICT_ROUND_RUN_WAIT_CAP_S == 7200
+    monkeypatch.setattr(runner_module, "CONFLICT_ROUND_RUN_WAIT_CAP_S", 0)
+    env, _ = _pr_env(tmp_path, monkeypatch, ["in_progress"], land_calls)
+
+    env.run()
+
+    assert len(land_calls) == 1
+    assert any("did not end within 0 s" in n.get("reason", "") for n in env.notes())
+
+
+@pytest.mark.parametrize("error, polled", [
+    (forge_errors.TransientPullRequestError("502"), 2),
+    (forge_errors.PullRequestError("403"), 1),
+])
+def test_only_a_transient_forge_error_is_retried(
+    tmp_path, monkeypatch, land_calls, error, polled
+):
+    env, polls = _pr_env(tmp_path, monkeypatch, [error, "completed"], land_calls)
+
+    env.run()
+
+    assert len(polls) == polled
+    assert len(land_calls) == 1
+
+
+def test_a_round_waiting_past_the_verify_cap_is_not_parked(tmp_path, monkeypatch):
+    env = Env(tmp_path)
+    env.conflict(["a.txt"])
+    _age_pending_note(env, 12000)
+    _add_marker(env, CODER_DONE, 11000)
+    _add_marker(
+        env,
+        {"conflict_round_verify_started": True, "verify_timeout_s": 1800, "by": "fubala"},
+        10000,
+    )
+    _add_marker(env, {"conflict_round_run_wait": True, "by": "fubala"}, 7000)
+    monkeypatch.setattr(StoryRunner, "_run_conflict_round", lambda self, sid: asyncio.sleep(0))
+
+    _pickup_with_stuck_task(env, monkeypatch)
+
+    assert env.story().status == StoryStatus.LANDING
+    assert env.round_notes() == []

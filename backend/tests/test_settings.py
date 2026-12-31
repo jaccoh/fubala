@@ -2,6 +2,7 @@
 
 import pytest
 from conftest import MINIMAL_SPEC, PRODUCT_DEFAULTS, FakeGateway
+from headless_helpers import wait_for_status
 
 from app.failfast import FAIL_FAST_RULES
 
@@ -61,16 +62,7 @@ def test_prompt_override_reaches_runner(tmp_path, monkeypatch):
         story = client.post("/api/v1/stories", json={"title": "x"}).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
 
-        import time
-
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            if client.get(f"/api/v1/stories/{story['id']}").json()["status"] in (
-                "human_review",
-                "failed",
-            ):
-                break
-            time.sleep(0.05)
+        wait_for_status(client, story["id"], ("human_review", "failed"))
         system = gateway.calls[0]["messages"][0]["content"]
         # the override reaches the runner; the fail-fast rules are appended to it
         assert system.startswith("CUSTOM PROMPT OVERRIDE")
@@ -96,15 +88,8 @@ def test_auto_approve_skips_human_gate(tmp_path, monkeypatch, kind):
         story = client.post("/api/v1/stories", json={"title": "auto", "kind": kind}).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
 
-        import time
 
-        deadline = time.time() + 30
-        final = None
-        while time.time() < deadline:
-            final = client.get(f"/api/v1/stories/{story['id']}").json()
-            if final["status"] in ("done", "failed", "human_review"):
-                break
-            time.sleep(0.05)
+        final = wait_for_status(client, story["id"], ("done", "failed", "human_review"))
         # auto-approve of a spec never proves code: it parks at the spec gate
         if kind == "code":
             assert final["status"] == "human_review" and final["approved_by"] is None

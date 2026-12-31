@@ -9,7 +9,10 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from headless_helpers import use_script_fake
+from headless_helpers import (
+    use_script_fake,
+    wait_for_condition,
+)
 from sqlmodel import Session, SQLModel, create_engine, select
 from test_delivery_push import (
     ScriptedGW,
@@ -26,7 +29,6 @@ from test_merge_train import (
     _make_train,
     _run_story,
     _stop_server,
-    wait_for,
 )
 from test_train_ops import _ci
 
@@ -186,7 +188,7 @@ def test_target_batch_flushes_from_and_lands_on_the_target(tmp_path, monkeypatch
         landed = False
         deadline_hits = 0
         while not landed and deadline_hits < 4:
-            wait_for(
+            wait_for_condition(
                 lambda: client.get(f"/api/v1/stories/{sid}").json()["status"]
                 in ("human_review", "failed"),
                 what="a gate",
@@ -232,7 +234,7 @@ def test_target_story_lands_while_the_main_batch_ci_is_pending(tmp_path, monkeyp
         client.post(f"/api/v1/stories/{sid}/queue")
         approved: dict = {}
         for _ in range(4):
-            wait_for(
+            wait_for_condition(
                 lambda: client.get(f"/api/v1/stories/{sid}").json()["status"]
                 in ("human_review", "failed"),
                 what="a gate",
@@ -248,7 +250,7 @@ def test_target_story_lands_while_the_main_batch_ci_is_pending(tmp_path, monkeyp
                 None,
             )
 
-        wait_for(target_batch, what="the target batch to open")
+        wait_for_condition(target_batch, what="the target batch to open")
         batch = target_batch()
         posts = [
             r
@@ -261,11 +263,11 @@ def test_target_story_lands_while_the_main_batch_ci_is_pending(tmp_path, monkeyp
         server.pull_heads[batch["pr_index"]] = batch["head_sha"]
         server.pulls[batch["pr_index"]] = {"merged": False, "mergeable": True, "state": "open"}
         _ci(t, batch, {"test pr / test (pull_request)": "skipped"}, "success")
-        wait_for(lambda: server.merges, what="the poll to merge the target batch")
+        wait_for_condition(lambda: server.merges, what="the poll to merge the target batch")
         # the fake forge merges nothing: advance the target as Gitea would
         _git(repo, "fetch", "-q", "origin")
         _git(repo, "push", "-q", "origin", f"origin/train/{batch['id']}:refs/heads/{TARGET}")
-        wait_for(
+        wait_for_condition(
             lambda: client.get(f"/api/v1/stories/{sid}").json()["status"] == "done",
             what="the target story to land",
         )

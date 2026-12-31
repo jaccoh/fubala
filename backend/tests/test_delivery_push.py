@@ -14,7 +14,11 @@ import legacy_schema
 import pytest
 from conftest import MINIMAL_SPEC
 from fastapi.testclient import TestClient
-from headless_helpers import cli_calls, use_script_fake
+from headless_helpers import (
+    cli_calls,
+    use_script_fake,
+    wait_for_status,
+)
 from sqlalchemy import text
 from sqlmodel import Session
 
@@ -108,23 +112,12 @@ class ScriptedGW:
         yield U(prompt_tokens=1, completion_tokens=1)
 
 
-def wait_status(client, sid, want, timeout=90.0):
-    deadline = time.time() + timeout
-    cur = None
-    while time.time() < deadline:
-        cur = client.get(f"/api/v1/stories/{sid}").json()
-        if cur["status"] in want:
-            return cur
-        time.sleep(0.05)
-    pytest.fail(f"never reached {want}; last: {cur and cur['status']} {cur and cur.get('error')}")
-
-
 def run_to_human_review(client, sid) -> dict:
     client.post(f"/api/v1/stories/{sid}/queue")
-    current = wait_status(client, sid, ("human_review", "failed"))
+    current = wait_for_status(client, sid, ("human_review", "failed"))
     assert current["status"] == "human_review", current.get("error")
     client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
-    return wait_status(client, sid, ("human_review", "failed", "done"))
+    return wait_for_status(client, sid, ("human_review", "failed", "done"))
 
 
 def note_events(detail: dict) -> list[dict]:
@@ -586,11 +579,11 @@ def test_code_review_flags_a_worktree_off_the_story_branch(tmp_path, monkeypatch
         ).json()
         sid = story["id"]
         client.post(f"/api/v1/stories/{sid}/queue")
-        current = wait_status(client, sid, ("human_review", "failed"))
+        current = wait_for_status(client, sid, ("human_review", "failed"))
         assert current["status"] == "human_review", current.get("error")
         client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})  # spec gate
 
-        current = wait_status(client, sid, ("human_review", "failed"))
+        current = wait_for_status(client, sid, ("human_review", "failed"))
         assert current["status"] == "human_review", current.get("error")
         wt = Path(repo) / ".fubala-worktrees" / sid
         detail = client.get(f"/api/v1/stories/{sid}").json()
@@ -1215,7 +1208,7 @@ def test_landed_pr_reaches_done_via_the_poller(tmp_path, monkeypatch):
             assert approved["pr_index"] == 7
             assert approved["pr_url"] == "http://gitea.local/acme/app/pulls/7"
 
-            done = wait_status(client, sid, ("done",))
+            done = wait_for_status(client, sid, ("done",))
             assert done["error"] is None
             assert done["pr_index"] == 7
     finally:
@@ -1267,7 +1260,7 @@ def test_reapprove_after_land_failure_and_rerun_reuses_the_open_pr(
             first = client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
             assert first.status_code == 200, first.text
             assert first.json()["status"] == "landing"
-            gate = wait_status(client, sid, ("human_review",), timeout=90.0)
+            gate = wait_for_status(client, sid, ("human_review",))
             assert gate["error"] == "land failed: merge conflict"
             assert gate["pr_index"] == 7
             original_pr_url = gate["pr_url"]
@@ -1281,7 +1274,7 @@ def test_reapprove_after_land_failure_and_rerun_reuses_the_open_pr(
                 json={"by": "t", "reason": "fix the conflict"},
             )
             assert rejected.status_code == 200, rejected.text
-            rerun = wait_status(client, sid, ("human_review",), timeout=90.0)
+            rerun = wait_for_status(client, sid, ("human_review",))
             assert rerun["status"] == "human_review", rerun.get("error")
             assert (Path(repo) / ".fubala-worktrees" / sid).exists()
 
@@ -1305,7 +1298,7 @@ def test_reapprove_after_land_failure_and_rerun_reuses_the_open_pr(
 
             # and the reused watch still carries the story to done on merge
             server.pulls[7] = {"merged": True, "mergeable": True, "state": "open"}
-            done = wait_status(client, sid, ("done",))
+            done = wait_for_status(client, sid, ("done",))
             assert done["error"] is None
             assert done["pr_index"] == 7
             assert done["pr_url"] == original_pr_url
@@ -1326,7 +1319,7 @@ def _land_failed_story(client, repo, sid):
     gate. Returns the gate row (pushed_sha kept on failure)."""
     first = client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
     assert first.status_code == 200, first.text
-    gate = wait_status(client, sid, ("human_review",), timeout=90.0)
+    gate = wait_for_status(client, sid, ("human_review",))
     assert gate["error"].startswith("land failed:"), gate
     assert gate["pushed_sha"]
     assert not (Path(repo) / ".fubala-worktrees" / sid).exists()
@@ -1410,7 +1403,7 @@ def test_rework_after_land_failure_resumes_on_pushed_branch(tmp_path, monkeypatc
                     json={"by": "t", "stage": "executing", "reason": "retry"},
                 )
             assert res.status_code == 200, res.text
-            rerun = wait_status(client, sid, ("human_review",), timeout=90.0)
+            rerun = wait_for_status(client, sid, ("human_review",))
             assert rerun["error"] is None, rerun
 
             wt = str(Path(repo) / ".fubala-worktrees" / sid)
@@ -1423,6 +1416,12 @@ def test_rework_after_land_failure_resumes_on_pushed_branch(tmp_path, monkeypatc
                 if n.get("resume_pushed")
             ]
             assert resume and resume[-1] == {"resume_pushed": pushed_sha, "merged_base": tip}
+            (take_in,) = [
+                n for n in note_events(client.get(f"/api/v1/stories/{sid}").json())
+                if n.get("phase") == "resume-take-in"
+            ]
+            assert take_in["head_from"] == pushed_sha != take_in["head_to"]
+            assert take_in["base_ref_to"] == tip
             # the resume itself pushed nothing
             assert _git_out(bare, "rev-parse", f"refs/heads/fubala/{sid}") == pushed_sha
 
@@ -1437,7 +1436,7 @@ def test_rework_after_land_failure_resumes_on_pushed_branch(tmp_path, monkeypatc
             assert _is_ancestor(bare, pushed_sha, new_remote)
             assert _is_ancestor(bare, tip, new_remote)
             server.pulls[7] = {"merged": True, "mergeable": True, "state": "open"}
-            done = wait_status(client, sid, ("done",))
+            done = wait_for_status(client, sid, ("done",))
             assert done["error"] is None
     finally:
         server.shutdown()
@@ -1483,7 +1482,7 @@ def test_rework_after_land_failure_notes_a_resume_merge_conflict(tmp_path, monke
                 json={"by": "t", "reason": "small fixes on top"},
             )
             assert res.status_code == 200, res.text
-            wait_status(client, sid, ("human_review", "failed", "blocked"), timeout=90.0)
+            wait_for_status(client, sid, ("human_review", "failed", "blocked"))
 
             detail = client.get(f"/api/v1/stories/{sid}").json()
             resume = [n for n in note_events(detail) if n.get("resume_pushed")]
@@ -1692,7 +1691,7 @@ def test_retry_at_executing_realigns_a_worktree_reset_to_main(tmp_path, monkeypa
 
             res = _retry_at_executing(client, sid)
             assert res.status_code == 200, res.text
-            rerun = wait_status(client, sid, ("human_review", "failed"), timeout=90.0)
+            rerun = wait_for_status(client, sid, ("human_review", "failed"))
             assert rerun["status"] == "human_review" and rerun["error"] is None, rerun
 
             assert _is_ancestor(str(wt), pushed, "HEAD")
@@ -1708,6 +1707,12 @@ def test_retry_at_executing_realigns_a_worktree_reset_to_main(tmp_path, monkeypa
                 "merged_base": tip,
                 "realigned_from": old_head,
             }
+            (take_in,) = [
+                n for n in note_events(client.get(f"/api/v1/stories/{sid}").json())
+                if n.get("phase") == "realign-take-in"
+            ]
+            assert take_in["head_from"] == pushed != take_in["head_to"]
+            assert take_in["base_ref_to"] == tip
             assert len(cli_calls(log)) > coder_calls
             assert _git_out(bare, "rev-parse", f"refs/heads/fubala/{sid}") == pushed
     finally:
@@ -1733,7 +1738,7 @@ def test_retry_at_executing_fails_without_a_coder_run_when_the_branch_is_gone(
 
             res = _retry_at_executing(client, sid)
             assert res.status_code == 200, res.text
-            failed = wait_status(client, sid, ("failed", "human_review"), timeout=90.0)
+            failed = wait_for_status(client, sid, ("failed", "human_review"))
             # the story holds unmerged work: parked, never failed
             assert failed["status"] == "human_review", failed
             assert failed["error"].startswith("failed with unmerged work: ")
@@ -1855,7 +1860,7 @@ def test_create_pull_409_adopts_the_existing_open_pr(tmp_path, monkeypatch):
             # round one: PR 7 opens, the conflict bounces the story back
             first = client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
             assert first.status_code == 200, first.text
-            gate = wait_status(client, sid, ("human_review",), timeout=90.0)
+            gate = wait_for_status(client, sid, ("human_review",))
             assert gate["pr_index"] == 7
 
             # reject -> coder rerun recreates the worktree, so the next
@@ -1865,7 +1870,7 @@ def test_create_pull_409_adopts_the_existing_open_pr(tmp_path, monkeypatch):
                 json={"by": "t", "reason": "fix the conflict"},
             )
             assert rejected.status_code == 200, rejected.text
-            rerun = wait_status(client, sid, ("human_review",), timeout=90.0)
+            rerun = wait_for_status(client, sid, ("human_review",))
             assert rerun["status"] == "human_review", rerun.get("error")
             assert (Path(repo) / ".fubala-worktrees" / sid).exists()
 
@@ -1896,7 +1901,7 @@ def test_create_pull_409_adopts_the_existing_open_pr(tmp_path, monkeypatch):
 
             # the adopted watch carries the story to done on PR 8's merge
             server.pulls[8] = {"merged": True, "mergeable": True, "state": "open"}
-            done = wait_status(client, sid, ("done",))
+            done = wait_for_status(client, sid, ("done",))
             assert done["error"] is None
             assert done["pr_index"] == 8
 
@@ -1950,7 +1955,7 @@ def test_failed_ci_status_returns_the_story_to_the_gate(tmp_path, monkeypatch):
                     {"status": "failure", "description": "build broke on py3.12"},
                 ],
             }
-            gate = wait_status(client, sid, ("human_review",))
+            gate = wait_for_status(client, sid, ("human_review",))
             assert gate["error"].startswith("land failed:")
             assert "build broke on py3.12" in gate["error"]
             # visible in the board listing too
@@ -2003,7 +2008,7 @@ def test_failure_on_old_head_sha_after_branch_update_keeps_the_story_landing(
             sid = story["id"]
             run_to_human_review(client, sid)
             client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
-            gate = wait_status(client, sid, ("human_review",), timeout=90.0)
+            gate = wait_for_status(client, sid, ("human_review",))
             assert gate["error"] == "land failed: merge conflict"
 
             # the operator fixed the base and retries: the update moves the
@@ -2032,7 +2037,7 @@ def test_failure_on_old_head_sha_after_branch_update_keeps_the_story_landing(
 
             # and the watch still carries it to done on merge
             server.pulls[7] = {"merged": True, "mergeable": True, "state": "open"}
-            done = wait_status(client, sid, ("done",))
+            done = wait_for_status(client, sid, ("done",))
             assert done["error"] is None
     finally:
         server.shutdown()
@@ -2085,7 +2090,7 @@ def test_poller_closes_gate_story_whose_pr_merged(tmp_path, monkeypatch):
                 "status": "failure",
                 "statuses": [{"status": "failure", "description": "build broke"}],
             }
-            gate = wait_status(client, sid, ("human_review",), timeout=90.0)
+            gate = wait_for_status(client, sid, ("human_review",))
             assert gate["error"] == "land failed: build broke"
 
             # the PR is still open: the sweep must NOT touch the gate row
@@ -2097,7 +2102,7 @@ def test_poller_closes_gate_story_whose_pr_merged(tmp_path, monkeypatch):
             # someone merges the PR in Gitea anyway: the next sweep sees
             # merged and closes the story done, error cleared
             server.pulls[7] = {"merged": True, "mergeable": True, "state": "open"}
-            done = wait_status(client, sid, ("done",), timeout=90.0)
+            done = wait_for_status(client, sid, ("done",))
             assert done["error"] is None
             assert done["pr_index"] == 7
     finally:
@@ -2145,7 +2150,7 @@ def test_merge_conflict_needs_two_consecutive_false_polls(tmp_path, monkeypatch)
             assert still["status"] == "landing", still
 
             # …the second consecutive one is
-            gate = wait_status(client, sid, ("human_review",), timeout=90.0)
+            gate = wait_for_status(client, sid, ("human_review",))
             assert gate["error"] == "land failed: merge conflict"
     finally:
         server.shutdown()
@@ -2183,7 +2188,7 @@ def test_retry_land_posts_the_update_endpoint_and_relands(tmp_path, monkeypatch)
             sid = story["id"]
             run_to_human_review(client, sid)
             client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
-            gate = wait_status(client, sid, ("human_review",), timeout=90.0)
+            gate = wait_for_status(client, sid, ("human_review",))
             assert gate["error"] == "land failed: merge conflict"
 
             # the operator fixed the base: retry re-lands without re-pushing
@@ -2207,7 +2212,7 @@ def test_retry_land_posts_the_update_endpoint_and_relands(tmp_path, monkeypatch)
 
             # and the poller carries it to done once the PR merges
             server.pulls[7] = {"merged": True, "mergeable": True, "state": "open"}
-            done = wait_status(client, sid, ("done",))
+            done = wait_for_status(client, sid, ("done",))
             assert done["error"] is None
     finally:
         server.shutdown()
@@ -2249,7 +2254,7 @@ def test_retry_land_on_merged_pr_returns_done_not_409(tmp_path, monkeypatch):
             sid = story["id"]
             run_to_human_review(client, sid)
             client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
-            gate = wait_status(client, sid, ("human_review",), timeout=90.0)
+            gate = wait_for_status(client, sid, ("human_review",))
             assert gate["error"] == "land failed: merge conflict"
 
             # HARD-off the scheduler across the retry: the landing poller ALSO
@@ -2331,7 +2336,7 @@ def test_retry_land_on_up_to_date_500_reruns_ci_and_lands(tmp_path, monkeypatch)
             sid = story["id"]
             run_to_human_review(client, sid)
             client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
-            gate = wait_status(client, sid, ("human_review",), timeout=90.0)
+            gate = wait_for_status(client, sid, ("human_review",))
             assert gate["error"] == "land failed: merge conflict"
 
             # the operator fixed the base, but the branch already contains
@@ -2386,7 +2391,7 @@ def test_retry_land_on_up_to_date_500_reruns_ci_and_lands(tmp_path, monkeypatch)
                 "statuses": [{"status": "success", "description": "lint ok"}],
             }
             server.pulls[7] = {"merged": True, "mergeable": True, "state": "open"}
-            done = wait_status(client, sid, ("done",))
+            done = wait_for_status(client, sid, ("done",))
             assert done["error"] is None
     finally:
         server.shutdown()
@@ -2432,7 +2437,7 @@ def test_retry_land_other_500_on_update_still_transient_fails(tmp_path, monkeypa
             sid = story["id"]
             run_to_human_review(client, sid)
             client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
-            gate = wait_status(client, sid, ("human_review",), timeout=90.0)
+            gate = wait_for_status(client, sid, ("human_review",))
             assert gate["error"] == "land failed: merge conflict"
 
             # HARD-off the scheduler: with the 500s answering, a concurrent
@@ -2511,7 +2516,7 @@ def test_landing_story_survives_its_project_losing_pr_config(tmp_path, monkeypat
             client.patch(
                 f"/api/v1/projects/{pid}", json={"pr_api_base": None}
             )
-            gate = wait_status(client, sid, ("human_review",), timeout=90.0)
+            gate = wait_for_status(client, sid, ("human_review",))
             assert gate["error"] == "land failed: pull request configuration missing"
             assert gate["pr_index"] == 7  # the PR facts survive, retry-land can use them
 
@@ -2525,7 +2530,7 @@ def test_landing_story_survives_its_project_losing_pr_config(tmp_path, monkeypat
             ).json()
             assert re_land["status"] == "landing", re_land
             server.pulls[7] = {"merged": True, "mergeable": True, "state": "open"}
-            done = wait_status(client, sid, ("done",))
+            done = wait_for_status(client, sid, ("done",))
             assert done["error"] is None
     finally:
         server.shutdown()
@@ -2777,7 +2782,7 @@ def test_land_race_updates_the_branch_and_lands_by_itself(tmp_path, monkeypatch)
 
             # the new CI run lands it: the PR merges, the story closes done
             server.pulls[7] = {"merged": True, "mergeable": True, "state": "open"}
-            done = wait_status(client, sid, ("done",), timeout=90.0)
+            done = wait_for_status(client, sid, ("done",))
             assert done["error"] is None
             assert done["pr_index"] == 7
             assert len(_update_calls(server)) == 1
@@ -2816,7 +2821,7 @@ def test_land_race_red_test_context_bounces_to_the_gate(tmp_path, monkeypatch):
                     },
                 ],
             }
-            gate = wait_status(client, sid, ("human_review",), timeout=90.0)
+            gate = wait_for_status(client, sid, ("human_review",))
             assert gate["error"].startswith("land failed:")
             assert _update_calls(server) == []
             assert _race_notes(client.get(f"/api/v1/stories/{sid}").json()) == []
@@ -2855,7 +2860,7 @@ def test_land_race_land_failure_without_the_marker_bounces(tmp_path, monkeypatch
                     },
                 ],
             }
-            gate = wait_status(client, sid, ("human_review",), timeout=90.0)
+            gate = wait_for_status(client, sid, ("human_review",))
             assert gate["error"].startswith("land failed:")
             assert _update_calls(server) == []
             assert _race_notes(client.get(f"/api/v1/stories/{sid}").json()) == []
@@ -2880,7 +2885,7 @@ def test_land_race_not_behind_bounces_to_the_gate(tmp_path, monkeypatch):
             approved,
         ):
             server.statuses[approved["pushed_sha"]] = _race_statuses()
-            gate = wait_status(client, sid, ("human_review",), timeout=90.0)
+            gate = wait_for_status(client, sid, ("human_review",))
             assert gate["error"].startswith("land failed:")
             assert _update_calls(server) == []
             assert _race_notes(client.get(f"/api/v1/stories/{sid}").json()) == []
@@ -2916,7 +2921,7 @@ def test_land_race_gives_up_after_three_updates(tmp_path, monkeypatch):
             server.statuses["aaa-updated-updated-updated"] = _race_statuses()
             server.statuses["aaa" + "-updated" * 4] = _race_statuses()
 
-            gate = wait_status(client, sid, ("human_review",), timeout=90.0)
+            gate = wait_for_status(client, sid, ("human_review",))
             assert gate["error"] == (
                 "land failed: main moved during land (3 re-land attempts used)"
                 "; 1 other merges during its attempts"
@@ -2972,7 +2977,7 @@ def test_land_race_update_refused_on_a_merged_pr_closes_done(
             tmp_path, monkeypatch, server, "refused-merged.db"
         ) as (client, sid, approved):
             server.statuses["aaa"] = _race_statuses()
-            done = wait_status(client, sid, ("done",), timeout=90.0)
+            done = wait_for_status(client, sid, ("done",))
             assert done["error"] is None
             assert done["pr_index"] == 7
             # the refused update DID fire — this is the 422-then-done path
@@ -3001,7 +3006,7 @@ def test_land_race_update_refused_with_a_real_conflict_parks_at_the_gate(
             tmp_path, monkeypatch, server, "refused-conflict.db"
         ) as (client, sid, approved):
             server.statuses["aaa"] = _race_statuses()
-            gate = wait_status(client, sid, ("human_review",), timeout=90.0)
+            gate = wait_for_status(client, sid, ("human_review",))
             assert gate["error"].startswith("land failed:")
             assert "cannot update branch" in gate["error"]
             # exactly one attempt was made and no race note was recorded
@@ -3045,7 +3050,7 @@ def test_land_race_proven_by_pr_payload_merge_base_without_compare(
             assert len(notes) == 1
             assert notes[0]["reason"].startswith("main moved during land, relanding")
             server.pulls[7] = {"merged": True, "mergeable": True, "state": "open"}
-            done = wait_status(client, sid, ("done",), timeout=90.0)
+            done = wait_for_status(client, sid, ("done",))
             assert done["error"] is None
             assert len(_update_calls(server)) == 1
     finally:
@@ -3084,7 +3089,7 @@ def test_land_race_stale_head_is_not_a_verdict_until_the_dwell_runs_out(
             time.sleep(0.5)
             current = client.get(f"/api/v1/stories/{sid}").json()
             assert current["status"] == "landing", current
-            gate = wait_status(client, sid, ("human_review",), timeout=90.0)
+            gate = wait_for_status(client, sid, ("human_review",))
             assert gate["error"] == (
                 "land failed: main moved during land; "
                 "branch update did not move the PR head"
@@ -3251,7 +3256,7 @@ def test_land_green_up_to_date_500_merges_the_pr_itself(tmp_path, monkeypatch):
             approved,
         ):
             server.statuses["aaa"] = _green_statuses()
-            done = wait_status(client, sid, ("done",), timeout=90.0)
+            done = wait_for_status(client, sid, ("done",))
             assert done["error"] is None
             assert len(_update_calls(server)) == 1, server.requests
             merges = _merge_calls(server)
@@ -3275,7 +3280,7 @@ def test_land_green_other_500_parks_without_merging(tmp_path, monkeypatch):
             approved,
         ):
             server.statuses["aaa"] = _green_statuses()
-            parked = wait_status(client, sid, ("human_review",), timeout=90.0)
+            parked = wait_for_status(client, sid, ("human_review",))
             assert parked["error"].startswith("land failed:")
             assert "500" in parked["error"]
             assert _merge_calls(server) == []
@@ -3296,7 +3301,7 @@ def test_land_green_up_to_date_refused_merge_parks(tmp_path, monkeypatch):
             approved,
         ):
             server.statuses["aaa"] = _green_statuses()
-            parked = wait_status(client, sid, ("human_review",), timeout=90.0)
+            parked = wait_for_status(client, sid, ("human_review",))
             assert parked["error"].startswith("land failed:")
             assert "merge refused" in parked["error"]
             assert len(_merge_calls(server)) == 1
@@ -3423,7 +3428,7 @@ def test_land_green_merged_pr_closes_done_with_zero_updates(tmp_path, monkeypatc
             approved,
         ):
             server.statuses["aaa"] = _green_statuses()
-            done = wait_status(client, sid, ("done",), timeout=90.0)
+            done = wait_for_status(client, sid, ("done",))
             assert done["error"] is None
             assert done["pr_index"] == 7
             assert _update_calls(server) == []
@@ -3465,7 +3470,7 @@ def test_land_green_in_progress_merge_inside_the_dwell_never_updates(
 
             # the human merge lands well inside the dwell
             server.pulls[7] = {"merged": True, "mergeable": True, "state": "open"}
-            done = wait_status(client, sid, ("done",), timeout=90.0)
+            done = wait_for_status(client, sid, ("done",))
             assert done["error"] is None
             assert _update_calls(server) == [], server.requests
     finally:
@@ -3768,13 +3773,13 @@ def _merged_gate(tmp_path, monkeypatch):
                     json={"title": "feature", "execution": "headless", "project_id": pid},
                 ).json()["id"]
                 client.post(f"/api/v1/stories/{sid}/queue")
-                wait_status(client, sid, ("human_review",))  # spec gate
+                wait_for_status(client, sid, ("human_review",))  # spec gate
                 client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
                 deadline = time.time() + 90
                 while not (Path(repo) / ".fubala-worktrees" / sid).exists():
                     assert time.time() < deadline, "code stage never started"
                     time.sleep(0.05)
-                wait_status(client, sid, ("human_review",))  # code gate
+                wait_for_status(client, sid, ("human_review",))  # code gate
                 # HARD-off the scheduler: only the explicit calls below act
                 client.portal.call(client.app.state.story_runner.stop)
                 from app.db import session_scope

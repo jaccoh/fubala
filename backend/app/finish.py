@@ -204,6 +204,9 @@ class _Ctx:
     push: bool
     target: str
     base_ref: str | None
+    approved_sha: str | None
+    land_base_sha: str | None
+    notes: list[dict] | None = None  # filled by `_proof_context` only
 
 
 def _context(db: Session, story: Story) -> _Ctx:
@@ -236,7 +239,25 @@ def _load_context(db: Session, story: Story) -> _Ctx:
     target = story_target_branch(db, story)
     if not target and push:
         target = project.pr_base_branch
-    return _Ctx(story.id, root, repo, env, push, target, story.base_ref)
+    return _Ctx(
+        story.id,
+        root,
+        repo,
+        env,
+        push,
+        target,
+        story.base_ref,
+        story.approved_sha,
+        story.land_base_sha,
+    )
+
+
+def _proof_context(db: Session, story: Story) -> _Ctx:
+    """`_load_context` with the story's notes: all a proof needs from the
+    database. No git."""
+    ctx = _load_context(db, story)
+    ctx.notes = _notes(db, story.id)
+    return ctx
 
 
 def _resolve_target(ctx: _Ctx) -> None:
@@ -270,18 +291,18 @@ def _notes(db: Session, story_id: str) -> list[dict]:
     return out
 
 
-def _confirmed(db: Session, story: Story) -> bool:
+def _confirmed(ctx: _Ctx) -> bool:
     """Did an own-work check pass for the stored approved_sha?"""
     return any(
-        data.get("approval") is True and data.get("approved_sha") == story.approved_sha
-        for data in _notes(db, story.id)
+        data.get("approval") is True and data.get("approved_sha") == ctx.approved_sha
+        for data in ctx.notes
     )
 
 
-def _recorded_merges(db: Session, story_id: str) -> set[str]:
+def _recorded_merges(ctx: _Ctx) -> set[str]:
     return {
         str(data["merge_sha"])
-        for data in _notes(db, story_id)
+        for data in ctx.notes
         if data.get("conflict_round") is True and data.get("merge_sha")
     }
 
@@ -334,14 +355,14 @@ def note_unknown(db: Session, story: Story, proof: Proof) -> None:
     db.commit()
 
 
-def _old_tips(db: Session, story: Story, ctx: _Ctx) -> list[str]:
+def _old_tips(ctx: _Ctx) -> list[str]:
     """Target tips known from before the landing, for a fast-forward, which
     leaves no commit naming the old target. A tip that holds the approved
     commit is from after it."""
-    approved = story.approved_sha or ""
-    tips = [ctx.base_ref, story.land_base_sha] + [
+    approved = ctx.approved_sha or ""
+    tips = [ctx.base_ref, ctx.land_base_sha] + [
         data.get("target_sha")
-        for data in _notes(db, story.id)
+        for data in ctx.notes
         if data.get("approval") is True and data.get("approved_sha") == approved
     ]
     old = []
@@ -366,7 +387,8 @@ def _after_landing(ctx: _Ctx, sha: str) -> bool | None:
 def check_approval(db: Session, story: Story, head: str) -> None:
     """The own-work check of an approve. NoOwnWorkError refuses it; RemoteError
     (or PullRequestError) means it cannot be checked."""
-    ctx = _context(db, story)
+    ctx = _proof_context(db, story)
+    _resolve_target(ctx)
     sides = [workspaces.tracking(ctx.target)]
     try:
         workspaces.fetch_target_strict(ctx.root, ctx.target, ctx.repo, ctx.env)
@@ -390,7 +412,7 @@ def check_approval(db: Session, story: Story, head: str) -> None:
     holds = landed = False
     if approved:
         holds = workspaces.is_ancestor(ctx.root, approved, head)
-        landed = _confirmed(db, story) or _after_landing(ctx, approved)
+        landed = _confirmed(ctx) or _after_landing(ctx, approved)
         if holds and landed is True:
             return
     # refuse only when both checks certainly fail
@@ -431,10 +453,11 @@ def check_commits(db: Session, story: Story, head: str) -> tuple[bool | None, li
     if head == approved:
         return True, []
     try:
-        ctx = _context(db, story)
+        ctx = _proof_context(db, story)
+        _resolve_target(ctx)
     except (workspaces.WorkspaceError, forge_errors.PullRequestError) as e:
         return None, [f"cannot tell where the story lands: {e}"]
-    recorded = _recorded_merges(db, story.id)
+    recorded = _recorded_merges(ctx)
 
     def run() -> tuple[bool | None, list[str]]:
         try:
@@ -556,19 +579,32 @@ def fetched_head(db: Session, story: Story) -> str:
 # ---- proofs -----------------------------------------------------------------
 
 
-def prove_sha(db: Session, story: Story) -> Proof:
-    """approved_sha itself is on the remote target."""
-    approved = story.approved_sha
-    if not approved:
+def _load_proof(db: Session, story: Story) -> _Ctx | Proof:
+    """The database part of a proof; a `Proof` when it is already decided."""
+    if not story.approved_sha:
         return Proof(False, why="unapproved")
     try:
-        ctx = _context(db, story)
+        return _proof_context(db, story)
+    except (workspaces.WorkspaceError, forge_errors.PullRequestError) as e:
+        return _unknown(str(e))
+
+
+def prove_sha(db: Session, story: Story) -> Proof:
+    """approved_sha itself is on the remote target."""
+    ctx = _load_proof(db, story)
+    return ctx if isinstance(ctx, Proof) else _sha_proof(ctx)
+
+
+def _sha_proof(ctx: _Ctx) -> Proof:
+    approved = ctx.approved_sha
+    try:
+        _resolve_target(ctx)
         on = _on_target(ctx, approved)
         if on is None:
             return _unknown(_UNREADABLE)
         if not on:
             return Proof(False, sha=approved, branch=ctx.target, why="unmerged")
-        if not _confirmed(db, story):
+        if not _confirmed(ctx):
             own = _after_landing(ctx, approved)
             if own is not True:
                 return _unknown() if own is None else Proof(False, why="no_changes")
@@ -616,22 +652,25 @@ def prove_pr(
     db: Session, story: Story, merge_sha: str | None, head_sha: str | None
 ) -> Proof:
     """A merged PR: its merge commit is on the target and landed the approved work."""
-    approved = story.approved_sha
-    if not approved:
-        return Proof(False, why="unapproved")
+    ctx = _load_proof(db, story)
+    return ctx if isinstance(ctx, Proof) else _pr_proof(ctx, merge_sha, head_sha)
+
+
+def _pr_proof(ctx: _Ctx, merge_sha: str | None, head_sha: str | None) -> Proof:
+    approved = ctx.approved_sha
     if not merge_sha:
-        proof = prove_sha(db, story)
+        proof = _sha_proof(ctx)
         if proof.why == "unmerged":
             return Proof(False, sha=approved, branch=proof.branch, why="missing")
         return proof
     try:
-        ctx = _context(db, story)
+        _resolve_target(ctx)
         on = _on_target(ctx, str(merge_sha))
         if on is None:
             return _unknown(_UNREADABLE)
         if not on:
             return Proof(False, sha=str(merge_sha), branch=ctx.target, why="missing")
-        _fetch(ctx, f"fubala/{story.id}")  # best effort: the forge may have deleted it
+        _fetch(ctx, f"fubala/{ctx.story_id}")  # best effort: the forge may have deleted it
         merge = workspaces.resolve_sha(ctx.root, str(merge_sha))
         found = {"sha": merge, "branch": ctx.target, "approved": approved}
         if not workspaces.resolve_sha(ctx.root, approved):
@@ -648,9 +687,9 @@ def prove_pr(
             return Proof(False, why="older_head", head=landed, **found)
         sides = workspaces.parents(ctx.root, merge)
         # the target as it was before the landing: M^1, unless a fast-forward
-        onto = sides[:1] if landed != merge else _old_tips(db, story, ctx)
+        onto = sides[:1] if landed != merge else _old_tips(ctx)
         ok, bad = workspaces.only_target_merges(
-            ctx.root, approved, landed, onto, _recorded_merges(db, story.id)
+            ctx.root, approved, landed, onto, _recorded_merges(ctx)
         )
         if ok is None:
             return _unknown()
@@ -659,7 +698,7 @@ def prove_pr(
         if landed != merge:
             own = workspaces.own_work(ctx.root, approved, sides[0])
         else:
-            own = True if _confirmed(db, story) else _after_landing(ctx, approved)
+            own = True if _confirmed(ctx) else _after_landing(ctx, approved)
         if own is not True:
             return _unknown() if own is None else Proof(False, why="no_changes", **found)
         return Proof(True, **found)
@@ -679,7 +718,8 @@ def prove_member(
     if not approved or not pushed:
         return Proof(False, why="unapproved")
     try:
-        ctx = _context(db, story)
+        ctx = _proof_context(db, story)
+        _resolve_target(ctx)
         fetched = _fetch(ctx)
         if fetched is False:
             return Proof(False, branch=ctx.target, why="target_absent")
@@ -731,8 +771,8 @@ def prove_member(
             ctx.root,
             approved,
             pushed,
-            before or _old_tips(db, story, ctx),
-            _recorded_merges(db, story.id),
+            before or _old_tips(ctx),
+            _recorded_merges(ctx),
         )
         if ok is None:
             return _unknown()
@@ -752,20 +792,32 @@ def prove_member(
 def prove_confirm(db: Session, story: Story, merge_sha: str) -> Proof:
     """A named commit on the remote target is the one that landed the approved
     work: the proof of a merged PR whose head is the approved commit."""
-    approved = story.approved_sha
-    if not approved:
-        return Proof(False, why="unapproved")
-    proof = prove_pr(db, story, merge_sha, approved)
+    return confirm_proof(_load_proof(db, story), merge_sha)
+
+
+def confirm_context(db: Session, story: Story) -> _Ctx | Proof:
+    """What `confirm_proof` needs, readable after the session closes."""
+    ctx = _load_proof(db, story)
+    if isinstance(ctx, _Ctx) and ctx.repo is not None:
+        db.expunge(ctx.repo)
+    return ctx
+
+
+def confirm_proof(ctx: _Ctx | Proof, merge_sha: str) -> Proof:
+    """`prove_confirm` without a session: git only."""
+    if isinstance(ctx, Proof):
+        return ctx
+    approved = ctx.approved_sha
+    proof = _pr_proof(ctx, merge_sha, approved)
     if proof.why != "mismatch":
         return proof
     # a squash that took in later commits matches the branch tip, not the approval
     try:
-        ctx = _context(db, story)
-        branch = f"fubala/{story.id}"
+        branch = f"fubala/{ctx.story_id}"
         if _fetch(ctx, branch) is True:
             tip = workspaces.resolve_sha(ctx.root, workspaces.tracking(branch))
             if tip and tip != approved:
-                return prove_pr(db, story, merge_sha, tip)
+                return _pr_proof(ctx, merge_sha, tip)
     except (workspaces.WorkspaceError, forge_errors.PullRequestError) as e:
         return _unknown(str(e))
     return proof
@@ -782,7 +834,8 @@ def prove_audit(db: Session, story: Story, fetched: dict) -> Proof:
     if not sha:
         return _unknown("no approved or pushed commit recorded")
     try:
-        ctx = _context(db, story)
+        ctx = _proof_context(db, story)
+        _resolve_target(ctx)
         key = (ctx.root, ctx.target)
         if key not in fetched:
             fetched[key] = _fetch(ctx)
@@ -798,7 +851,7 @@ def prove_audit(db: Session, story: Story, fetched: dict) -> Proof:
             return _unknown()
         if not on:
             return Proof(False, why=f"the {kind} commit {sha[:12]} is not on {ctx.target}")
-        if not (approved and _confirmed(db, story)):
+        if not (approved and _confirmed(ctx)):
             own = _after_landing(ctx, sha)
             if own is not True:
                 return _unknown(

@@ -9,13 +9,13 @@ driven by a fake that emits the block.
 import time
 
 from conftest import MINIMAL_SPEC, FakeGateway
+from headless_helpers import wait_for_status
 from test_headless import (
     _events,
     _headless_client,
     _init_repo,
     _notes,
     _seed_provider,
-    _wait_for_status,
 )
 
 from app.failfast import (
@@ -102,7 +102,7 @@ def test_runtime_system_prompts_carry_the_rules(tmp_path, monkeypatch):
             json={"title": "t", "project_id": proj["id"], "model": model},
         ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
-        _wait_for_status(client, story["id"], "human_review", 60)
+        wait_for_status(client, story["id"], "human_review")
         spec_call = next(
             c for c in gw.calls if str(c["messages"][-1]["content"]).startswith("=== SPEC")
         )
@@ -193,7 +193,7 @@ def test_spec_fails_deliberately(tmp_path, monkeypatch):
     client = _headless_client(tmp_path, monkeypatch, gw, "ok", app_gateway=gw)
     try:
         sid = _headless_story(client, tmp_path)
-        _wait_for_status(client, sid, "failed", 60)
+        wait_for_status(client, sid, "failed")
         final = assert_deliberate(client, sid, tokens=42, phase="spec")
         assert final["spec"] in (None, "")
         spec_calls = [
@@ -209,9 +209,9 @@ def test_headless_coder_fails_deliberately(tmp_path, monkeypatch):
     client = _headless_client(tmp_path, monkeypatch, None, "failblock", app_gateway=gw)
     try:
         sid = _headless_story(client, tmp_path)
-        _wait_for_status(client, sid, "human_review", 60)
+        wait_for_status(client, sid, "human_review")
         client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
-        _wait_for_status(client, sid, "failed", 60)
+        wait_for_status(client, sid, "failed")
         assert_deliberate(client, sid, tokens=240, phase="coder")
         rounds = [
             e for e in _events(client, sid, "note")
@@ -234,7 +234,7 @@ def test_crash_fail_is_not_deliberate(tmp_path, monkeypatch):
     client = _headless_client(tmp_path, monkeypatch, None, "ok", app_gateway=Boom())
     try:
         sid = _headless_story(client, tmp_path)
-        final = _wait_for_status(client, sid, "failed", 60)
+        final = wait_for_status(client, sid, "failed")
         assert final["fail_kind"] is None
         assert final["deliberate_fail_count"] == 0 and final["last_fail_tokens"] is None
     finally:
@@ -246,9 +246,9 @@ def test_headless_crash_fail_is_marked_and_not_counted(tmp_path, monkeypatch):
     try:
         _seed_provider(client)
         sid = _headless_story(client, tmp_path)
-        _wait_for_status(client, sid, "human_review", 60)
+        wait_for_status(client, sid, "human_review")
         client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
-        final = _wait_for_status(client, sid, "failed", 120)
+        final = wait_for_status(client, sid, "failed")
         assert final["fail_kind"] == "headless_crash"
         assert final["deliberate_fail_count"] == 0 and final["last_fail_tokens"] is None
         assert "headless exit 3: no result event; ran " in final["error"]
@@ -273,7 +273,7 @@ def test_retry_clears_fail_kind_and_keeps_the_count(tmp_path, monkeypatch):
     client = _headless_client(tmp_path, monkeypatch, gw, "ok", app_gateway=gw)
     try:
         sid = _headless_story(client, tmp_path)
-        _wait_for_status(client, sid, "failed", 60)
+        wait_for_status(client, sid, "failed")
         # scheduler hard-off: a tick must not re-pick the story and fail it again
         client.portal.call(client.app.state.story_runner.stop)
         res = client.post(f"/api/v1/stories/{sid}/queue")

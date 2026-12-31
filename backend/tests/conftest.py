@@ -97,6 +97,8 @@ def pytest_collection_finish(session):
     _exit_on_foreign_engine()
 
 
+import finish_guard_helpers  # noqa: E402
+
 from app import retention, settings_store  # noqa: E402
 from app.db import init_db, session_scope  # noqa: E402
 from app.main import create_app  # noqa: E402
@@ -268,20 +270,51 @@ def pytest_runtest_logfinish(nodeid, location):
         _memtrace()
 
 
+def _pg_admin(url):
+    """An AUTOCOMMIT engine for creating and dropping test schemas."""
+    return create_engine(
+        url.replace("postgresql://", "postgresql+psycopg://", 1),
+        isolation_level="AUTOCOMMIT",
+    )
+
+
 @pytest.fixture(scope="session")
 def _pg_admin_engine():
     url = os.environ.get(TEST_PG_ENV)
     if not url:
         yield None
         return
-    engine = create_engine(
-        url.replace("postgresql://", "postgresql+psycopg://", 1)
-        if url.startswith("postgresql://")
-        else url,
-        isolation_level="AUTOCOMMIT",
-    )
+    engine = _pg_admin(url)
     yield engine
     engine.dispose()
+
+
+@contextlib.contextmanager
+def _pg_schemas(admin, base, monkeypatch, prefix):
+    """Yields `new_schema()`, which creates a fresh schema and points
+    FUBALA_DATABASE_URL at it. All of them are dropped on exit."""
+    schemas: list[str] = []
+
+    def new_schema():
+        schema = f"{prefix}_{uuid.uuid4().hex}"
+        with admin.connect() as conn:
+            conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+        schemas.append(schema)
+        sep = "&" if "?" in base else "?"
+        monkeypatch.setenv(
+            "FUBALA_DATABASE_URL", f"{base}{sep}options=-csearch_path%3D{schema}"
+        )
+
+    try:
+        yield new_schema
+    finally:
+        for schema in schemas:
+            try:
+                with admin.connect() as conn:
+                    conn.execute(text("SET lock_timeout='5s'"))
+                    conn.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+            except Exception as exc:
+                _log.warning("could not drop schema %s: %s", schema, exc)
 
 
 @pytest.fixture(autouse=True)
@@ -298,27 +331,9 @@ def _postgres_schema_per_test(monkeypatch, _pg_admin_engine):
         yield lambda: None
         return
     base = os.environ[TEST_PG_ENV]
-    schemas: list[str] = []
-
-    def new_schema():
-        schema = f"t_{uuid.uuid4().hex}"
-        with _pg_admin_engine.connect() as conn:
-            conn.execute(text(f'CREATE SCHEMA "{schema}"'))
-        schemas.append(schema)
-        sep = "&" if "?" in base else "?"
-        monkeypatch.setenv(
-            "FUBALA_DATABASE_URL", f"{base}{sep}options=-csearch_path%3D{schema}"
-        )
-
-    new_schema()
-    yield new_schema
-    for schema in schemas:
-        try:
-            with _pg_admin_engine.connect() as conn:
-                conn.execute(text("SET lock_timeout='5s'"))
-                conn.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
-        except Exception as exc:
-            _log.warning("could not drop schema %s: %s", schema, exc)
+    with _pg_schemas(_pg_admin_engine, base, monkeypatch, "t") as new_schema:
+        new_schema()
+        yield new_schema
 
 
 @pytest.fixture
@@ -391,38 +406,31 @@ def _memory_pg_server():
 def memory_pg(monkeypatch, _memory_pg_server):
     """A fresh Postgres schema for one test, reached through FUBALA_DATABASE_URL."""
     base = _memory_pg_server
-    admin = create_engine(
-        base.replace("postgresql://", "postgresql+psycopg://", 1), isolation_level="AUTOCOMMIT"
-    )
-    schema = f"m_{uuid.uuid4().hex}"
-    with admin.connect() as conn:
-        conn.execute(text(f'CREATE SCHEMA "{schema}"'))
-    sep = "&" if "?" in base else "?"
-    monkeypatch.setenv("FUBALA_DATABASE_URL", f"{base}{sep}options=-csearch_path%3D{schema}")
-    yield
+    admin = _pg_admin(base)
     try:
-        with admin.connect() as conn:
-            conn.execute(text("SET lock_timeout='5s'"))
-            conn.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
-    except Exception as exc:
-        _log.warning("could not drop schema %s: %s", schema, exc)
+        with _pg_schemas(admin, base, monkeypatch, "m") as new_schema:
+            new_schema()
+            yield
+    finally:
+        admin.dispose()
 
 
 def pytest_terminal_summary(terminalreporter):
-    """One line that shows whether the memory tests really ran on Postgres."""
-    counts = {
-        outcome: sum(
-            1
-            for report in terminalreporter.stats.get(outcome, [])
-            if report.nodeid.startswith("tests/test_memory.py::")
-        )
-        for outcome in ("passed", "failed", "error", "skipped")
-    }
-    if any(counts.values()):
-        terminalreporter.write_line(
-            f"test_memory.py on Postgres: {counts['passed']} passed, "
-            f"{counts['failed'] + counts['error']} failed, {counts['skipped']} skipped"
-        )
+    """One line per memory test file that shows whether it really ran on Postgres."""
+    for file in ("test_memory.py", "test_memory_texts.py"):
+        counts = {
+            outcome: sum(
+                1
+                for report in terminalreporter.stats.get(outcome, [])
+                if report.nodeid.startswith(f"tests/{file}::")
+            )
+            for outcome in ("passed", "failed", "error", "skipped")
+        }
+        if any(counts.values()):
+            terminalreporter.write_line(
+                f"{file} on Postgres: {counts['passed']} passed, "
+                f"{counts['failed'] + counts['error']} failed, {counts['skipped']} skipped"
+            )
 
 
 class FakeGateway:
@@ -515,6 +523,35 @@ def _git_identity_is_the_suites_own(monkeypatch, tmp_path_factory):
 
     for k in workspaces.GIT_IDENT_KEYS:
         monkeypatch.delenv(k, raising=False)
+
+
+@pytest.fixture
+def production_identity():
+    """Opt-in marker: a test requesting this gets the real new-install seed and
+    the real `resolve_caller`."""
+
+
+@pytest.fixture(autouse=True)
+def _test_identity(request):
+    """The identity most tests are written against: no new-install seed, and
+    every caller is `legacy` while auth is off and no human token exists. Its own
+    MonkeyPatch: a test's `monkeypatch.undo()` must not drop it."""
+    if "production_identity" in request.fixturenames:
+        yield
+        return
+    from app import main
+
+    real = main.resolve_caller
+
+    def resolve(headers, settings, token_row, human_labels, actor=None):
+        if not settings.get("api_auth_enabled", False) and not human_labels:
+            return "legacy", True, None
+        return real(headers, settings, token_row, human_labels, actor)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(main, "resolve_caller", resolve)
+        patch.setattr(main, "seed_new_install", lambda engine: None)
+        yield
 
 
 @pytest.fixture
@@ -746,12 +783,24 @@ def stub_proof(monkeypatch):
         sha = story.approved_sha or story.pushed_sha or "stub"
         return finish.Proof(True, sha=sha, branch="main")
 
-    for name in ("prove_sha", "prove_pr", "prove_member"):
+    def proven_pr(db, story, merge_sha, head_sha):
+        proof = proven(db, story)
+        if merge_sha:
+            proof = finish.Proof(True, sha=str(merge_sha), branch=proof.branch)
+        return proof
+
+    for name in ("prove_sha", "prove_member"):
         monkeypatch.setattr(finish, name, proven)
+    monkeypatch.setattr(finish, "prove_pr", proven_pr)
     monkeypatch.setattr(
         finish,
         "prove_confirm",
         lambda db, story, sha: finish.Proof(True, sha=sha, branch="main"),
+    )
+    monkeypatch.setattr(
+        finish,
+        "confirm_proof",
+        lambda ctx, sha: finish.Proof(True, sha=sha, branch="main"),
     )
     monkeypatch.setattr(finish, "check_approval", lambda *args: None)
     monkeypatch.setattr(finish, "check_commits", lambda *args: (True, []))
@@ -759,3 +808,33 @@ def stub_proof(monkeypatch):
         finish, "fetched_head", lambda db, story: story.pushed_sha or "stub"
     )
     monkeypatch.setattr(workspaces, "merge_blocker", lambda root, story_id: None)
+
+
+@pytest.fixture
+def guard_world(tmp_path):
+    """A project root with a bare origin."""
+    root, bare = tmp_path / "root", tmp_path / "origin.git"
+    root.mkdir()
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
+    finish_guard_helpers.git(root, "init", "-q", "-b", "main")
+    finish_guard_helpers.commit_file(root, "README.md")
+    finish_guard_helpers.git(root, "remote", "add", "origin", str(bare))
+    finish_guard_helpers.git(root, "push", "-q", "origin", "main")
+    return root, bare
+
+
+@pytest.fixture
+def guard_client(tmp_path, monkeypatch):
+    monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "t.db"))
+    with TestClient(create_app()) as c:
+        yield c
+
+
+@pytest.fixture
+def idle_scheduler(monkeypatch):
+    """The stories here are in flight without a run: nothing may pick them up."""
+
+    async def idle(self, model_slots):
+        pass
+
+    monkeypatch.setattr(StoryRunner, "_tick", idle)

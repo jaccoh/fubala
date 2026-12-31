@@ -16,9 +16,9 @@ from fastapi.testclient import TestClient
 from headless_helpers import (
     TakeInGW,
     _takein_story_to_review_gate,
-    _takein_wait_status,
     cli_prompts,
     use_script_fake,
+    wait_for_status,
 )
 from test_execution import init_repo
 from test_run_verify_tool import ScriptedGW
@@ -28,6 +28,7 @@ from app.main import create_app
 AI_REASON = "point 1 unaddressed: the stop still cancels one quarter"
 HUMAN_REASON = "1. cancel the whole segment 2. keep it across a restart"
 REWRITE_CONTENT = "X = 2  # reworked\n"
+COUNT_FLAG = "ran 11732 tests, main ran 14755"
 
 
 class _ReviewGW(TakeInGW):
@@ -102,8 +103,8 @@ def _coder_prompts(source: RecordingGW | Path) -> list[str]:
     return out
 
 
-def _wait_human_review(client, sid, name, timeout=40.0):  # noqa: ANN001
-    cur = _takein_wait_status(client, sid, ("human_review", "failed"), timeout)
+def _wait_human_review(client, sid, name):  # noqa: ANN001
+    cur = wait_for_status(client, sid, ("human_review", "failed"))
     assert cur["status"] == "human_review", f"{name}: {cur.get('error')}"
     return cur
 
@@ -204,3 +205,74 @@ def test_proc_cleanup_notes_are_never_human_reject_reasons(tmp_path):
         db.commit()
         assert _code_gate_reasons(db, "s1") == ["X"]
         assert [f.reason for f in r._reject_feedback(db, "s1")] == ["X"]
+
+
+def test_stored_test_count_notes_are_never_human_reject_reasons(tmp_path):
+    """The advisory test-count note stored before it had `feedback: False`."""
+    from sqlmodel import Session
+    from test_proc_groups import _make_runner
+
+    from app.models import Project, Story, StoryStatus
+    from app.runner import (
+        _code_gate_reasons,
+        _coder_feedback,
+        record_event,
+    )
+
+    r = _make_runner(tmp_path)
+    with Session(r.engine) as db:
+        db.add(Project(id="p1", name="demo", root=str(tmp_path)))
+        db.add(Story(id="s1", title="t", status=StoryStatus.AI_REVIEW, project_id="p1"))
+        record_event(db, "s1", "spec_approved", {})
+        record_event(db, "s1", "note", {"phase": "verify", "reason": COUNT_FLAG})
+        db.commit()
+        assert _code_gate_reasons(db, "s1") == []
+        assert _coder_feedback(db, "s1") is None
+        assert [f for f in r._reject_feedback(db, "s1") if f.source == "operator"] == []
+        record_event(db, "s1", "note", {"reason": "X", "by": "coordinator"})
+        db.commit()
+        assert _code_gate_reasons(db, "s1") == ["X"]
+        assert _coder_feedback(db, "s1") == "(from coordinator): X"
+        assert [f.reason for f in r._reject_feedback(db, "s1")] == ["X"]
+
+
+def test_a_test_count_drop_never_reaches_a_prompt(tmp_path, monkeypatch, legacy_review):
+    """The count flag is advice to the lead: stored on the verify result, never
+    a reason for the reviewer or the coder."""
+    from sqlmodel import Session, select
+
+    from app.models import Story, StoryEvent, StoryStatus
+
+    repo = init_repo(tmp_path)
+    monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "cfp4.db"))
+    command = "echo '3 passed in 0.10s'"
+    gw = _ReviewGW([f"VERDICT: REJECTED - {AI_REASON}"],
+                   rewrite_content=REWRITE_CONTENT)
+    log = use_script_fake(tmp_path, monkeypatch, gw)
+    app = create_app(gateway=gw)
+    with TestClient(app) as client:
+        with Session(app.state.engine) as db:
+            db.add(Story(
+                id="seed", title="seed", status=StoryStatus.DONE,
+                verify_result=json.dumps(
+                    {"passed": True, "command": command, "counts": {"ran": 5000}}
+                ),
+            ))
+            db.commit()
+        sid = _takein_story_to_review_gate(client, repo, "drop", verify_command=command)
+        story = client.get(f"/api/v1/stories/{sid}").json()
+        with Session(app.state.engine) as db:
+            notes = [
+                json.loads(e.data)
+                for e in db.exec(select(StoryEvent).where(
+                    StoryEvent.story_id == sid, StoryEvent.kind == "note"
+                )).all()
+            ]
+    flag = "ran 3 tests, main ran 5000"
+    reviews = [p for p in gw.prompts if p.startswith("=== CODE REVIEW REQUEST")]
+    coders = _coder_prompts(log)
+    assert len(reviews) >= 2 and len(coders) >= 2, (len(reviews), len(coders))
+    assert not [p for p in reviews if "## Human reject reasons to verify" in p]
+    assert not [p for p in coders if flag in p]
+    assert story["verify_result"]["baseline"]["flag"] == flag
+    assert {"phase": "verify", "reason": flag, "feedback": False} in notes

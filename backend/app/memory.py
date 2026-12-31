@@ -1,5 +1,6 @@
 """Memory rules and search. Postgres only; the router refuses other engines."""
 
+import math
 import re
 import secrets
 from collections.abc import Iterator
@@ -9,6 +10,7 @@ from datetime import UTC, datetime
 from fastapi import HTTPException
 from psycopg.errors import QueryCanceled
 from sqlalchemy import (
+    Float,
     and_,
     case,
     cast,
@@ -43,9 +45,10 @@ from .models import EpicProject, Project, Story
 STATEMENT_TIMEOUT_MS = 2000
 SIMILAR_OVERLAP = 0.5  # Jaccard word overlap
 MAX_SIMILAR = 5
-RRF_K = 60
+CURRENT_FACTOR = 1.1  # a checked current fact that is not a landing
+TITLE_WORDS = 40  # a fact this short counts as its own title
 UNCONFIRMED_DAYS = 180  # for facts whose source Fubala cannot check
-TEXT_RANKED = 200  # rows kept per query: common words match thousands
+TEXT_RANKED = 200  # stories and briefs kept per query: common words match thousands
 SNIPPET_CHARS = 240
 # a story may have moved since it was indexed, so its own row decides
 TEXT_PROJECT = case(
@@ -598,41 +601,119 @@ def _search_words(conn: Connection, phrasing: str) -> list[str]:
     return list(kept) or words
 
 
-def _ranked(
-    conn: Connection, words: list[str], config: str, keys: tuple, rows, top: int | None = None
-) -> list[tuple]:
-    """`rows` that match any word, as (key, further columns, coverage, ts_rank),
-    best first: coverage is how many distinct words match. One index match per
-    word: testing every word on each row would decompress a large tsv once per
-    word. With `top`, only rows whose coverage can reach it get a ts_rank."""
-    regconfig = cast(literal(config), REGCONFIG)
-    table = keys[0].table
-    queries = [func.plainto_tsquery(regconfig, word) for word in dict.fromkeys(words)]
-    any_word = queries[0]
-    for query in queries[1:]:
-        any_word = any_word.op("||")(query)
-    matched = union_all(*(select(*keys).where(table.c.tsv.op("@@")(q)) for q in queries))
-    matched = matched.subquery()
-    counted = (
-        select(*matched.c, func.count().label("coverage")).group_by(*matched.c).subquery()
+def _query(config: str, word: str):
+    return func.plainto_tsquery(cast(literal(config), REGCONFIG), word)
+
+
+def _rarity(conn: Connection, words: list[str], config: str) -> dict[str, float]:
+    """Each word's weight, counted over all of memory_texts whatever the search
+    filters, so a word weighs the same in every search."""
+    count = select(func.count()).select_from(memory_texts)
+    matching = (
+        count.where(memory_texts.c.tsv.op("@@")(_query(config, word))).scalar_subquery()
+        for word in words
     )
-    found = (
-        rows.add_columns(
-            counted.c.coverage,
-            func.rank().over(order_by=counted.c.coverage.desc()).label("place"),
+    total, *found = conn.execute(select(count.scalar_subquery(), *matching)).one()
+    return {
+        word: math.log(1 + (total - n + 0.5) / (n + 0.5))
+        for word, n in zip(words, found, strict=True)
+    }
+
+
+def _scored(
+    conn: Connection,
+    rarity: dict[str, float],
+    words: list[str],
+    config: str,
+    keys: tuple,
+    rows,
+    title,
+    top: int | None = None,
+) -> list:
+    """(*key, further columns, score) of `rows` that match any word: the sum over
+    the matched words of rarity * (length_norm + 1 if the word is in `title`).
+    With `top`, the best row of each of the `top` best stories or briefs, best
+    first. One index match per word: testing every word on each row would
+    decompress a large tsv once per word."""
+    table = keys[0].table
+    words = list(dict.fromkeys(words))
+    numbers = range(len(words))
+    queries = [_query(config, word) for word in words]
+    matched = union_all(
+        *(
+            select(*keys, literal(n).label("word")).where(table.c.tsv.op("@@")(query))
+            for n, query in enumerate(queries)
         )
-        .join(counted, and_(*(key == counted.c[key.name] for key in keys)))
+    ).subquery()
+    by_key = [matched.c[key.name] for key in keys]
+    flags = (func.bool_or(matched.c.word == n).label(f"w{n}") for n in numbers)
+    hit = select(*by_key, *flags).group_by(*by_key).subquery()
+    # OFFSET 0 keeps Postgres from repeating the title's tsvector for every word
+    titled = (
+        rows.add_columns(
+            func.to_tsvector(cast(literal(config), REGCONFIG), title).label("title_tsv"),
+            *(hit.c[f"w{n}"] for n in numbers),
+        )
+        .join(hit, and_(*(key == hit.c[key.name] for key in keys)))
+        .offset(0)
         .subquery()
     )
-    rank = func.ts_rank(table.c.tsv, any_word)
-    query = (
-        select(*(column for column in found.c if column.name != "place"), rank)
-        .join_from(found, table, and_(*(key == found.c[key.name] for key in keys)))
-        .order_by(found.c.coverage.desc(), rank.desc(), *(found.c[key.name] for key in keys))
-    )
-    if top is not None:
-        query = query.where(found.c.place <= top).limit(top)
-    return conn.execute(query).all()
+    found = select(
+        *(column for column in titled.c if column.name != "title_tsv"),
+        *(titled.c.title_tsv.op("@@")(query).label(f"t{n}") for n, query in enumerate(queries)),
+    ).cte("found")
+    further = [c for c in found.c if c.name not in {f"{x}{n}" for x in "wt" for n in numbers}]
+
+    def total(source, length_norm):
+        terms = [
+            case(
+                (
+                    source.c[f"w{n}"],
+                    literal(rarity[word]) * (length_norm + case((source.c[f"t{n}"], 1), else_=0)),
+                ),
+                else_=0.0,
+            )
+            for n, word in enumerate(words)
+        ]
+        return cast(sum(terms[1:], terms[0]), Float)
+
+    def scored(source):
+        """`source`, rows of `found`, with their score; only here is a tsv read."""
+        length_norm = 1 / (1 + func.ln(1 + func.length(table.c.tsv) / 200.0))
+        measured = (
+            select(*source.c, length_norm.label("length_norm"))
+            .join_from(source, table, and_(*(key == source.c[key.name] for key in keys)))
+            .offset(0)
+            .subquery()
+        )
+        score = total(measured, measured.c.length_norm).label("score")
+        return select(*(measured.c[c.name] for c in further), score).subquery()
+
+    if top is None:
+        all_rows = scored(found)
+        return conn.execute(select(all_rows)).all()
+
+    def best(source, column: str):
+        """The `top` stories and briefs of `source`, each with its row highest in
+        `column`."""
+        story = func.coalesce(source.c.story_id, source.c.source_type + ":" + source.c.source_id)
+        order = (source.c[column].desc(), *(source.c[key.name] for key in keys))
+        place = func.row_number().over(partition_by=story, order_by=order)
+        placed = select(*source.c, place.label("place")).subquery()
+        return (
+            select(*(c for c in placed.c if c.name != "place"))
+            .where(placed.c.place == 1)
+            .order_by(placed.c[column].desc(), *(placed.c[key.name] for key in keys))
+            .limit(top)
+        )
+
+    # A score is at most its bound, the score at length_norm 1. So once `top`
+    # stories reach a score, a row with a lower bound cannot be among them.
+    bounded = select(*found.c, total(found, 1.0).label("bound")).cte("bounded")
+    probe = scored(best(bounded, "bound").subquery())
+    cut = select(case((func.count() == top, func.min(probe.c.score)), else_=0.0)).scalar_subquery()
+    in_reach = select(*bounded.c).where(bounded.c.bound >= cut).subquery()
+    return conn.execute(best(scored(in_reach), "score")).all()
 
 
 def _relevance(
@@ -640,35 +721,40 @@ def _relevance(
     word_lists: list[list[str]],
     fact_filters: list | None,
     text_filters: list | None,
-) -> tuple[dict[tuple, tuple], dict[tuple, str | None]]:
-    """A sort key per matching row, best first, and each text's story_id. Facts
-    and texts share one list per phrasing and configuration; the highest coverage
-    in any list counts before the sum of the reciprocal ranks, which alone would
-    reward a common word that occurs in several phrasings. Keys are
-    ("fact", id) or (source_type, source_id)."""
-    coverage: dict[tuple, int] = {}
+) -> tuple[dict[tuple, float], dict[tuple, str | None]]:
+    """The score of every matching row, its highest over all phrasings and
+    configurations, and each text's story_id. Keys are ("fact", id) or
+    (source_type, source_id). Per query only the best text of a story is kept."""
     scores: dict[tuple, float] = {}
     story_ids: dict[tuple, str | None] = {}
-    for words in word_lists:
-        for config in ("english", "dutch"):
-            merged = []  # (-coverage, -ts_rank, key)
+    all_words = list(dict.fromkeys(word for words in word_lists for word in words))
+    if not all_words:
+        return scores, story_ids
+    fact_text = memory_facts.c.doc["text"].astext
+    word_count = func.cardinality(func.regexp_split_to_array(func.btrim(fact_text), r"\s+"))
+    fact_title = case((word_count <= TITLE_WORDS, fact_text))
+    for config in ("english", "dutch"):
+        rarity = _rarity(conn, all_words, config)
+        for words in word_lists:
             if fact_filters is not None:
                 keys = (memory_facts.c.id,)
                 query = select(*keys).where(*fact_filters)
-                for fact_id, count, rank in _ranked(conn, words, config, keys, query):
-                    merged.append((-count, -rank, ("fact", fact_id)))
-            if text_filters is not None:
-                keys = (memory_texts.c.source_type, memory_texts.c.source_id)
-                query = _text_rows(*keys, memory_texts.c.story_id).where(*text_filters)
-                for *key, story_id, count, rank in _ranked(
-                    conn, words, config, keys, query, TEXT_RANKED
+                for fact_id, score in _scored(
+                    conn, rarity, words, config, keys, query, fact_title
                 ):
-                    merged.append((-count, -rank, tuple(key)))
-                    story_ids[tuple(key)] = story_id
-            for position, (count, _, key) in enumerate(sorted(merged), start=1):
-                coverage[key] = max(coverage.get(key, 0), -count)
-                scores[key] = scores.get(key, 0.0) + 1 / (RRF_K + position)
-    return {key: (-coverage[key], -scores[key], key) for key in scores}, story_ids
+                    key = ("fact", fact_id)
+                    scores[key] = max(scores.get(key, 0.0), score)
+            if text_filters is not None:
+                c = memory_texts.c
+                keys = (c.source_type, c.source_id)
+                query = _text_rows(*keys, c.story_id).where(*text_filters)
+                for *key, story_id, score in _scored(
+                    conn, rarity, words, config, keys, query, c.title, TEXT_RANKED
+                ):
+                    key = tuple(key)
+                    scores[key] = max(scores.get(key, 0.0), score)
+                    story_ids[key] = story_id
+    return scores, story_ids
 
 
 def _facts(conn: Connection, ids: list[str]) -> dict[tuple, dict]:
@@ -763,9 +849,9 @@ def _repeats_story(fact: dict, story_ids: set[str]) -> bool:
 def _one_per_story(
     keys: list[tuple], facts: dict[tuple, dict], story_ids: dict[tuple, str | None]
 ) -> tuple[list[tuple], dict[tuple, dict], set[tuple]]:
-    """A story with a matching landing appears once, at the place of its highest
-    hit among its landings and texts. Returns the keys, for each text kept the
-    landing whose state it carries, and the landings that stand in for a text."""
+    """A story appears once among its landings and texts, at the place of its best
+    hit. Returns the keys, for each text kept the landing whose state it carries,
+    and the landings that stand in for a text."""
 
     def story_of(key: tuple) -> str | None:
         if key[0] != "fact":
@@ -781,7 +867,7 @@ def _one_per_story(
     kept, marks, stand_ins, seen = [], {}, set(), set()
     for key in keys:
         story = story_of(key)
-        if story not in best:
+        if story is None:  # a brief, or a fact that is not a landing
             kept.append(key)
         elif story not in seen:
             seen.add(story)
@@ -791,7 +877,8 @@ def _one_per_story(
                     stand_ins.add(best[story])
             else:
                 kept.append(key)
-                marks[key] = facts[best[story]]
+                if story in best:
+                    marks[key] = facts[best[story]]
     return kept, marks, stand_ins
 
 
@@ -802,12 +889,13 @@ def search(
     text_filters: list | None,
     limit: int,
 ) -> list[dict]:
-    """Facts and texts in one order: more matched words first; at equal words
-    current, then doubtful, then candidates, landings and texts; then the rank
-    score. Replaced and retired facts are last; a None filter list leaves that
-    kind out. Checked facts take at most half of `limit` unless texts leave
-    places unused. A candidate that repeats a story in the answer is left out,
-    and a landed story appears once."""
+    """Facts and texts in one order: highest score first (see `_scored`; a current
+    fact that is not a landing gets CURRENT_FACTOR); at equal scores current, then
+    doubtful, then candidates, landings and texts. Replaced and retired facts are
+    last; a None filter list leaves that kind out. Checked facts take at most
+    half of `limit` unless texts leave places unused. A candidate that repeats a
+    story in the answer is left out, and a story appears once among its texts and
+    landing."""
     word_lists = [words for p in phrasings if (words := _search_words(conn, p))]
     relevance, story_ids = _relevance(conn, word_lists, fact_filters, text_filters)
     facts = _facts(conn, [key[1] for key in relevance if key[0] == "fact"])
@@ -818,8 +906,10 @@ def search(
         # a landing competes by relevance, or it would take a decision's place
         if not old and key in facts and facts[key]["landing"]:
             state = "candidate"
-        coverage, score, _ = relevance[key]
-        return old, coverage, STATE_ORDER[state], score, key
+        score = relevance[key]
+        if key in facts and state == "current":  # a landing is no longer "current"
+            score *= CURRENT_FACTOR
+        return old, -score, STATE_ORDER[state], key
 
     ranked = sorted((key for key in relevance if key[0] != "fact" or key in facts), key=order)
     ranked, marks, stand_ins = _one_per_story(ranked, facts, story_ids)

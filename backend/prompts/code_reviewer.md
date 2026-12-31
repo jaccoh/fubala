@@ -39,13 +39,13 @@ entries:
     ```json
     [{"path": "backend/app/x.py", "line": 42,
       "original": "    return a + b", "replacement": "    return a - b",
-      "tests": ["tests/test_x.py"]}]
+      "tests": ["backend/tests/test_x.py"]}]
     ```
 
 - `path` is relative to the worktree, a production file (never a test file,
   never `..`, never absolute); `line` is 1-based; `original` is that line
   exactly as it is in the file; `replacement` is ONE different line.
-- `tests` lists the test files that should fail when the line is wrong.
+- `tests` lists the test files (from the repository root) that should fail when the line is wrong.
 - Entries that break these rules are refused. No block, or only refused
   entries, means the review is incomplete.
 

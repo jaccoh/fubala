@@ -57,6 +57,32 @@ Merge settings are not project fields. No project can choose a merge method on a
 }
 ```
 
+### Two "latest" rows for one check name (Gitea v28.5.0)
+
+A commit can carry a `pending` and a `success` row with the same context, and the pending one
+blocks the merge. Read in the source at tag `v28.5.0`:
+
+- **Run statuses.** `createWorkflowCommitStatus` (`services/actions/commit_status.go`) hashes
+  `context + "\x00" + workflow file` into `context_hash`, so that two workflows with one name stay
+  apart. It reuses the context-only hash only when a row the Actions user made with that hash
+  already exists.
+- **API statuses.** `POST /statuses/{sha}` (`routers/api/v1/repo/status.go`, `NewCommitStatus`)
+  sets no hash, so `NewCommitStatus` (`models/git/commit_status.go`) uses
+  `HashCommitStatusContext(context)`, the hash of the context alone.
+- **Latest rows.** `GetLatestCommitStatus` (`models/git/commit_status.go`) takes the highest
+  index per `context_hash`. A run row and an API row of one context are two groups.
+- **Merge check.** `GetPullRequestCommitStatusState` and `MergeRequiredContextsCommitStatus`
+  (`services/pull/commit_status.go`) match those rows by context name, so both count.
+  `Combine` (`modules/commitstatus/commit_status.go`) is `success` only when all are; the
+  refusal is `Not all required status checks successful` (`services/pull/merge.go`, HTTP 405).
+
+So an API success never ends a run's pending row; only that run's own job does. Why the run's job
+did not end its row on PR 735 was not established.
+
+What Fubala does about it: a conflict round waits for the old head's CI run before it pushes the
+new head (`runner.py`, `_wait_for_old_run`). The land job, when this is all that blocks, merges a
+new head with the tested tree (`.gitea/workflows/ci.yml`).
+
 ## github
 
 Not yet live-tested.

@@ -5,7 +5,10 @@ import inspect
 import pytest
 from db_rows import read_rows
 from fastapi.testclient import TestClient
-from headless_helpers import use_script_fake
+from headless_helpers import (
+    use_script_fake,
+    wait_for_status,
+)
 from sqlmodel import Session, SQLModel, create_engine
 from test_delivery_push import (
     ScriptedGW,
@@ -13,7 +16,6 @@ from test_delivery_push import (
     _push_project,
     init_remote,
     init_repo,
-    wait_status,
 )
 from test_failed_lane import _as_legacy_failed, _fail_landing, _force_story_row, _shutdown
 
@@ -143,7 +145,7 @@ def test_reconcile_marks_a_self_healed_story(tmp_path, monkeypatch):
             failed = _as_legacy_failed(client, sid)
             _force_story_row(db_path, story_id=sid, pr_index=7)
             server.branches[f"fubala/{sid}"] = failed["pushed_sha"]
-            wait_status(client, sid, ("done",), timeout=30.0)
+            wait_for_status(client, sid, ("done",))
             detail = client.get(f"/api/v1/stories/{sid}").json()
             assert any(e.get("kind") == "land_reconciled" for e in detail["events"])
             rows = read_rows(db_path, "SELECT post_merge_state FROM stories WHERE id=:i", i=sid)

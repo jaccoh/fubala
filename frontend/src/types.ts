@@ -440,6 +440,8 @@ export interface AppSettings {
   worker_memory_request: string;
   worker_memory_limit: string;
   worker_test_memory_cap: string;
+  /** where runs execute; see the settings page text */
+  run_executor: "in_process" | "verify" | "pod";
   /** max coder runs on the backend node when the dev node is full; 0 = never */
   worker_fallback_parallel: number;
   /** daily retention sweep of the data volume (kill switch) */

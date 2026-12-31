@@ -22,7 +22,6 @@ from ..auth import (
     caller_role,
     generate_token,
     human_session_value,
-    is_loopback,
     require_human,
     require_human_token,
     session_value,
@@ -57,7 +56,17 @@ def _hint(token: str | None) -> str | None:
     return token[-4:] if token else None
 
 
-@router.post("/token", response_model=TokenOut)
+@router.post(
+    "/token",
+    response_model=TokenOut,
+    dependencies=[
+        Depends(
+            require_human(
+                "rotate API token", "ask a human to rotate the API token in Settings"
+            )
+        )
+    ],
+)
 def rotate_token(request: Request) -> TokenOut:
     """Generate a new token, replacing any existing one (rotate)."""
     previous = get_api_token(request.app.state.engine)
@@ -88,10 +97,20 @@ def rotate_builds_token(request: Request) -> TokenOut:
     return TokenOut(token=token, hint=_hint(token), rotated=previous is not None)
 
 
-@router.delete("/token", response_model=TokenStatus)
+@router.delete(
+    "/token",
+    response_model=TokenStatus,
+    dependencies=[
+        Depends(
+            require_human(
+                "clear API token", "ask a human to clear the API token in Settings"
+            )
+        )
+    ],
+)
 def delete_token(request: Request) -> TokenStatus:
     """Clear the stored token: every Bearer client stops working until a new
-    token is generated. Loopback/session clients are unaffected."""
+    token is generated. Human tokens keep working."""
     set_api_token(request.app.state.engine, None)
     return TokenStatus(hint=None)
 
@@ -106,23 +125,18 @@ def token_status(request: Request) -> TokenStatus:
 def create_session(request: Request, response: Response) -> dict:
     """Mint the HttpOnly session cookie for *this* browser.
 
-    Two ways in:
+    The browser sign-in path: paste a token once as ``Authorization: Bearer``,
+    get the cookie, let the Bearer header go away. A human token gives a human
+    cookie, the API token a cookie that is an HMAC of it, so it stays valid
+    exactly as long as the token does.
 
-    * a loopback client (the local UI just works; needs a configured token,
-      else 409), or
-    * a remote client presenting a valid ``Authorization: Bearer`` token —
-      this is the browser sign-in path: paste the token once, get the
-      cookie, let the Bearer header go away.
-
-    Anything else is 401. The cookie value is an HMAC of the API token, so it
-    stays valid exactly as long as the token does. `Secure` is set only when
-    the request arrived over HTTPS (``X-Forwarded-Proto: https`` behind the
-    reverse proxy): LAN HTTP is a supported deployment; treat the LAN as the
-    trust boundary. A forged ``X-Forwarded-Proto`` can at worst add `Secure`
-    to the cookie — it never bypasses authentication.
+    Anything else is 401, with auth on or off and from any address. `Secure`
+    is set only when the request arrived over HTTPS (``X-Forwarded-Proto:
+    https`` behind the reverse proxy): LAN HTTP is a supported deployment;
+    treat the LAN as the trust boundary. A forged ``X-Forwarded-Proto`` can at
+    worst add `Secure` to the cookie — it never bypasses authentication.
     """
     secure = request.headers.get("x-forwarded-proto", "").lower() == "https"
-    client = request.client
     authorization = request.headers.get("authorization", "")
     scheme, _, credential = authorization.partition(" ")
     bearer = credential.strip() if scheme.strip().lower() == "bearer" else ""
@@ -137,14 +151,8 @@ def create_session(request: Request, response: Response) -> dict:
                 secure=secure,
             )
             return {"ok": True, "cookie": SESSION_COOKIE}
-    if is_loopback(client.host if client else None):
-        token = get_api_token(request.app.state.engine)
-        if not token:
-            raise HTTPException(status_code=409, detail="no API token configured")
-        _set_session_cookie(response, token, secure)
-        return {"ok": True, "cookie": SESSION_COOKIE}
 
-    # Non-loopback: prove knowledge of the API token, get the cookie in return.
+    # prove knowledge of the API token, get the cookie in return
     stored = get_api_token(request.app.state.engine)
     # missing / malformed / invalid / unconfigured all look identical on
     # purpose — no oracle about which part was wrong (and the header value is

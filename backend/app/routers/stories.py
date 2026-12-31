@@ -93,12 +93,12 @@ from ..runner import (
     _apply_spec_budget,
     _approved_files_note,
     _finish_merged_pull,
+    _land_after_stamp,
     _land_conflict_gate,
     _land_local_merge,
     _landing_publish,
     _latest_note_value,
     _park_landing,
-    _record_landed,
     _settle_unproven,
     provides_of,
     queued_pickup_order,
@@ -1106,6 +1106,7 @@ def _compact_verify(verify: dict | None) -> StoryCompactVerify | None:
         output_tail="\n".join(output.splitlines()[-30:]),
         reused=bool(verify.get("reused")),
         ran_at=verify.get("ran_at"),
+        base=verify.get("base"),
     )
 
 
@@ -2308,11 +2309,6 @@ def _land_executed_story(
         )
         return _park_gate(db, story, prev, approved_by, error)
     story.error = None
-    if not target:
-        try:
-            story.landed_sha = workspaces.head(project_root)
-        except workspaces.WorkspaceError:
-            pass  # a missing sha stays None
     # the code is merged and the story finished: the reject marker
     # belongs to a round that is over (hygiene, same as discard)
     story.code_reject_head = None
@@ -2508,7 +2504,10 @@ def _approve_push(
     human_review for a retry; a local refusal marks it FAILED only when it
     holds no unmerged work, otherwise it parks. A note
     records what was attempted, the worktree is KEPT (the only evidence of the
-    work), and the operator gets a 409 naming the error."""
+    work), and the operator gets a 409 naming the error.
+
+    A PR whose head is already red starts a new landing run through
+    `_update_branch_and_reland` instead of a plain re-enter."""
     story_id = story.id
 
     closed = _close_if_pr_merged(db, story, project, approved_by)
@@ -2531,7 +2530,30 @@ def _approve_push(
             # main moved under a green suite: a bare re-enter would read the
             # same red head again, so update the branch first (the helper
             # also resets the re-land attempt count)
-            return _update_branch_and_reland(db, story, project, approved_by)
+            return _update_branch_and_reland(
+                db, story, project, approved_by, approve=True
+            )
+        if all((project.pr_api_base, project.pr_repo, project.pr_token_file)):
+            from ..forge import forge_for
+
+            red = False
+            try:
+                token = forge_errors.read_token(project.pr_token_file)
+                info = forge_for(project).get_pull(
+                    project.pr_api_base, project.pr_repo, token, int(story.pr_index)
+                )
+                head = info.get("head_sha") or story.pushed_sha
+                if info.get("state") == "open" and head:
+                    red = forge_for(project).combined_status(
+                        project.pr_api_base, project.pr_repo, token, str(head)
+                    ) == "failure"
+            except forge_errors.PullRequestError as e:
+                _remote_down(db, story, prev, approved_by, str(e))
+            if red:
+                # a bare re-enter would read the old red result again
+                return _update_branch_and_reland(
+                    db, story, project, approved_by, approve=True
+                )
         record_event(
             db,
             story_id,
@@ -2903,6 +2925,22 @@ def _deliver_push_inner(
         story.pr_index = pr_index
         story.pushed_sha = pushed_sha or None
         story.land_state = None
+        if (reused_pr or resolved_409) and pushed_sha:
+            # no new commit: the head may still carry an old red result
+            try:
+                red = forge_for(project).combined_status(
+                    project.pr_api_base, project.pr_repo, token, pushed_sha
+                ) == "failure"
+            except forge_errors.PullRequestError as e:
+                _remote_down(db, story, prev, approved_by, str(e))
+            if red:
+                db.add(story)
+                db.commit()
+                out = _update_branch_and_reland(
+                    db, story, project, approved_by, approve=True
+                )
+                workspaces.discard(project.root, story_id)
+                return out
         story.status = StoryStatus.LANDING
         story.error = None
         out = _commit_and_publish(
@@ -3376,6 +3414,53 @@ def _reopen_cascade_dependents(
         _reopen_cascade_dependents(db, dependent, visited)
 
 
+def _is_review_again(story: Story, stage: str) -> bool:
+    """Retry to ai_review from the human gate, not from a parked story."""
+    return (
+        stage == "ai_review"
+        and story.status == StoryStatus.HUMAN_REVIEW
+        and not finish.is_parked(story)
+    )
+
+
+def _refuse_review_again(db: Session, story: Story) -> None:
+    """Only an INCOMPLETE code review can be run again from the human gate."""
+    project = db.get(Project, story.project_id) if story.project_id else None
+    if not story.base_ref:
+        detail = "story has no code to review"
+    elif story.ai_verdict != "incomplete":
+        detail = (
+            "only an INCOMPLETE review can be run again "
+            f"(verdict is {story.ai_verdict or 'missing'})"
+        )
+    elif effective_execution(story, project.executor if project else None) == (
+        StoryExecution.EXTERNAL
+    ):
+        detail = "the review cannot be run again for externally executed stories"
+    elif (story.land_state or "").startswith("approving:"):
+        detail = "an approve is in flight"
+    else:
+        return
+    raise HTTPException(status_code=409, detail=detail)
+
+
+def _refuse_changed_tree(engine, story_id: str, project_id: str | None, verify: str | None) -> None:
+    """409 unless the worktree still holds the tree verify passed: the runner's
+    comparison after verify. Git runs outside any session (pool rule)."""
+    wt = workspaces.worktree_path(_retry_project_root(engine, project_id), story_id)
+    try:
+        same = not workspaces.merge_in_progress(wt) and (
+            verify is None or workspaces.worktree_tree(wt) == json.loads(verify)["tree"]
+        )
+    except (workspaces.WorkspaceError, OSError, ValueError, KeyError, TypeError):
+        same = False
+    if not same:
+        raise HTTPException(
+            status_code=409,
+            detail="the tree is not the one verify passed: reject the story instead",
+        )
+
+
 def _refuse_retry(db: Session, story: Story, stage: str, fresh_branch: bool) -> None:
     """Every retry refusal that reads the story, in order. Read-only.
     `fresh_branch=True` means only the checks that precede the project root;
@@ -3383,7 +3468,9 @@ def _refuse_retry(db: Session, story: Story, stage: str, fresh_branch: bool) -> 
     _refuse_task(story)
     if not fresh_branch and story.status == StoryStatus.PROPOSED:
         raise HTTPException(status_code=409, detail=PROPOSAL_DETAIL)
-    if not finish.is_parked(story) and (
+    if _is_review_again(story, stage):
+        _refuse_review_again(db, story)
+    elif not finish.is_parked(story) and (
         story.status not in RETRYABLE_STATUSES or story.status == StoryStatus.PROPOSED
     ):
         raise HTTPException(
@@ -3560,7 +3647,12 @@ def retry_story(story_id: str, payload: RetryBody, request: Request) -> StoryOut
     retrying to `executing`/`ai_review` reuses it on purpose, preserving
     partial work. Call /re-spec (or /discard) first to start clean.
 
-    Guarded to failed/backlog/queued, and a human_review story parked with
+    Run review again: `ai_review` also accepts a human_review story whose code
+    review ended INCOMPLETE (not externally executed, no approve in flight).
+    It needs a `reason` (400 when blank) and the tree verify passed (409 else:
+    reject the story instead); no coder run and no new verify.
+
+    Guarded to failed/backlog/queued, that INCOMPLETE case, and a human_review story parked with
     "failed with unmerged work: ..." (it may not be failed; any stage, and
     `human_review` clears the error so it can be approved): in-flight statuses
     belong to the runner's own task set, and done is terminal."""
@@ -3584,6 +3676,15 @@ def retry_story(story_id: str, payload: RetryBody, request: Request) -> StoryOut
             detail="fresh_branch needs stage queued or executing",
         )
     _retry_preflight(request.app.state.engine, story_id, stage, bool(payload.fresh_branch))
+    reason = (payload.reason or "").strip()
+    with session_scope(request.app.state.engine) as db:
+        story = _get_story(db, story_id)
+        review_again = _is_review_again(story, stage)
+        project_id, verify = story.project_id, story.verify_result
+    if review_again:
+        if not reason:
+            raise HTTPException(status_code=400, detail="a reason is required")
+        _refuse_changed_tree(request.app.state.engine, story_id, project_id, verify)
     if payload.fresh_branch:
         fresh = _fresh_branch_reset(story_id, payload, request)
     with session_scope(request.app.state.engine) as db:
@@ -3638,6 +3739,7 @@ def retry_story(story_id: str, payload: RetryBody, request: Request) -> StoryOut
                     "story has no spec"
                     if no_spec and stage == "queued"
                     else f"operator retry from stage {stage}"
+                    + (f": {reason}" if review_again else "")
                 ),
                 "by": payload.by,
                 "feedback": False,
@@ -3659,8 +3761,9 @@ def retry_land(story_id: str, request: Request, payload: RetryLandBody | None = 
     (human_review) or are still landing — done/failed/backlog have nothing to
     retry, and a story without a PR was never on the landing path. Approving
     again at the gate is the other half of the same recovery (idempotent
-    re-land), but this endpoint exists so an operator (or MCP agent) can retry
-    WITHOUT re-pushing a branch that already carries the work.
+    re-land; on a red head it takes this same path), but this endpoint exists
+    so an operator (or MCP agent) can retry WITHOUT re-pushing a branch that
+    already carries the work.
 
     A story parked with "failed with unmerged work: ..." answers 409: retry it
     first (retry_story)."""
@@ -3697,13 +3800,14 @@ def retry_land(story_id: str, request: Request, payload: RetryLandBody | None = 
 
 
 def _update_branch_and_reland(
-    db: Session, story: Story, project: Project, by: str | None
+    db: Session, story: Story, project: Project, by: str | None, *, approve: bool = False
 ) -> StoryOut:
     """Ask Gitea to update the PR branch from its base and put the story back
     in `landing`. A merged PR is simply done; an up-to-date branch reruns CI
     on the current head; any other refusal parks the story at the gate and
-    answers 409. Shared by retry-land and the approve of a "main moved"
-    gate story."""
+    answers 409. A red head is stamped (land_after) so the poller ignores its
+    old statuses. Shared by retry-land and the approve of a "main moved" or
+    red-head story (`approve`: the status event names the approver)."""
     from ..forge import ForgeUnsupported, forge_for
 
     def _merged_done(info: dict) -> StoryOut:
@@ -3798,6 +3902,26 @@ def _update_branch_and_reland(
             },
         )
 
+    approval = {"approved_by": by, "re_land": True} if approve else {}
+    # a red head keeps its old statuses: remember them before starting a run
+    land_after: str | None = None
+    red_head = str((pre or {}).get("head_sha") or story.pushed_sha or "")
+    try:
+        token = forge_errors.read_token(project.pr_token_file)
+        if red_head and forge_for(project).combined_status(
+            project.pr_api_base, project.pr_repo, token, red_head
+        ) == "failure":
+            try:
+                statuses = forge_for(project).all_statuses(
+                    project.pr_api_base, project.pr_repo, token, red_head
+                )
+            except ForgeUnsupported:
+                statuses = None
+            land_after = _land_after_stamp(red_head, utcnow(), statuses)
+    except forge_errors.PullRequestError as e:
+        _land_failed(str(e))
+        raise HTTPException(status_code=409, detail=f"retry-land failed: {e}") from e
+
     try:
         token = forge_errors.read_token(project.pr_token_file)
         try:
@@ -3824,6 +3948,8 @@ def _update_branch_and_reland(
                 # (it needs the head to rerun CI on)
                 raise forge_errors.PullRequestUpToDateError(str(e)) from None
             if local in (None, "up_to_date"):
+                if land_after:
+                    _land_failed(f"retry-land is not supported on this forge: {e}")
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail=f"retry-land is not supported on this forge: {e}",
@@ -3852,8 +3978,10 @@ def _update_branch_and_reland(
             # (landing, error/land_state cleared); the poller's existing
             # no-CI handling covers a head that has no run at all.
             token = forge_errors.read_token(project.pr_token_file)
-            head_sha = (pre or {}).get("head_sha") or (
-                post.get("head_sha") if post else None
+            head_sha = (
+                (pre or {}).get("head_sha")
+                or (post.get("head_sha") if post else None)
+                or (red_head if land_after else None)
             )
             rerun_note: dict = {
                 "delivery": "push",
@@ -3872,6 +4000,13 @@ def _update_branch_and_reland(
                     if head_sha
                     else None
                 )
+                if run_id is None and land_after:
+                    # nothing would be running: never claim `landing`
+                    message = f"no workflow run found for {head_sha}"
+                    _land_failed(message)
+                    raise HTTPException(
+                        status_code=409, detail=f"retry-land failed: {message}"
+                    )
                 if run_id is not None:
                     forge_for(project).rerun_workflow_run(
                         project.pr_api_base,
@@ -3882,6 +4017,8 @@ def _update_branch_and_reland(
             except ForgeUnsupported as unsupported:
                 # the forge has no workflow rerun (Azure DevOps: the new
                 # head's build policy is the rerun): nothing to retry here
+                if land_after:
+                    _land_failed(f"retry-land is not supported on this forge: {unsupported}")
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail=f"retry-land is not supported on this forge: {unsupported}",
@@ -3907,12 +4044,13 @@ def _update_branch_and_reland(
             prev = story.status
             story.status = StoryStatus.LANDING
             story.error = None
-            story.land_state = None
+            story.land_state = land_after
             return _commit_and_publish(
                 db,
                 story,
                 "status",
                 {
+                    **approval,
                     "from": prev,
                     "to": story.status,
                     "retry_land": True,
@@ -3927,12 +4065,13 @@ def _update_branch_and_reland(
     prev = story.status
     story.status = StoryStatus.LANDING
     story.error = None
-    story.land_state = None
+    story.land_state = land_after
     out = _commit_and_publish(
         db,
         story,
         "status",
         {
+            **approval,
             "from": prev,
             "to": story.status,
             "retry_land": True,
@@ -4262,6 +4401,9 @@ def confirm_landed(story_id: str, payload: ConfirmLandedBody, request: Request) 
         approved = list(approved)
         sha = payload.merge_sha
         target = story_target_branch(db, story) or project.pr_base_branch or "main"
+        ctx = finish.confirm_context(db, story)
+        approved_sha = story.approved_sha
+    # git runs with no session open (pool rule)
     try:
         landed = workspaces.verify_landed(root, target, sha)
     except workspaces.NotAncestorError as e:
@@ -4273,14 +4415,20 @@ def confirm_landed(story_id: str, payload: ConfirmLandedBody, request: Request) 
             status_code=409,
             detail=f"{sha} diff shares no file with the approved files",
         )
+    proof = finish.confirm_proof(ctx, sha)
     with session_scope(request.app.state.engine) as db:
         story = _get_story(db, story_id)
         if story.status != StoryStatus.HUMAN_REVIEW or not (story.error or "").startswith(
             "land failed:"
         ):
             raise not_confirmable
+        if story.approved_sha != approved_sha:
+            raise HTTPException(
+                status_code=409,
+                detail="cannot confirm the landing: the approval changed during the check; "
+                "try again",
+            )
         prev = story.status
-        proof = finish.prove_confirm(db, story, sha)
         if not finish.set_final(db, story, StoryStatus.DONE, proof=proof):
             cause = proof.error if proof.ok is False else proof.why
             raise HTTPException(
@@ -4293,7 +4441,6 @@ def confirm_landed(story_id: str, payload: ConfirmLandedBody, request: Request) 
         sha = proof.sha
         story.error = None
         story.land_state = None
-        _record_landed(db, story, sha)
         record_event(
             db,
             story.id,

@@ -19,7 +19,13 @@ from sqlmodel import Session, select
 from starlette.routing import Route
 
 from . import __version__
-from .auth import bearer_from_headers, resolve_caller, token_hash, verify_builds_token
+from .auth import (
+    ACTOR_SCOPE_KEY,
+    bearer_from_headers,
+    resolve_caller,
+    token_hash,
+    verify_builds_token,
+)
 from .config import Settings, get_settings
 from .db import init_db, make_engine, make_ready_engine
 from .looplag import watch_loop_lag
@@ -45,6 +51,7 @@ from .settings_store import (
     get_api_token,
     get_builds_token_hash,
     load_settings,
+    seed_new_install,
     unrevoked_human_labels,
 )
 
@@ -126,8 +133,9 @@ class ApiAuthMiddleware:
     """
 
     # exact-match: /health/live is a distinct path and must be listed too, or
-    # the kubelet's liveness probe (no cookie) would 401 and restart the pod
-    EXEMPT = ("/api/v1/health", "/api/v1/health/live")
+    # the kubelet's liveness probe (no cookie) would 401 and restart the pod.
+    # bootstrap checks its own secret: a new install has no token to present
+    EXEMPT = ("/api/v1/health", "/api/v1/health/live", "/api/v1/auth/bootstrap")
 
     def __init__(self, app) -> None:
         self.app = app
@@ -145,7 +153,6 @@ class ApiAuthMiddleware:
         if engine is None:  # not one of our requests; nothing to enforce with
             await self.app(scope, receive, send)
             return
-        client = scope.get("client")
         try:
             # off the loop: a busy pool must never stall the probes
             settings, token, labels, builds_hash = await anyio.to_thread.run_sync(
@@ -157,10 +164,11 @@ class ApiAuthMiddleware:
             return
         role, bootstrap, name = resolve_caller(
             scope.get("headers") or [],
-            client[0] if client else None,
             settings,
             token,
             labels,
+            # the in-process MCP client's scope key, never a header
+            actor=scope.get(ACTOR_SCOPE_KEY),
         )
         if (
             role is None
@@ -249,6 +257,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        seed_new_install(engine)  # before init_db: it reads which tables exist
         init_db(engine)
         _migrate(engine)
         _apply_owner_bootstrap(app)

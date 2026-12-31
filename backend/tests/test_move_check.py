@@ -8,7 +8,11 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from headless_helpers import TakeInGW, _wait_for_status, use_script_fake
+from headless_helpers import (
+    TakeInGW,
+    use_script_fake,
+    wait_for_status,
+)
 from sqlmodel import Session
 
 from app import auth, move_check, review_evidence, review_methods
@@ -364,7 +368,7 @@ def run_review(tmp_path, monkeypatch, change_type, content, enabled=True) -> dic
         url = f"/api/v1/stories/{story['id']}"
         client.post(f"{url}/queue")
         for step in ("spec", "code"):
-            cur = _wait_for_status(client, story["id"], ("human_review", "failed"))
+            cur = wait_for_status(client, story["id"], ("human_review", "failed"))
             assert cur["status"] == "human_review", (step, cur.get("error"))
             if step == "spec":
                 client.post(f"{url}/approve", json={"by": "tester"})

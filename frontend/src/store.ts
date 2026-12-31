@@ -211,6 +211,8 @@ interface FubalaState {
   retryLanding: (id: string, by: string) => Promise<void>;
   /** Retry a failed story from the current target tip (fresh branch, PR closed). */
   retryFresh: (id: string, by: string, reason: string) => Promise<void>;
+  /** Run an INCOMPLETE code review again (retry to `ai_review`). */
+  retryReview: (id: string, by: string, reason: string) => Promise<void>;
   connectBoard: () => void;
   /** Dismiss the current toast (if any) */
   dismissToast: () => void;
@@ -583,6 +585,18 @@ export const useStore = create<FubalaState>()((set, get) => ({
 
   retryFresh: async (id, by, reason) => {
     const story = await api.retryFresh(id, by, reason);
+    set({ stories: upsertStory(get().stories, story) });
+    if (get().openStoryId === id) {
+      try {
+        set({ storyDetail: await api.getStory(id) });
+      } catch {
+        /* detail refresh is best-effort */
+      }
+    }
+  },
+
+  retryReview: async (id, by, reason) => {
+    const story = await api.retryReview(id, by, reason);
     set({ stories: upsertStory(get().stories, story) });
     if (get().openStoryId === id) {
       try {

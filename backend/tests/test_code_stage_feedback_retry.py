@@ -15,9 +15,9 @@ import pytest
 from fastapi.testclient import TestClient
 from headless_helpers import (
     TakeInGW,
-    _takein_wait_status,
     install_fake_claude,
     use_script_fake,
+    wait_for_status,
 )
 from test_coder_feedback_prompt import _coder_prompts
 from test_execution import init_repo
@@ -59,7 +59,7 @@ def test_feedback_note_plus_retry_keeps_spec_and_branch(tmp_path, monkeypatch, s
             "/api/v1/stories", json={"title": "fail then decide", "execution": "headless"}
         ).json()["id"]
         client.post(f"/api/v1/stories/{sid}/queue")
-        cur = _takein_wait_status(client, sid, ("human_review", "failed"))
+        cur = wait_for_status(client, sid, ("human_review", "failed"))
         assert cur["status"] == "human_review", cur.get("error")
 
         # a story that is not failed, backlog or queued cannot be retried
@@ -67,7 +67,7 @@ def test_feedback_note_plus_retry_keeps_spec_and_branch(tmp_path, monkeypatch, s
         assert r.status_code == 409, r.text
 
         client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
-        failed = _takein_wait_status(client, sid, ("human_review", "failed", "done"))
+        failed = wait_for_status(client, sid, ("human_review", "failed", "done"))
         assert failed["status"] == "failed", failed
         assert failed["fail_kind"] == "deliberate", failed
         assert failed["base_ref"], failed
@@ -85,7 +85,7 @@ def test_feedback_note_plus_retry_keeps_spec_and_branch(tmp_path, monkeypatch, s
             f"/api/v1/stories/{sid}/retry", json={"stage": stage, "by": "coordinator"}
         )
         assert r.status_code == 200, r.text
-        final = _takein_wait_status(client, sid, ("human_review", "failed", "done"), 40.0)
+        final = wait_for_status(client, sid, ("human_review", "failed", "done"))
         assert final["status"] == "human_review", final.get("error")
 
         for key in ("spec", "spec_version", "base_ref"):

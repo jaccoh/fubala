@@ -14,10 +14,10 @@ from headless_helpers import (
     RecoveringRetryGW,
     TakeInGW,
     _takein_story_to_review_gate,
-    _takein_wait_status,
     cli_calls,
     install_fake_claude,
     use_script_fake,
+    wait_for_status,
 )
 from sqlmodel import Session, select
 from test_execution import init_repo
@@ -66,10 +66,10 @@ def _run_story(client, repo, title, verify_command) -> dict:
         "/api/v1/stories", json={"title": title, "execution": "headless"}
     ).json()["id"]
     client.post(f"/api/v1/stories/{sid}/queue")
-    cur = _takein_wait_status(client, sid, ("human_review", "failed"))
+    cur = wait_for_status(client, sid, ("human_review", "failed"))
     assert cur["status"] == "human_review", cur.get("error")
     client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
-    return _takein_wait_status(client, sid, ("human_review", "failed", "done"))
+    return wait_for_status(client, sid, ("human_review", "failed", "done"))
 
 
 def test_turn_cap_hit_is_a_workspace_error():
@@ -135,7 +135,7 @@ def test_turn_cap_empty_diff_fails_with_todays_error(tmp_path, monkeypatch):
 def _reject_and_wait(client, sid) -> tuple[dict, list[dict]]:
     pre_events = len(_events(client, sid))
     client.post(f"/api/v1/stories/{sid}/reject", json={"reason": "needs more"})
-    final = _takein_wait_status(client, sid, ("human_review", "failed", "done"))
+    final = wait_for_status(client, sid, ("human_review", "failed", "done"))
     return final, _events(client, sid)[pre_events:]
 
 

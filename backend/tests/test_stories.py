@@ -5,23 +5,16 @@ import time
 
 import pytest
 from conftest import MINIMAL_SPEC
+from headless_helpers import (
+    wait_for_condition,
+    wait_for_status,
+)
 
 
 def create_story(client, **body) -> dict:
     res = client.post("/api/v1/stories", json={"title": "Add login", **body})
     assert res.status_code == 201
     return res.json()
-
-
-def wait_for_status(client, story_id: str, want: str, timeout: float = 30.0) -> dict:
-    deadline = time.time() + timeout
-    story = None
-    while time.time() < deadline:
-        story = client.get(f"/api/v1/stories/{story_id}").json()
-        if story["status"] == want:
-            return story
-        time.sleep(0.05)
-    pytest.fail(f"story never reached {want}; last status: {story and story['status']}")
 
 
 class SequencedGateway:
@@ -399,15 +392,12 @@ def test_rate_limit_requeues_with_backoff(client, monkeypatch, tmp_path):
             c.post(f"/api/v1/stories/{story['id']}/queue")
 
             # first attempt is rate-limited -> requeued (NOT failed)
-            deadline = time.time() + 30
-            requeued = False
-            while time.time() < deadline and not requeued:
+            def requeued():
                 s = c.get(f"/api/v1/stories/{story['id']}").json()
                 assert s["status"] != "failed", s.get("error")
-                if gateway.calls >= 1 and s["status"] == "queued":
-                    requeued = True
-                time.sleep(0.05)
-            assert requeued, "never requeued after the limited attempt"
+                return gateway.calls >= 1 and s["status"] == "queued"
+
+            wait_for_condition(requeued, "the requeue after the limited attempt")
 
             # retry (after 1s fast backoff) is also limited -> requeued again
             deadline = time.time() + 30
@@ -499,18 +489,15 @@ def test_transient_error_requeues_spec_stage(monkeypatch, tmp_path):
         c.post(f"/api/v1/stories/{story['id']}/queue")
 
         # first spec attempt dies midstream -> back to queued, NOT failed
-        deadline = time.time() + 30
-        requeued = False
-        while time.time() < deadline and not requeued:
+        def requeued():
             s = c.get(f"/api/v1/stories/{story['id']}").json()
             assert s["status"] != "failed", s.get("error")
-            if gateway.calls >= 1 and s["status"] == "queued":
-                requeued = True
-            time.sleep(0.05)
-        assert requeued, "midstream error never requeued the story"
+            return gateway.calls >= 1 and s["status"] == "queued"
+
+        wait_for_condition(requeued, "the requeue after the midstream error")
 
         # then the retry (after ~1s fast backoff) completes
-        final = wait_for_status(c, story["id"], "human_review", timeout=30)
+        final = wait_for_status(c, story["id"], "human_review")
 
         # the requeue is recorded as a status event carrying a note
         requeue_events = [
@@ -571,18 +558,15 @@ def test_provider_5xx_requeues_spec_stage(monkeypatch, tmp_path, shape):
         c.post(f"/api/v1/stories/{story['id']}/queue")
 
         # attempt 1 dies with a transient 5xx -> back to queued, NOT failed
-        deadline = time.time() + 30
-        requeued = False
-        while time.time() < deadline and not requeued:
+        def requeued():
             s = c.get(f"/api/v1/stories/{story['id']}").json()
             assert s["status"] != "failed", s.get("error")
-            if gateway.calls >= 1 and s["status"] == "queued":
-                requeued = True
-            time.sleep(0.05)
-        assert requeued, f"{shape} error never requeued the story"
+            return gateway.calls >= 1 and s["status"] == "queued"
+
+        wait_for_condition(requeued, f"the requeue after the {shape} error")
 
         # then the retry (after ~1s fast backoff) completes
-        final = wait_for_status(c, story["id"], "human_review", timeout=30)
+        final = wait_for_status(c, story["id"], "human_review")
         requeue_events = [
             json.loads(e["data"])
             for e in final["events"]
@@ -623,7 +607,7 @@ def test_provider_5xx_fails_after_cap(monkeypatch, tmp_path):
         story = create_story(c)
         c.post(f"/api/v1/stories/{story['id']}/queue")
 
-        final = wait_for_status(c, story["id"], "failed", timeout=30)
+        final = wait_for_status(c, story["id"], "failed")
         assert err in final["error"]
         # spec: fail at attempt > N, so N=2 retries (attempts 1 and 2) requeue
         # before attempt 3 gives up -> exactly two "retry in ~" notes
@@ -701,7 +685,7 @@ def test_hard_provider_errors_fail_without_retry(monkeypatch, tmp_path, hard):
         story = create_story(c)
         c.post(f"/api/v1/stories/{story['id']}/queue")
 
-        final = wait_for_status(c, story["id"], "failed", timeout=30)
+        final = wait_for_status(c, story["id"], "failed")
         assert hard in final["error"]
         requeues = [e for e in final["events"] if "retry in ~" in e["data"]]
         assert not requeues, f"hard error requeued the story: {requeues}"
@@ -756,21 +740,18 @@ def test_dep_waits_through_transient_backoff_and_cascade(monkeypatch, tmp_path):
 
         # phase 1: B's spec attempt dies with a transient 5xx -> requeued with
         # the REAL (5 min) backoff; A must sit in queued the whole time
-        deadline = time.time() + 30
-        while time.time() < deadline:
+        def b_requeued():
             sa = c.get(f"/api/v1/stories/{a['id']}").json()
             assert sa["status"] == "queued", sa
             assert not sa["error"], "A must not fail while B retries"
             sb = c.get(f"/api/v1/stories/{b['id']}").json()
-            if (
+            return (
                 gateway.calls >= 1
                 and sb["status"] == "queued"
                 and b["id"] in runner._backoff
-            ):
-                break
-            time.sleep(0.05)
-        else:
-            pytest.fail("B never requeued with a backoff slot")
+            )
+
+        wait_for_condition(b_requeued, "B to requeue with a backoff slot")
 
         # phase 2: flip to a permanent hard error and open the backoff window
         # now (no sleeping through the real delay); B's retry fails for good
@@ -778,7 +759,7 @@ def test_dep_waits_through_transient_backoff_and_cascade(monkeypatch, tmp_path):
         gateway.mode = "permanent"
         not_before, attempt = runner._backoff[b["id"]]
         runner._backoff[b["id"]] = (time.monotonic() - 1, attempt)
-        a_final = wait_for_status(c, a["id"], "blocked", timeout=30)
+        a_final = wait_for_status(c, a["id"], "blocked")
         assert "dependency failed: prereq B" in a_final["error"]
         b_error = c.get(f"/api/v1/stories/{b['id']}").json()["error"]
         assert "[echo] kaput for good" in b_error
@@ -790,9 +771,9 @@ def test_dep_waits_through_transient_backoff_and_cascade(monkeypatch, tmp_path):
         a2 = create_story(c, title="dependent A2", depends_on=[b2["id"]])
         c.post(f"/api/v1/stories/{b2['id']}/queue")
         c.post(f"/api/v1/stories/{a2['id']}/queue")
-        wait_for_status(c, b2["id"], "in_progress", timeout=30)
+        wait_for_status(c, b2["id"], "in_progress")
         assert c.post(f"/api/v1/stories/{b2['id']}/cancel").status_code == 200
-        a2_final = wait_for_status(c, a2["id"], "blocked", timeout=30)
+        a2_final = wait_for_status(c, a2["id"], "blocked")
         assert a2_final["error"] == "dependency cancelled: prereq B2"
 
 
@@ -1193,8 +1174,8 @@ def _run_failing_gateway(monkeypatch, tmp_path, make_error, want_status, *, retr
         )
         story = create_story(c)
         c.post(f"/api/v1/stories/{story['id']}/queue")
-        deadline = time.time() + 30
-        while True:
+
+        def reached():
             final = c.get(f"/api/v1/stories/{story['id']}").json()
             events = [
                 json.loads(e["data"]) for e in final["events"] if e["kind"] == "status"
@@ -1204,8 +1185,8 @@ def _run_failing_gateway(monkeypatch, tmp_path, make_error, want_status, *, retr
                 want_status != "queued" or any("retry in ~" in e.get("note", "") for e in events)
             ):
                 return Gw.calls, final, events
-            assert time.time() < deadline, f"never reached {want_status}: {final['status']}"
-            time.sleep(0.05)
+
+        return wait_for_condition(reached, f"the story to reach {want_status}")
 
 
 def test_real_429_is_rate_limit_with_facts(monkeypatch, tmp_path):
@@ -1440,13 +1421,10 @@ def test_queued_story_waits_for_unapproved_ref_then_runs(client):
         t.status, t.spec = "done", "## Goal\ndesign"
         db.add(t)
         db.commit()
-    deadline = time.time() + 30
-    while time.time() < deadline:
-        if c.get(f"/api/v1/stories/{waiter['id']}").json()["status"] != "queued":
-            break
-        time.sleep(0.05)
-    else:
-        pytest.fail("story was never picked up once the ref spec was approved")
+    wait_for_condition(
+        lambda: c.get(f"/api/v1/stories/{waiter['id']}").json()["status"] != "queued",
+        "pickup once the ref spec was approved",
+    )
 
 
 def test_require_epic_is_ignored_with_a_deprecation(client, tmp_path):

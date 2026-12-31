@@ -28,6 +28,7 @@ from app.models import (
     Repo,
     Story,
     StoryEvent,
+    StoryExecution,
     StoryKind,
     StoryStatus,
     utcnow,
@@ -358,7 +359,8 @@ def test_owner_rule_confirm_and_repeat_need_privilege(client):
 
 def test_current_fact_survives_the_limit(client):
     current = _post(client, "Lint runs before merge").json()["id"]
-    candidates = [_add(client, f"Lint and ruff in step {n}", by="agent") for n in range(3)]
+    # shorter texts, so a little above the current fact before its factor
+    candidates = [_add(client, f"Lint ruff {n}", by="agent") for n in range(3)]
 
     def ids(limit):
         return [h["id"] for h in _search(client, "lint", "ruff", limit=limit)["hits"]]
@@ -784,7 +786,8 @@ def test_pack_open_ends_four_groups_and_my_work(client):
 def test_pack_decisions_not_carried_out(client):
     with Session(client.app.state.engine) as db:
         _story_row(db, "done0000aaaa")
-        _story_row(db, "open0000bbbb", StoryStatus.QUEUED)
+        external = StoryExecution.EXTERNAL  # the scheduler never picks it up
+        _story_row(db, "open0000bbbb", StoryStatus.QUEUED, execution=external)
         db.commit()
     tags = ["needs-action"]
     done = _add(client, "Done", carried_by="done0000", tags=tags)
@@ -796,6 +799,8 @@ def test_pack_decisions_not_carried_out(client):
     doubtful = _add(client, "Doubtful", tags=tags)
     _state(client, doubtful, "doubt")
 
+    # forced pickup pass: always red here if open0000 is not external
+    client.portal.call(client.app.state.story_runner._tick, 1)
     pack = _pack(client, project="alpha")
     lines = "\n".join(_open_ends(pack))
     for listed, reason in (

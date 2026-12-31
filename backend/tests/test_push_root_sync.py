@@ -14,12 +14,16 @@ review stay on the app gateway.
 import contextlib
 import json
 import subprocess
-import time
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from headless_helpers import TakeInGW, cli_prompts, use_script_fake
+from headless_helpers import (
+    TakeInGW,
+    cli_prompts,
+    use_script_fake,
+    wait_for_status,
+)
 
 from app import workspaces
 from app.main import create_app
@@ -98,19 +102,6 @@ class ScriptedGW(TakeInGW):
             yield chunk
 
 
-def wait_status(client, sid, want, timeout=30.0):
-    deadline = time.time() + timeout
-    cur = None
-    while time.time() < deadline:
-        cur = client.get(f"/api/v1/stories/{sid}").json()
-        if cur["status"] in want:
-            return cur
-        time.sleep(0.05)
-    pytest.fail(
-        f"never reached {want}; last: {cur and cur['status']} {cur and cur.get('error')}"
-    )
-
-
 def run_to_human_review(client, sid) -> dict:
     """queue -> spec gate -> (human approves the spec) -> coder -> code gate.
 
@@ -119,10 +110,10 @@ def run_to_human_review(client, sid) -> dict:
     gate) — the same two-gate walk as test_delivery_push.py.
     """
     client.post(f"/api/v1/stories/{sid}/queue")
-    current = wait_status(client, sid, ("human_review", "failed"))
+    current = wait_for_status(client, sid, ("human_review", "failed"))
     assert current["status"] == "human_review", current.get("error")
     client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
-    current = wait_status(client, sid, ("human_review", "failed", "done"))
+    current = wait_for_status(client, sid, ("human_review", "failed", "done"))
     assert current["status"] == "human_review", current.get("error")
     return current
 
@@ -392,6 +383,6 @@ def test_merge_delivery_project_never_syncs(tmp_path, monkeypatch):
     ):
         run_to_human_review(client, sid)
         client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
-        final = wait_status(client, sid, ("done", "failed"))
+        final = wait_for_status(client, sid, ("done", "failed"))
         assert final["status"] == "done", final.get("error")
         assert calls == []  # merge delivery: no fetch, no ff, ever

@@ -10,10 +10,14 @@ from datetime import timedelta
 import pytest
 from conftest import MINIMAL_SPEC, FakeGateway
 from fastapi.testclient import TestClient
+from headless_helpers import wait_for_condition, wait_for_status
 from sqlalchemy import insert, select, text, update
 from sqlmodel import Session
 from test_respec_flow import ScriptedGateway, make_client
-from test_story_gates import GateScriptedGW, gate_client, wait_status
+from test_story_gates import (
+    GateScriptedGW,
+    gate_client,
+)
 
 from app import memory_capture
 from app.main import create_app
@@ -119,7 +123,7 @@ def test_rejects_at_the_spec_and_code_gate(tmp_path, monkeypatch):
             "/api/v1/stories", json={"title": "Order export", "execution": "headless"}
         ).json()["id"]
         client.post(f"/api/v1/stories/{sid}/queue")
-        wait_status(client, sid, ("human_review",))
+        wait_for_status(client, sid, ("human_review",))
         client.patch("/api/v1/settings", json={"story_poll_interval": 30})
         time.sleep(0.3)
         client.post(
@@ -129,15 +133,15 @@ def test_rejects_at_the_spec_and_code_gate(tmp_path, monkeypatch):
 
         client.patch("/api/v1/settings", json={"story_poll_interval": 0.05})
         client.portal.call(client.app.state.story_runner._drain_wake.set)
-        wait_status(client, sid, ("human_review",))
+        wait_for_status(client, sid, ("human_review",))
         client.post(f"/api/v1/stories/{sid}/approve", json={"by": "owner"})
-        deadline = time.monotonic() + 60
-        while not (
-            (story := wait_status(client, sid, ("human_review",)))["ai_review"]
-            and any(e["kind"] == "spec_approved" for e in story["events"])
-        ):
-            assert time.monotonic() < deadline
-            time.sleep(0.05)
+
+        def reviewed():
+            story = wait_for_status(client, sid, ("human_review",))
+            if story["ai_review"] and any(e["kind"] == "spec_approved" for e in story["events"]):
+                return story
+
+        wait_for_condition(reviewed, "the AI review after the spec approval")
         client.patch("/api/v1/settings", json={"story_poll_interval": 30})
         time.sleep(0.3)
         res = client.post(
@@ -196,7 +200,7 @@ def test_spec_gate_held_by_a_rejecting_review(tmp_path, monkeypatch):
             json={"title": "held", "execution": "headless", "gate_spec": "auto"},
         ).json()["id"]
         client.post(f"/api/v1/stories/{sid}/queue")
-        wait_status(client, sid, ("human_review",))
+        wait_for_status(client, sid, ("human_review",))
         deadline = time.monotonic() + 30
         while not client.get(f"/api/v1/stories/{sid}").json()["ai_verdict"] == "rejected":
             assert time.monotonic() < deadline
@@ -219,7 +223,7 @@ def test_deliberate_fail():
         _sweep(client)
         sid = client.post("/api/v1/stories", json={"title": "forecast"}).json()["id"]
         client.post(f"/api/v1/stories/{sid}/queue")
-        wait_status(client, sid, ("failed",))
+        wait_for_status(client, sid, ("failed",))
         hit = _one(client, "deliberate fail", "no sales data", sid)
         assert hit["text"] == "no sales data; Missing: 28 days; Unblock: wait"
 

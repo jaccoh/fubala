@@ -312,6 +312,15 @@ export const api = {
       body: JSON.stringify({ stage: "queued", fresh_branch: true, by, reason }),
     }),
 
+  /** Run an INCOMPLETE code review again (POST /retry with stage "ai_review").
+   * 409 when the verdict or the tree forbids it. */
+  retryReview: (id: string, by: string, reason: string) =>
+    req<Story>(`/stories/${id}/retry`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ stage: "ai_review", by, reason }),
+    }),
+
   // ---- projects -------------------------------------------------------
 
   browseFolders: (path?: string) =>

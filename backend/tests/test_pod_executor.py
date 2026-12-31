@@ -420,14 +420,14 @@ def test_pending_pod_is_deleted_at_120s_and_verify_runs_in_process(tmp_path):
     kube = FakeKube(phases=("Pending",))
     lines: list[str] = []
     ex = executor(kube, lines)
-    rc, out = _run_verify_command(repo, "echo local", 10, str(repo), "abc123", ex)
+    rc, out = _run_verify_command(repo, "echo local", 10, str(repo), "abc123", ex, allow_local=True)
     assert rc == 0 and "local" in out
     assert len(kube.deleted) == 1
     assert ex.disabled and not kube.execs
     assert any("running in-process" in line for line in lines)
     # the rest of the run stays local without touching the API again
     created = len(kube.created)
-    rc, _ = _run_verify_command(repo, "true", 10, str(repo), "abc123", ex)
+    rc, _ = _run_verify_command(repo, "true", 10, str(repo), "abc123", ex, allow_local=True)
     assert rc == 0 and len(kube.created) == created
 
 
@@ -450,7 +450,9 @@ def test_create_403_falls_back_with_one_warning_per_process(tmp_path, caplog):
     caplog.set_level(logging.WARNING, logger="app.pods")
     for _ in range(2):
         ex = executor(FakeKube(create_error=RuntimeError("403 Forbidden")))
-        rc, out = _run_verify_command(repo, "echo hi", 10, str(repo), "abc123", ex)
+        rc, out = _run_verify_command(
+            repo, "echo hi", 10, str(repo), "abc123", ex, allow_local=True
+        )
         assert rc == 0 and "hi" in out
     assert len([r for r in caplog.records if "fallback (create)" in r.message]) == 1
 
@@ -462,7 +464,9 @@ def test_pod_run_syncs_then_runs_and_maps_cwd(tmp_path):
     kube = FakeKube(node="stor01")
     lines: list[str] = []
     ex = executor(kube, lines)
-    rc, out = _run_verify_command(repo / "sub", "pytest -n auto", 60, str(repo), "abc123", ex)
+    rc, out = _run_verify_command(
+        repo / "sub", "pytest -n auto", 60, str(repo), "abc123", ex, allow_local=True
+    )
     assert (rc, out) == (0, "ok\n")
     sync, run, reap = kube.execs
     assert reap[0] == ["sh", "-c", pods.REAP_SCRIPT]
@@ -479,7 +483,9 @@ def test_pod_run_skips_npm_ci_skip_and_stamps(tmp_path):
     repo = make_repo(tmp_path)
     kube = FakeKube()
     ex = executor(kube)
-    rc, _ = _run_verify_command(repo, "npm ci && npm test", 60, str(repo), "abc123", ex)
+    rc, _ = _run_verify_command(
+        repo, "npm ci && npm test", 60, str(repo), "abc123", ex, allow_local=True
+    )
     assert rc == 0
     assert [a[5] for a, _ in kube.execs if is_run(a)] == ["npm ci && npm test"]
     assert not list(repo.rglob(".fubala-lock-stamp*"))
@@ -491,7 +497,7 @@ def test_transport_failure_deletes_pod_and_reruns_in_process(tmp_path):
     ex = executor(kube)
     ex.prepare()
     kube.exec_error = ConnectionError("pod gone")
-    rc, out = _run_verify_command(repo, "echo again", 10, str(repo), "abc123", ex)
+    rc, out = _run_verify_command(repo, "echo again", 10, str(repo), "abc123", ex, allow_local=True)
     assert rc == 0 and "again" in out
     assert kube.deleted and ex.disabled
 
@@ -511,7 +517,7 @@ def test_exec_timeout_returns_124_and_deletes_pod(tmp_path):
         raise TimeoutError("too slow")
 
     kube.exec = exec_
-    rc, out = _run_verify_command(repo, "sleep 999", 5, str(repo), "abc123", ex)
+    rc, out = _run_verify_command(repo, "sleep 999", 5, str(repo), "abc123", ex, allow_local=True)
     assert rc == 124 and out == "verify timed out after 5s"
     assert calls[1] == 5 + pods.EXEC_MARGIN
     assert kube.deleted and not ex.disabled
@@ -535,10 +541,7 @@ def test_pod_mode_logs_the_step2_line():
         "pod", "s", SETTINGS, story_log=lines.append, kube_factory=lambda: FakeKube()
     )
     assert ex is not None
-    assert (
-        "run_executor=pod: headless runs in the worker pod; "
-        "pump tools stay in-process until step 2\n"
-    ) in lines
+    assert "run_executor=pod: headless runs in the worker pod\n" in lines
     assert ex.mode == "pod"
     assert pods.build_executor("in_process", "s", SETTINGS) is None
 
@@ -741,7 +744,7 @@ class ReapKube(FakeKube):
 def _verify(tmp_path, kube, ex=None):
     repo = make_repo(tmp_path)
     ex = ex or executor(kube)
-    return ex, _run_verify_command(repo, "make test", 60, str(repo), "abc123", ex)
+    return ex, _run_verify_command(repo, "make test", 60, str(repo), "abc123", ex, allow_local=True)
 
 
 @pytest.mark.parametrize("run_rc,reason", [(0, "round_end"), (3, "round_end"), (124, "timeout")])
@@ -789,7 +792,7 @@ def test_exec_timeout_reaps_before_the_pod_is_deleted(tmp_path, reports):
     kube.exec = exec_
     kube.delete_pod = lambda name: order.append("delete")
     repo = make_repo(tmp_path)
-    rc, out = _run_verify_command(repo, "sleep 999", 5, str(repo), "abc123", ex)
+    rc, out = _run_verify_command(repo, "sleep 999", 5, str(repo), "abc123", ex, allow_local=True)
     assert rc == 124 and out == "verify timed out after 5s"
     assert order == ["reap", "delete"]
     assert [r[1] for r in reports] == ["timeout"]

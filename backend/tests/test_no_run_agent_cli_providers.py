@@ -7,7 +7,12 @@ import time
 
 import pytest
 from conftest import MINIMAL_SPEC
-from test_headless import _events, _headless_client, _init_repo, _wait_for_status
+from headless_helpers import wait_for_status
+from test_headless import (
+    _events,
+    _headless_client,
+    _init_repo,
+)
 
 from app.providers import claude_code as cc
 
@@ -56,7 +61,7 @@ def test_no_phase_calls_run_agent(tmp_path, monkeypatch, gateway, model, scenari
                   "execution": "headless"},
         ).json()
         assert client.post(f"/api/v1/stories/{story['id']}/queue").status_code == 200
-        _wait_for_status(client, story["id"], "human_review", 60)  # spec + AI review
+        wait_for_status(client, story["id"], "human_review")  # spec + AI review
 
         spec_sessions = [c for c in calls if "=== SPEC REQUEST ===" in c["stdin"]]
         assert len(spec_sessions) == (2 if scenario == "nudge" else 1)

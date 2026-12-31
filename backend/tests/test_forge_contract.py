@@ -757,6 +757,12 @@ def test_workflow_run_start_time(server, lookup, payload, started_at):
     assert lookup(server.origin, "o/r", TOKEN, 7507)["started_at"] == started_at
 
 
+@pytest.mark.parametrize("lookup, path", RUN_LOOKUPS)
+def test_workflow_run_status(server, lookup, path):
+    server.routes = [("GET", f"^{path}$", lambda req: (200, {"status": "in_progress"}))]
+    assert lookup(server.origin, "o/r", TOKEN, 7507)["status"] == "in_progress"
+
+
 def test_workflow_run_pull_number_from_the_path(server):
     payload = {"path": "test.yaml@refs/pull/1350/head"}
     server.routes = [("GET", "/actions/runs/7507$", lambda req: (200, payload))]

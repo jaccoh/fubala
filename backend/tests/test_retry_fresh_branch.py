@@ -46,10 +46,10 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
-import time
 from pathlib import Path
 
 from db_rows import force_row
+from headless_helpers import wait_for_condition
 from test_pod_executor import SETTINGS, FakeKube
 
 from app import mcp_tools, pods, workspaces
@@ -306,12 +306,9 @@ def test_fresh_retry_queued_is_picked_up_as_executing(client, tmp_path):
     )
     assert r.status_code == 200, r.text
     # the former loop broke on any "executing", even a pre-retry one, and raced the pipeline
-    deadline = time.time() + 20
-    while time.time() < deadline:
-        after = _status_after_retry(client, sid)
-        if "executing" in after:
-            break
-        time.sleep(0.05)
+    wait_for_condition(
+        lambda: "executing" in _status_after_retry(client, sid), "executing after the retry"
+    )
     after = _status_after_retry(client, sid)
     assert "executing" in after, after
     assert "in_progress" not in after, after

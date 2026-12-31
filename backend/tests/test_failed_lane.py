@@ -19,7 +19,10 @@ from pathlib import Path
 import pytest
 from db_rows import force_row, read_rows
 from fastapi.testclient import TestClient
-from headless_helpers import use_script_fake
+from headless_helpers import (
+    use_script_fake,
+    wait_for_status,
+)
 from sqlmodel import Session
 from test_delivery_push import (
     ScriptedGW,
@@ -29,7 +32,6 @@ from test_delivery_push import (
     init_repo,
     note_events,
     run_to_human_review,
-    wait_status,
 )
 
 from app import pr as pr_module
@@ -356,7 +358,7 @@ def _fail_landing(client, pid: str) -> str:
 
 def _as_legacy_failed(client, sid: str) -> dict:
     """A failed landing as older versions left it (an outage no longer fails)."""
-    wait_status(client, sid, ("human_review",))
+    wait_for_status(client, sid, ("human_review",))
     with Session(client.app.state.engine) as db:
         story = db.get(Story, sid)
         story.status = StoryStatus.FAILED
@@ -391,7 +393,7 @@ def test_transient_blip_then_success_lands_not_failed(tmp_path, monkeypatch):
             )
             pid = _push_project(client, repo, server, token_file)
             sid = _fail_landing(client, pid)
-            landed = wait_status(client, sid, ("landing", "failed"))
+            landed = wait_for_status(client, sid, ("landing", "failed"))
             assert landed["status"] == "landing", landed.get("error")
             assert landed["pr_index"] == 7
             posts = [
@@ -427,7 +429,7 @@ def test_exhausted_retries_fail_with_transient_prefix(tmp_path, monkeypatch):
             )
             pid = _push_project(client, repo, server, token_file)
             sid = _fail_landing(client, pid)
-            failed = wait_status(client, sid, ("human_review", "failed"))
+            failed = wait_for_status(client, sid, ("human_review", "failed"))
             assert failed["status"] == "human_review"
             assert "transient network error (3 attempts)" in (failed["error"] or "")
             notes = [
@@ -486,7 +488,7 @@ def test_reconcile_merged_failed_story_self_heals_to_done(tmp_path, monkeypatch)
             _force_story_row(db_path, story_id=sid, pr_index=7)
             server.branches[f"fubala/{sid}"] = failed["pushed_sha"]
 
-            done = wait_status(client, sid, ("done",), timeout=30.0)
+            done = wait_for_status(client, sid, ("done",))
             assert done["error"] is None
             detail = client.get(f"/api/v1/stories/{sid}").json()
             events = [
@@ -716,7 +718,7 @@ def _gate_story_with_open_pr(client, pid: str, sid: str) -> dict:
     approved = client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"}).json()
     assert approved["status"] == "landing", approved
     client.patch(f"/api/v1/projects/{pid}", json={"pr_api_base": None})
-    gate = wait_status(client, sid, ("human_review",), timeout=30.0)
+    gate = wait_for_status(client, sid, ("human_review",))
     assert gate["pr_index"] == 7, gate
     return gate
 

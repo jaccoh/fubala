@@ -22,6 +22,7 @@ from pathlib import Path
 
 import pytest
 from db_rows import write_sql
+from headless_helpers import wait_for_condition, wait_for_status
 from sqlmodel import Session, select
 from test_headless import (
     SECRET_KEY,
@@ -33,7 +34,6 @@ from test_headless import (
     _no_key_anywhere,
     _run_headless_story,
     _seed_provider,
-    _wait_for_status,
     install_fake_claude,
     make_config,
     on_path,
@@ -517,7 +517,7 @@ def test_runner_runs_the_cli_in_the_pod(tmp_path, monkeypatch, gateway):
     monkeypatch.setattr(hx, "run_code_stage", no_local)
     try:
         sid = _run_headless_story(client, tmp_path, _seed_provider(client), "In pod")
-        final = _wait_for_status(client, sid, "human_review", 120)
+        final = wait_for_status(client, sid, "human_review")
         assert not final.get("error"), final
         assert "headless" in kube.order
         assert SECRET_KEY not in repr(kube.created)
@@ -560,7 +560,7 @@ def test_runner_pod_round_carries_the_graph_only_when_the_setting_is_on(
             },
         ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
-        _wait_for_status(client, story["id"], "human_review", 60)
+        wait_for_status(client, story["id"], "human_review")
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
         deadline = time.monotonic() + 120
         while time.monotonic() < deadline and "headless" not in kube.order:
@@ -605,7 +605,7 @@ def test_runner_exec_lost_requeues_once_then_fails_infrastructure(
     monkeypatch.setattr(hx, "run_code_stage", lambda **kw: local_calls.append(kw))
     try:
         sid = _run_headless_story(client, tmp_path, _seed_provider(client), "Lost")
-        final = _wait_for_status(client, sid, "failed", 120)
+        final = wait_for_status(client, sid, "failed")
         assert final["error"].startswith("infrastructure: worker pod lost mid-run: ")
         assert SECRET_KEY not in final["error"]
         assert len(calls) == 2
@@ -631,7 +631,7 @@ def test_runner_exec_lost_once_requeues_and_the_rerun_succeeds(
     client = _pod_client(tmp_path, monkeypatch, gateway, "pod", lambda: kube)
     try:
         sid = _run_headless_story(client, tmp_path, _seed_provider(client), "Lost once")
-        final = _wait_for_status(client, sid, "human_review", 120)
+        final = wait_for_status(client, sid, "human_review")
         assert not final.get("error"), final
         events = _requeue_events(client, sid)
         assert len(events) == 1 and events[0]["data"]["to"] == "queued"
@@ -697,7 +697,7 @@ def test_pod_lost_requeue_count_survives_a_restart(tmp_path, monkeypatch, gatewa
     ).json()
     sid = story["id"]
     client.post(f"/api/v1/stories/{sid}/queue")
-    _wait_for_status(client, sid, "human_review", 60)
+    wait_for_status(client, sid, "human_review")
     client.__exit__(None, None, None)
 
     db = tmp_path / "headless-ok.db"
@@ -718,23 +718,33 @@ def test_pod_lost_requeue_count_survives_a_restart(tmp_path, monkeypatch, gatewa
     fresh.__enter__()
     try:
         fresh.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
-        final = _wait_for_status(fresh, sid, "failed", 120)
+        final = wait_for_status(fresh, sid, "failed")
         assert final["error"].startswith("infrastructure: worker pod lost mid-run: ")
         assert len(calls) == 1
     finally:
         fresh.__exit__(None, None, None)
 
 
-def test_runner_create_failure_runs_the_round_locally_with_one_warning(
+def test_runner_create_failure_waits_and_never_runs_locally(
     tmp_path, monkeypatch, gateway, caplog
 ):
     caplog.set_level(logging.WARNING)
     kube = LocalPodKube(tmp_path / "pod", tmp_path / "bin-ok-0", create_error=RuntimeError("403"))
     client = _pod_client(tmp_path, monkeypatch, gateway, "pod", lambda: kube)
+
+    def no_local(*a, **k):
+        raise AssertionError("the coder ran locally")
+
+    monkeypatch.setattr(hx, "run_code_stage", no_local)
     try:
         sid = _run_headless_story(client, tmp_path, _seed_provider(client), "Local")
-        final = _wait_for_status(client, sid, "human_review", 120)
-        assert not final.get("error"), final
+        def waiting():
+            final = client.get(f"/api/v1/stories/{sid}").json()
+            return final if "waiting for a worker pod: " in json.dumps(final["events"]) else None
+
+        final = wait_for_condition(waiting, "the worker pod wait note")
+        notes = json.dumps(final["events"])
+        assert "403" in notes and final["status"] in ("queued", "executing"), final
         assert "headless" not in kube.order and not kube.created
         warnings = [r for r in caplog.records if "worker pod fallback (create)" in r.getMessage()]
         assert len(warnings) == 1
@@ -747,7 +757,7 @@ def test_runner_verify_mode_keeps_headless_local(tmp_path, monkeypatch, gateway)
     client = _pod_client(tmp_path, monkeypatch, gateway, "verify", lambda: kube)
     try:
         sid = _run_headless_story(client, tmp_path, _seed_provider(client), "Verify")
-        final = _wait_for_status(client, sid, "human_review", 120)
+        final = wait_for_status(client, sid, "human_review")
         assert not final.get("error"), final
         rounds = [e for e in _events(client, sid, "round") if e["data"].get("executor")]
         assert rounds and rounds[0]["data"]["outcome"] == "ok"
@@ -828,7 +838,7 @@ def test_runner_pod_headless_fail_block_is_a_deliberate_fail(tmp_path, monkeypat
     )
     try:
         sid = _run_headless_story(client, tmp_path, _seed_provider(client), "Pod fail")
-        _wait_for_status(client, sid, "failed", 120)
+        wait_for_status(client, sid, "failed")
         assert "headless" in kube.order
         assert_deliberate(client, sid, tokens=240, phase="coder")
     finally:
@@ -930,7 +940,7 @@ def test_runner_conflict_round_runs_in_the_pod_with_fallback_cap_zero(
     kube.exec = exec_watch
     try:
         sid, repo = _headless_conflict_story(client, tmp_path)
-        final = _wait_for_status(client, sid, ("human_review", "failed"), 120)
+        final = wait_for_status(client, sid, ("human_review", "failed"))
         assert final["status"] == "human_review", final.get("error")
         assert "conflicts" not in (final.get("error") or "")
         assert any(merging for merging, _ in seen), seen
@@ -958,7 +968,7 @@ def test_requeue_with_a_pending_merge_aborts_it_and_redoes_the_take_in(
     client = _headless_client(tmp_path, monkeypatch, gateway, "conflict_resolve")
     try:
         sid, repo = _headless_conflict_story(client, tmp_path)
-        final = _wait_for_status(client, sid, ("human_review", "failed"), 120)
+        final = wait_for_status(client, sid, ("human_review", "failed"))
         assert final["status"] == "human_review", final.get("error")
         wt = Path(
             next(e for e in _events(client, sid, "note") if e["data"].get("worktree"))[
@@ -985,7 +995,7 @@ def test_requeue_with_a_pending_merge_aborts_it_and_redoes_the_take_in(
             assert client.get(f"/api/v1/stories/{sid}").json()["status"] != "failed"
             time.sleep(0.1)
         assert len(takeins()) > before, "the take-in was not redone"
-        final = _wait_for_status(client, sid, ("human_review", "failed"), 120)
+        final = wait_for_status(client, sid, ("human_review", "failed"))
         assert final["status"] == "human_review", final.get("error")
         assert "conflict markers" not in (final.get("error") or "")
         assert workspaces.merge_head_sha(wt) is None
@@ -1027,9 +1037,9 @@ def test_full_quota_waits_before_any_merge_with_main(tmp_path, monkeypatch, gate
             },
         ).json()["id"]
         client.post(f"/api/v1/stories/{sid}/queue")
-        _wait_for_status(client, sid, "human_review", 60)
+        wait_for_status(client, sid, "human_review")
         client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
-        _wait_for_status(client, sid, "human_review", 120)
+        wait_for_status(client, sid, "human_review")
 
         (repo / main_file).write_text("VALUE = 'main'\n")
         git(repo, "add", "-A")
@@ -1085,7 +1095,7 @@ def test_full_quota_waits_before_any_merge_with_main(tmp_path, monkeypatch, gate
         assert workspaces.merge_head_sha(wt) is None
 
         used["pods"] = "0"
-        final = _wait_for_status(client, sid, ("human_review", "failed"), 120)
+        final = wait_for_status(client, sid, ("human_review", "failed"))
         assert final["status"] == "human_review", final.get("error")
         assert not final.get("error"), final
         assert takeins
@@ -1154,7 +1164,7 @@ def _shell_story(
         repo = str(tmp_path / "repo-dir" / "repo")
         client.patch("/api/v1/settings", json={"verify_command": verify.replace("{repo}", repo)})
     sid = _run_headless_story(client, tmp_path, _seed_provider(client), "Work")
-    final = _wait_for_status(client, sid, ("human_review", "failed"), 120)
+    final = wait_for_status(client, sid, ("human_review", "failed"))
     return client, kube, sid, final, review
 
 
@@ -1391,7 +1401,7 @@ def test_round_without_a_change_is_reported_when_the_target_moved(
             client, sid, "coder_round_no_change"
         ):
             time.sleep(0.1)
-        _wait_for_status(client, sid, ("human_review", "failed"), 90)
+        wait_for_status(client, sid, ("human_review", "failed"))
         assert _data_events(client, sid, "coder_round_no_change")
         wt = _story_wt(client, sid)
         heads = [
@@ -1707,7 +1717,9 @@ def test_a_returned_pod_is_replaced_and_continues_with_the_same_tree(tmp_path, m
         task = await _queued_for_tests(
             r,
             lambda: results.append(
-                runner._run_verify_command(wt, "true", 60.0, root, STORY, ex)
+                runner._run_verify_command(
+                    wt, "true", 60.0, root, STORY, ex, allow_local=False
+                )
             ),
         )
         await _until(lambda: ex.pod_name is None)

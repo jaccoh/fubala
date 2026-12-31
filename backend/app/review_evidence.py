@@ -245,23 +245,67 @@ def short_review_run(
     )
 
 
-def resolve_test_paths(tests: list[str], worktree: Path) -> list[str]:
-    """`tests` with every missing path replaced by the only file under
-    `worktree` that ends in it; empty when one has none or several."""
+@dataclass
+class TestPath:
+    """What `resolve_test_paths` made of one path: unchanged (`new == old`),
+    repaired (another `new`) or wrong (`new` is None, with its candidates)."""
+
+    old: str
+    new: str | None
+    candidates: list[str] = field(default_factory=list)
+
+
+def resolve_test_paths(tests: list[str], worktree: Path, command: str = "") -> list[TestPath]:
+    """One `TestPath` per entry of `tests`. A path that exists from the
+    `worktree` root, or under the directory a `cd <dir> &&` command starts in,
+    is unchanged; else the only test file ending in it repairs it. A `::test`
+    suffix is kept."""
     root = Path(worktree)
-    missing = [t for t in tests if not (root / t).exists()]
-    found: dict[str, list[str]] = {t: [] for t in missing}
-    if missing:
+    cd = re.match(r"\s*cd\s+([^\s;&|]+)\s*&&", command)
+    bases = [root, root / cd.group(1).strip("'\"")] if cd else [root]
+    files = {t: t.partition("::")[0] for t in tests}
+    found: dict[str, list[str]] = {
+        f: [] for f in files.values() if not any((base / f).exists() for base in bases)
+    }
+    if found:
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = [d for d in dirnames if d not in _SCAN_SKIP]
             for fn in filenames:
                 rel = (Path(dirpath) / fn).relative_to(root).as_posix()
-                for t in missing:
-                    if rel.endswith(f"/{t}"):
-                        found[t].append(rel)
-    if any(len(matches) != 1 for matches in found.values()):
-        return []
-    return [found[t][0] if t in found else t for t in tests]
+                if not is_test_file(rel):
+                    continue
+                for f, matches in found.items():
+                    if rel.endswith(f"/{f}"):
+                        matches.append(rel)
+    results = []
+    for test, f in files.items():
+        matches = sorted(found.get(f, []))
+        if f not in found:
+            results.append(TestPath(test, test))
+        elif len(matches) == 1:
+            results.append(TestPath(test, matches[0] + test[len(f):]))
+        else:
+            results.append(TestPath(test, None, matches))
+    return results
+
+
+def resolve_entry_tests(
+    entries: list[dict], worktree: Path, command: str, frontend: bool
+) -> tuple[list[dict], list[TestPath]]:
+    """The first MAX_MUTATIONS `entries` with their repaired `tests`, and every
+    path that was repaired or is wrong (a wrong one stays as given). Frontend
+    source mutations ignore `tests` and stay as they are."""
+    out: list[dict] = []
+    changed: dict[str, TestPath] = {}
+    for entry in entries[:MAX_MUTATIONS]:
+        tests = _clean_tests(entry.get("tests"))
+        path = safe_relative(entry.get("path"))
+        if tests and not (frontend and path and is_frontend_source(path)):
+            results = resolve_test_paths(tests, worktree, command)
+            changed.update({r.old: r for r in results if r.new != r.old})
+            entry = {**entry, "tests": [r.new or r.old for r in results]}
+        out.append(entry)
+    return out, list(changed.values())
 
 
 def scope_command(command: str, tests: list[str]) -> str:
@@ -741,6 +785,8 @@ class Ledger:
     diff_coverage_error: str = ""
     # every path the diff touches (diff_paths order)
     changed_paths: list[str] = field(default_factory=list)
+    # the mutations' test paths that were repaired or are wrong
+    test_paths: list[TestPath] = field(default_factory=list)
 
     @property
     def docs_only(self) -> bool:
@@ -1220,6 +1266,16 @@ def render_section(ledger: Ledger, cause: str | None = None, basis: str | None =
             f"- Generated mutations: {ledger.generated_count}/{ledger.generated_target} "
             f"({ledger.changed_source_lines} changed lines)"
         )
+    for t in ledger.test_paths:
+        if t.new is not None:
+            lines.append(f"- Test path repaired: {t.old} -> {t.new}")
+        elif t.candidates:
+            lines.append(
+                f"- Test path wrong: {t.old} matches {len(t.candidates)} files: "
+                + ", ".join(t.candidates)
+            )
+        else:
+            lines.append(f"- Test path wrong: {t.old} matches no file")
     for i, m in enumerate(ledger.mutations, 1):
         mu = m.mutation
         reason = m.reason

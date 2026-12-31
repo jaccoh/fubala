@@ -394,7 +394,8 @@ def test_a_pod_ended_in_the_test_slot_wait_is_replaced_before_the_verify(
         async with runner._test_slot(sid):
             results.append(
                 await asyncio.to_thread(
-                    _run_verify_command, tmp_path, "true", 600.0, None, sid, executor
+                    _run_verify_command, tmp_path, "true", 600.0, None, sid, executor,
+                    allow_local=True,
                 )
             )
 

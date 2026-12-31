@@ -4,7 +4,10 @@ first poll, with no dwell and no branch update. land_job=true stays as is."""
 import time
 
 import pytest
-from headless_helpers import use_script_fake  # noqa: F401
+from headless_helpers import (
+    use_script_fake,  # noqa: F401
+    wait_for_status,
+)
 
 from tests.test_delivery_push import (
     _fake_gitea,
@@ -13,7 +16,6 @@ from tests.test_delivery_push import (
     _start_race_story,
     _update_calls,
     note_events,
-    wait_status,
 )
 
 
@@ -69,7 +71,7 @@ def test_green_mergeable_pr_merges_on_the_first_poll(tmp_path, monkeypatch):
         with _start_race_story(tmp_path, monkeypatch, server, "a.db") as (client, sid, ap):
             _land_job_off(client, ap)
             server.statuses["aaa"] = _green_statuses()
-            done = wait_status(client, sid, ("done",), timeout=90.0)
+            done = wait_for_status(client, sid, ("done",))
             assert done["error"] is None
             assert _update_calls(server) == []
             merges = _merge_calls(server)
@@ -98,7 +100,7 @@ def test_the_skipped_entries_payload_merges(tmp_path, monkeypatch):
                 "statuses": [{"status": "success", "context": n} for n in names]
                 + [{"status": "skipped", "context": n} for n in skipped],
             }
-            wait_status(client, sid, ("done",), timeout=90.0)
+            wait_for_status(client, sid, ("done",))
             assert len(_merge_calls(server)) == 1
     finally:
         server.shutdown()
@@ -122,7 +124,7 @@ def test_mergeable_none_waits_with_one_note_then_merges(tmp_path, monkeypatch):
             assert _merge_calls(server) == []
             assert client.get(f"/api/v1/stories/{sid}").json()["status"] == "landing"
             server.pulls[7] = {"merged": False, "mergeable": True, "state": "open"}
-            wait_status(client, sid, ("done",), timeout=90.0)
+            wait_for_status(client, sid, ("done",))
             assert len(_merge_calls(server)) == 1
             assert len(_notes(client, sid, "land_waiting_mergeable")) == 1
     finally:
@@ -165,7 +167,7 @@ def test_behind_pr_updates_the_branch_then_merges_on_the_next_poll(tmp_path, mon
             # the update moved the head and caught the branch up with its base
             server.merge_base = "basehead2"
             server.statuses["aaa-updated"] = _green_statuses()
-            wait_status(client, sid, ("done",), timeout=90.0)
+            wait_for_status(client, sid, ("done",))
             merges = _merge_calls(server)
             assert len(merges) == 1
             assert merges[0]["body"]["head_commit_id"] == "aaa-updated"
@@ -222,7 +224,7 @@ def test_failure_goes_to_human_review(tmp_path, monkeypatch):
                 "statuses": [{"status": "failure", "context": "ci"}],
             }
             _land_job_off(client, ap)
-            detail = wait_status(client, sid, ("human_review",), timeout=90.0)
+            detail = wait_for_status(client, sid, ("human_review",))
             assert "land failed" in (detail["error"] or "")
             assert _merge_calls(server) == []
     finally:

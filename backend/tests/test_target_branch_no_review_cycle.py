@@ -4,7 +4,10 @@ import json
 
 import pytest
 from fastapi.testclient import TestClient
-from headless_helpers import use_script_fake
+from headless_helpers import (
+    use_script_fake,
+    wait_for_status,
+)
 from sqlmodel import Session, SQLModel, create_engine
 from test_delivery_push import (
     ScriptedGW,
@@ -12,7 +15,6 @@ from test_delivery_push import (
     _push_project,
     init_remote,
     init_repo,
-    wait_status,
 )
 from test_failed_lane import _as_legacy_failed, _fail_landing, _force_story_row, _shutdown
 
@@ -163,7 +165,7 @@ def test_reconcile_of_a_target_story_sets_no_mark_and_no_dirty(tmp_path, monkeyp
                 epic_id = epic.id
             _force_story_row(db_path, story_id=sid, pr_index=7, epic_id=epic_id)
             server.branches[f"fubala/{sid}"] = failed["pushed_sha"]
-            wait_status(client, sid, ("done",), timeout=30.0)
+            wait_for_status(client, sid, ("done",))
             detail = client.get(f"/api/v1/stories/{sid}").json()
             assert any(e.get("kind") == "land_reconciled" for e in detail["events"])
             with Session(client.app.state.engine) as s:

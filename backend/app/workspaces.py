@@ -1767,6 +1767,34 @@ def merged_tree_matches(project_root: str, ours: str, theirs: str, result: str) 
         return None
 
 
+def merge_base_with_target(project_root: str, story_id: str) -> str | None:
+    """Merge base of the story's target tip and its branch; None on a git error."""
+    try:
+        repo = _repo_root(project_root)
+        tip = _target_tip(repo, story_id)
+        return _git(repo, "merge-base", tip, f"fubala/{story_id}").strip()
+    except WorkspaceError:
+        return None
+
+
+def merges_cleanly(project_root: str, story_id: str) -> bool | None:
+    """True when the story's target tip merges into its branch without a
+    conflict and the story adds something to it (a merged tree equal to the
+    target's own is False); None when git cannot tell."""
+    try:
+        repo = _repo_root(project_root)
+        target = _git(
+            repo, "rev-parse", "--verify", f"{_target_tip(repo, story_id)}^{{commit}}"
+        ).strip()
+        # exit 1 is a conflict (more than the tree line follows), not an error
+        lines = _git(
+            repo, "merge-tree", "--write-tree", target, f"fubala/{story_id}", ok_codes=(1,)
+        ).splitlines()
+        return len(lines) == 1 and lines[0].strip() != _tree(repo, target)
+    except WorkspaceError:
+        return None
+
+
 def own_work(project_root: str, head: str, base_side: str) -> bool | None:
     """At least one commit of head is not on the base side, and the diff from
     their merge base to head is not empty."""

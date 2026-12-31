@@ -3,7 +3,13 @@ a scope, byte-identical to the no-scope prompts without one."""
 
 import time
 
-from headless_helpers import TakeInGW, _headless_client, _init_repo, _wait_for_status, cli_prompts
+from headless_helpers import (
+    TakeInGW,
+    _headless_client,
+    _init_repo,
+    cli_prompts,
+    wait_for_status,
+)
 from sqlmodel import Session, SQLModel, create_engine
 from test_headless import _seed_provider
 
@@ -96,7 +102,7 @@ def _run(tmp_path, monkeypatch, label, scope, fresh_pg_schema):
             },
         ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
-        _wait_for_status(client, story["id"], "human_review", 60)
+        wait_for_status(client, story["id"], "human_review")
         system = gw.systems[0]
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
         deadline = time.time() + 60

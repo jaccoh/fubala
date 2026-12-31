@@ -25,6 +25,8 @@ from app.main import create_app
 from app.models import HumanToken
 from app.settings_store import set_api_token
 
+pytestmark = pytest.mark.usefixtures("production_identity")
+
 LEGACY = "fubal_legacy"
 HUMAN = "fubal_human"
 H = token_hash(HUMAN)
@@ -42,22 +44,28 @@ def _hdr(bearer=None, cookie=None):
 
 def test_resolve_caller_matrix():
     r = resolve_caller
-    assert r(_hdr(HUMAN), "1.2.3.4", ON, LEGACY, {H: None}) == ("human", False, None)
+    assert r(_hdr(HUMAN), ON, LEGACY, {H: None}) == ("human", False, None)
     cookie = _hdr(cookie=human_session_value(H))
-    assert r(cookie, "1.2.3.4", ON, LEGACY, {H: None}) == ("human", False, None)
-    assert r(_hdr(HUMAN), "1.2.3.4", ON, LEGACY, {H: "owner"}) == ("human", False, "owner")
-    assert r(_hdr(LEGACY), "1.2.3.4", ON, LEGACY, {}) == ("legacy", True, None)
-    assert r(_hdr(LEGACY), "1.2.3.4", ON, LEGACY, {H: None}) == ("agent", False, None)
-    assert r(_hdr(cookie=session_value(LEGACY)), "1.2.3.4", ON, LEGACY, {})[0] == "legacy"
-    assert r(_hdr(cookie=session_value(LEGACY)), "1.2.3.4", ON, LEGACY, {H: None})[0] == "agent"
-    assert r([], "127.0.0.1", ON, LEGACY, {})[0] == "legacy"
-    assert r([], "127.0.0.1", ON, LEGACY, {H: None})[0] == "agent"
-    assert r([], "1.2.3.4", {}, None, {})[0] == "legacy"
-    assert r([], "1.2.3.4", {}, None, {H: None})[0] == "agent"
-    assert r([], "1.2.3.4", ON, LEGACY, {H: None})[0] is None
+    assert r(cookie, ON, LEGACY, {H: None}) == ("human", False, None)
+    assert r(_hdr(HUMAN), ON, LEGACY, {H: "owner"}) == ("human", False, "owner")
+    for settings in (ON, {}):
+        assert r(_hdr(LEGACY), settings, LEGACY, {}) == ("legacy", True, None)
+        assert r(_hdr(LEGACY), settings, LEGACY, {H: None}) == ("agent", False, None)
+        session = _hdr(cookie=session_value(LEGACY))
+        assert r(session, settings, LEGACY, {})[0] == "legacy"
+        assert r(session, settings, LEGACY, {H: None})[0] == "agent"
+    # no credential: nobody with auth on, an agent with auth off
+    for headers in ([], _hdr("fubal_wrong")):
+        assert r(headers, ON, LEGACY, {})[0] is None
+        assert r(headers, {}, LEGACY, {})[0] == "agent"
     # revoked human token: its hash is no longer listed
-    assert r(_hdr(HUMAN), "1.2.3.4", ON, LEGACY, {})[0] is None
-    assert r(_hdr(cookie=human_session_value(H)), "1.2.3.4", ON, LEGACY, {})[0] is None
+    assert r(_hdr(HUMAN), ON, LEGACY, {})[0] is None
+    assert r(_hdr(cookie=human_session_value(H)), ON, LEGACY, {})[0] is None
+    # a forwarded actor decides alone, and only legacy keeps its rights
+    actor = {"actor_role": "legacy"}
+    assert r([], ON, LEGACY, {}, actor)[0] == "legacy"
+    assert r([], ON, LEGACY, {H: None}, actor)[0] == "agent"
+    assert r(_hdr(HUMAN), ON, LEGACY, {H: None}, {"actor_role": "human"})[0] == "agent"
 
 
 def test_caller_role_none_is_agent():
@@ -141,7 +149,7 @@ def test_used_secret_and_recovery(tmp_path, monkeypatch):
     # a new secret revokes every human token and reopens bootstrap once
     app = start("two")
     with TestClient(app) as c:
-        assert c.get("/api/v1/auth/whoami").json() == {"role": "legacy", "bootstrap": True}
+        assert c.get("/api/v1/auth/whoami").status_code == 401
         assert _boot(c, "one", token="x").status_code == 403
         assert _boot(c, "two", token="x").status_code == 200
         assert _boot(c, "two", token="x").status_code == 409
@@ -203,7 +211,7 @@ def test_human_session_and_token_management(env):
     set_api_token(env.state.engine, LEGACY)
     with TestClient(env) as c:
         legacy = {"Authorization": f"Bearer {LEGACY}"}
-        # bootstrap: legacy Bearer and loopback are refused
+        # bootstrap: legacy Bearer and no credential are refused
         for kw in ({"headers": legacy}, {}):
             assert c.get("/api/v1/auth/human-tokens", **kw).status_code == 403
             assert c.post("/api/v1/auth/human-tokens", json={"label": "x"}, **kw).status_code == 403

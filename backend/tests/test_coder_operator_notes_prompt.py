@@ -16,8 +16,8 @@ from fastapi.testclient import TestClient
 from headless_helpers import (
     TakeInGW,
     _takein_story_to_review_gate,
-    _takein_wait_status,
     use_script_fake,
+    wait_for_status,
 )
 from test_coder_feedback_prompt import _coder_prompts
 from test_execution import init_repo
@@ -61,9 +61,7 @@ def test_note_after_spec_approval_reaches_the_coder_prompt(
             json={"reason": "apply the note", "by": "coordinator"},
         )
         assert r.status_code == 200, r.text
-        final = _takein_wait_status(
-            client, sid, ("human_review", "failed"), timeout=40.0
-        )
+        final = wait_for_status(client, sid, ("human_review", "failed"))
         assert final["status"] == "human_review", final.get("error")
 
         prompts = _coder_prompts(log)
@@ -111,9 +109,7 @@ def test_note_from_before_the_approval_stays_out(tmp_path, monkeypatch, legacy_r
             json={"reason": "apply the note", "by": "coordinator"},
         )
         assert r.status_code == 200, r.text
-        final = _takein_wait_status(
-            client, sid, ("human_review", "failed"), timeout=40.0
-        )
+        final = wait_for_status(client, sid, ("human_review", "failed"))
         assert final["status"] == "human_review", final.get("error")
 
         prompts = _coder_prompts(log)
@@ -152,9 +148,7 @@ def test_pipeline_authored_note_stays_out(tmp_path, monkeypatch, legacy_review):
             json={"reason": "apply the note", "by": "coordinator"},
         )
         assert r.status_code == 200, r.text
-        final = _takein_wait_status(
-            client, sid, ("human_review", "failed"), timeout=40.0
-        )
+        final = wait_for_status(client, sid, ("human_review", "failed"))
         assert final["status"] == "human_review", final.get("error")
 
         prompts = _coder_prompts(log)
@@ -179,9 +173,7 @@ def test_no_qualifying_notes_renders_no_section(tmp_path, monkeypatch, legacy_re
             json={"reason": "apply the note", "by": "coordinator"},
         )
         assert r.status_code == 200, r.text
-        final = _takein_wait_status(
-            client, sid, ("human_review", "failed"), timeout=40.0
-        )
+        final = wait_for_status(client, sid, ("human_review", "failed"))
         assert final["status"] == "human_review", final.get("error")
 
         prompts = _coder_prompts(log)
@@ -288,9 +280,7 @@ def test_second_spec_approval_shifts_the_cutoff(tmp_path, monkeypatch, legacy_re
             json={"reason": "apply the note", "by": "coordinator"},
         )
         assert r.status_code == 200, r.text
-        final = _takein_wait_status(
-            client, sid, ("human_review", "failed"), timeout=40.0
-        )
+        final = wait_for_status(client, sid, ("human_review", "failed"))
         assert final["status"] == "human_review", final.get("error")
 
         prompts = _coder_prompts(log)

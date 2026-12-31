@@ -20,12 +20,19 @@ Every request resolves to one role (`resolve_caller` in `backend/app/auth.py`):
 - **`human`**: the Bearer token is an unrevoked human token (its sha256 is in the
   `HumanToken` table), or the `fubala_session` cookie is a human cookie (`h.` plus an HMAC
   of that hash). `POST /auth/session` with a human Bearer token sets this cookie.
-- **`legacy`**: any other accepted credential (auth off, a loopback client, the shared API
-  token or its cookie) while no unrevoked human token exists. This is the bootstrap state;
-  `require_human` checks pass, so an install without an owner behaves as before.
-- **`agent`**: the same credentials once an unrevoked human token exists. Loopback and the
-  shared token grant nothing more. Code that runs without a request (the runner, the
-  scheduler, prep-children creation) is also `agent` (`caller_role`).
+- **`legacy`**: the shared API token or its cookie while no unrevoked human token exists.
+  This is the bootstrap state; `require_human` checks pass, so an install without an owner
+  behaves as before.
+- **`agent`**: the API token or its cookie once an unrevoked human token exists, and, with
+  auth off, any caller without a credential. Code that runs without a request (the runner,
+  the scheduler, prep-children creation, a direct MCP tool call) is also `agent`
+  (`caller_role`).
+
+With auth on, a caller without a valid credential gets 401. The client address gives no
+rights, localhost included. Only the health paths and `POST /auth/bootstrap` are open.
+
+An MCP tool call keeps the rights of its caller: the API token acts as above, and a human
+token is recorded as `human` but has the rights of an `agent`.
 
 `GET /auth/whoami` (tool `whoami`) returns `{role, bootstrap}`. Story and epic events record
 the caller as `actor_role`.
@@ -40,8 +47,8 @@ Every approval, rejection, discard, retry to `human_review` and train force-merg
 `auto`. A conflict round is no approval and records none. This only records: it adds no
 gate and no permission.
 
-MCP forwards the caller's identity to the in-process API **for recording only**: a human
-token through `/mcp` is recorded as `human` and still authorised as `agent`. The role shows
+MCP forwards the caller's identity to the in-process API: a human token through `/mcp` is
+recorded as `human` and still authorised as `agent`. The role shows
 which token was used, so an agent holding a human token is recorded as the owner.
 
 `get_story` and the story page show each decision in plain words, for example "approved by
@@ -246,6 +253,8 @@ from this page.
 | `delete schedule` | `DELETE /schedules/{id}` | `delete_schedule` | human, legacy | ask a human to manage the schedule in Settings |
 | `write project scope` | `PUT /projects/{id}/scope` | `update_project_scope` | human, legacy | propose the change as a tier-3 story |
 | `manage human tokens` | `POST /auth/human-tokens`, `GET /auth/human-tokens`, `DELETE /auth/human-tokens/{token_id}` | none | human | sign in with a human token |
+| `rotate API token` | `POST /auth/token` | none | human, legacy | ask a human to rotate the API token in Settings |
+| `clear API token` | `DELETE /auth/token` | none | human, legacy | ask a human to clear the API token in Settings |
 | `rotate builds token` | `POST /auth/builds-token` | none | human, legacy | ask a human to rotate the builds token in Settings |
 
 ### Agent refusals without the helper

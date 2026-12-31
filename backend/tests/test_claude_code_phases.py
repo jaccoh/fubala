@@ -13,14 +13,17 @@ from pathlib import Path
 
 import pytest
 from conftest import MINIMAL_SPEC
-from headless_helpers import cli_prompts
+from headless_helpers import (
+    cli_prompts,
+    wait_for_condition,
+    wait_for_status,
+)
 from test_headless import (
     SECRET_KEY,
     _events,
     _headless_client,
     _init_repo,
     _seed_provider,
-    _wait_for_status,
 )
 
 from app.providers import claude_code as cc
@@ -58,13 +61,11 @@ def _story(client, tmp_path: Path, **body) -> tuple[dict, dict]:
 
 
 def _wait_spec(client, story_id: str) -> dict:
-    deadline = time.monotonic() + 60
-    while time.monotonic() < deadline:
+    def with_spec():
         detail = client.get(f"/api/v1/stories/{story_id}").json()
-        if detail.get("spec"):
-            return detail
-        time.sleep(0.1)
-    raise AssertionError(f"no spec: {client.get(f'/api/v1/stories/{story_id}').json()}")
+        return detail if detail.get("spec") else None
+
+    return wait_for_condition(with_spec, f"a spec on story {story_id}")
 
 
 def test_spec_phase_is_one_cli_agent_session_in_the_project_root(
@@ -113,7 +114,7 @@ def test_claude_max_code_stage_runs_on_the_headless_executor(
     )
     try:
         story, _ = _story(client, tmp_path, execution="headless")
-        _wait_for_status(client, story["id"], "human_review", 60)  # spec gate
+        wait_for_status(client, story["id"], "human_review")  # spec gate
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline and not [
@@ -162,7 +163,7 @@ def test_spec_and_review_default_efforts_reach_the_cli_and_the_events(
     client = _headless_client(tmp_path, monkeypatch, gateway)
     try:
         story, _ = _story(client, tmp_path)
-        _wait_for_status(client, story["id"], "human_review", 60)
+        wait_for_status(client, story["id"], "human_review")
         assert _flag(calls[0]["argv"], "--effort") == "high"
         assert _flag(calls[0]["argv"], "--model") == "claude-sonnet-5-5"
         reviews = _review_calls(client)
@@ -182,7 +183,7 @@ def test_empty_efforts_send_no_flag_anywhere(tmp_path, monkeypatch, gateway):
     )
     try:
         story, _ = _story(client, tmp_path)
-        _wait_for_status(client, story["id"], "human_review", 60)
+        wait_for_status(client, story["id"], "human_review")
         assert "--effort" not in calls[0]["argv"]
         assert _review_calls(client)[0]["effort"] is None
         notes = _phase_notes(client, story["id"])
@@ -202,7 +203,7 @@ def test_spec_and_review_models_override_the_story_model_for_their_phase(
     )
     try:
         story, _ = _story(client, tmp_path)  # the story itself is on sonnet
-        _wait_for_status(client, story["id"], "human_review", 60)
+        wait_for_status(client, story["id"], "human_review")
         assert _flag(calls[0]["argv"], "--model") == "claude-opus-5-5"
         assert _review_calls(client)[0]["model"] == haiku
         notes = _phase_notes(client, story["id"])
@@ -232,7 +233,7 @@ def test_unusable_phase_model_fails_the_story_naming_the_setting(
             json={"title": "gate", "project_id": proj["id"], "model": zai_model},
         ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
-        failed = _wait_for_status(client, story["id"], "failed", 60)
+        failed = wait_for_status(client, story["id"], "failed")
         assert key in failed["error"]
         assert unusable in failed["error"]
         # no silent fallback: nothing ran on the story model for that phase
@@ -257,7 +258,7 @@ def test_code_phase_effort_reaches_the_headless_child_and_its_note(
     )
     try:
         story, _ = _story(client, tmp_path, execution="headless")
-        _wait_for_status(client, story["id"], "human_review", 60)  # spec gate
+        wait_for_status(client, story["id"], "human_review")  # spec gate
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
 
         def headless_notes() -> list[dict]:
@@ -294,7 +295,7 @@ def test_spec_nudge_keeps_the_spec_model_and_effort(tmp_path, monkeypatch, gatew
     client = _headless_client(tmp_path, monkeypatch, gateway)
     try:
         story, _ = _story(client, tmp_path)
-        _wait_for_status(client, story["id"], {"failed", "human_review"}, 60)
+        wait_for_status(client, story["id"], {"failed", "human_review"})
         notes = _phase_notes(client, story["id"])
         assert notes["spec_nudge"] == {
             "phase": "spec_nudge", "model": MODEL, "effort": "high",
@@ -331,7 +332,7 @@ def test_cli_spec_fail_block_is_a_deliberate_fail(tmp_path, monkeypatch, gateway
     client = _headless_client(tmp_path, monkeypatch, gateway)
     try:
         story, _ = _story(client, tmp_path)
-        _wait_for_status(client, story["id"], "failed", 60)
+        wait_for_status(client, story["id"], "failed")
         assert_deliberate(client, story["id"], tokens=13, phase="spec")
         assert len(calls) == 1  # no nudge
     finally:

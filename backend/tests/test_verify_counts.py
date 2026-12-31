@@ -1,6 +1,7 @@
 import json
 from types import SimpleNamespace
 
+import pytest
 from sqlalchemy import create_engine
 from sqlmodel import Session, SQLModel
 
@@ -61,10 +62,9 @@ def test_count_mismatch():
     assert count_mismatch(0, None) is None
 
 
-def _baseline(ran):
+def _baseline(ran, cmd="pytest"):
     engine = create_engine("sqlite://")
     SQLModel.metadata.create_all(engine)
-    cmd = "pytest"
     with Session(engine) as db:
         db.add(
             Story(
@@ -86,6 +86,29 @@ def test_baseline_flags_clear_drop_only():
     flag = _baseline(1500)
     assert flag == {"main_ran": 1753, "flag": "ran 1500 tests, main ran 1753"}
     assert _baseline(1800) is None
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "pytest --affected",
+        "sh t.sh '--affected'",
+        'sh t.sh "--affected"',
+        "sh t.sh --affected=origin/main",
+        "cd a && sh t.sh --affected; npm test",
+        "(sh t.sh --affected)",
+        'sh -c "sh t.sh --affected"',
+    ],
+)
+def test_baseline_skips_a_test_selection(cmd):
+    assert _baseline(1500, cmd) is None
+
+
+@pytest.mark.parametrize(
+    "cmd", ["pytest", "pytest --affected-foo", "pytest --unaffected", "pytest x--affected"]
+)
+def test_baseline_compares_without_the_exact_flag(cmd):
+    assert _baseline(1500, cmd)["main_ran"] == 1753
 
 
 def test_baseline_main_ran_is_baseline_not_expected(monkeypatch):

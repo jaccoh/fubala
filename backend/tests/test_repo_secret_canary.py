@@ -15,12 +15,17 @@ import json
 import logging
 import os
 import subprocess
-import time
 import uuid
 
 import pytest
 from fastapi.testclient import TestClient
-from headless_helpers import TakeInGW, cli_calls, cli_prompts, use_script_fake
+from headless_helpers import (
+    TakeInGW,
+    cli_calls,
+    cli_prompts,
+    use_script_fake,
+    wait_for_status,
+)
 from sqlmodel import Session, select
 
 from app import refs
@@ -69,17 +74,6 @@ def commit(path, name):
     (path / name).write_text(name)
     sh(path, "add", "-A")
     sh(path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", name)
-
-
-def wait_status(client, sid, want, timeout=90.0):
-    deadline = time.time() + timeout
-    cur = None
-    while time.time() < deadline:
-        cur = client.get(f"/api/v1/stories/{sid}").json()
-        if cur["status"] in want:
-            return cur
-        time.sleep(0.05)
-    pytest.fail(f"never reached {want}; last: {cur and cur['status']} {cur and cur.get('error')}")
 
 
 @pytest.mark.usefixtures("stub_proof")
@@ -208,10 +202,10 @@ def test_no_canary_in_any_sink(tmp_path, monkeypatch, caplog):
             },
         ).json()["id"]
         client.post(f"/api/v1/stories/{sid}/queue")
-        spec = wait_status(client, sid, ("human_review", "failed"))
+        spec = wait_for_status(client, sid, ("human_review", "failed"))
         assert spec["status"] == "human_review", spec.get("error")
         client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
-        code = wait_status(client, sid, ("human_review", "failed", "done"))
+        code = wait_for_status(client, sid, ("human_review", "failed", "done"))
         assert code["status"] == "human_review", code.get("error")
         final = client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"}).json()
         assert final.get("status") == "done", final

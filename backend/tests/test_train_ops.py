@@ -10,6 +10,7 @@ not route as a PR create, so every test that merges or reruns also asserts
 import contextlib
 
 import pytest
+from headless_helpers import wait_for_condition
 from test_mcp_http import call, call_raw
 from test_merge_train import (
     Train,
@@ -21,10 +22,7 @@ from test_merge_train import (
     _make_train,
     _run_stories_together,
     _stop_server,
-    wait_for,
 )
-
-pytestmark = pytest.mark.timeout(120)
 
 
 @contextlib.contextmanager
@@ -144,7 +142,7 @@ def test_pause_holds_the_flush_and_resume_releases_it(tmp_path, monkeypatch):
         ticks = _count_train_ticks(monkeypatch)
         train_module.TRAIN_HOLD_FORMING = False  # the batch is due now
         seen = ticks[0]
-        wait_for(lambda: ticks[0] >= seen + 4, what="ticks while paused")
+        wait_for_condition(lambda: ticks[0] >= seen + 4, what="ticks while paused")
         assert [b["state"] for b in t.batches()] == ["forming"]
         assert server.pr_creates == 0
 
@@ -154,7 +152,7 @@ def test_pause_holds_the_flush_and_resume_releases_it(tmp_path, monkeypatch):
         assert resumed.json()["train_paused_by"] is None
         for sid in sids:
             assert _note_with(t, sid, "train_resumed")["by"] == "ops2"
-        wait_for(lambda: t.open_batches(), what="the batch to flush after resume")
+        wait_for_condition(lambda: t.open_batches(), what="the batch to flush after resume")
         assert server.pr_creates == 1
         assert _post(t, "resume", {"by": ""}).status_code == 422
 
@@ -446,7 +444,7 @@ def test_force_merge_then_ff_lands_every_member(tmp_path, monkeypatch):
         _git(repo, "merge", "--ff-only", f"origin/train/{batch['id']}")
         _git(repo, "push", "-q", "origin", "HEAD:refs/heads/main")
         _git(repo, "reset", "-q", "--hard", "origin/main")
-        wait_for(
+        wait_for_condition(
             lambda: all(
                 t.client.get(f"/api/v1/stories/{sid}").json()["status"] == "done"
                 for sid in sids
@@ -521,7 +519,7 @@ def test_tick_merges_a_green_all_skipped_proto_batch(tmp_path, monkeypatch):
     with train_env(tmp_path, monkeypatch) as (t, server, sids, batch):
         _set_target(t, batch, "proto/system-one-bench")
         _ci(t, batch, {"test pr / test (pull_request)": "skipped"}, "success")
-        wait_for(lambda: server.merges, what="the poll to merge the proto batch")
+        wait_for_condition(lambda: server.merges, what="the poll to merge the proto batch")
         # the fake forge merges nothing: advance the branch as Gitea would
         repo = t._repo
         _git(repo, "fetch", "-q", "origin")
@@ -529,12 +527,12 @@ def test_tick_merges_a_green_all_skipped_proto_batch(tmp_path, monkeypatch):
         _git(repo, "push", "-q", "origin", "HEAD:refs/heads/proto/system-one-bench")
         _git(repo, "reset", "-q", "--hard", "origin/main")
         # the next tick sees the merge and runs the member landing
-        wait_for(
+        wait_for_condition(
             lambda: next(b for b in t.batches() if b["id"] == batch["id"])["state"]
             == "merged",
             what="the batch to be marked merged",
         )
-        wait_for(
+        wait_for_condition(
             lambda: all(
                 t.client.get(f"/api/v1/stories/{sid}").json()["status"] == "done"
                 for sid in sids
@@ -550,6 +548,6 @@ def test_tick_leaves_a_green_main_batch_to_the_ci_land_job(tmp_path, monkeypatch
         ticks = _count_train_ticks(monkeypatch)
         _ci(t, batch, {"test pr / test (pull_request)": "skipped"}, "success")
         seen = ticks[0]
-        wait_for(lambda: ticks[0] >= seen + 4, what="ticks over the green batch")
+        wait_for_condition(lambda: ticks[0] >= seen + 4, what="ticks over the green batch")
         assert next(b for b in t.batches() if b["id"] == batch["id"])["ci_status"] == "success"
         assert server.merges == []

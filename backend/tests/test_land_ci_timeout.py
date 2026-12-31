@@ -4,7 +4,10 @@ import json
 from pathlib import Path
 
 from fastapi.testclient import TestClient
-from headless_helpers import use_script_fake
+from headless_helpers import (
+    use_script_fake,
+    wait_for_status,
+)
 
 from app import pr as pr_module
 from app import runner as runner_module
@@ -17,12 +20,12 @@ from tests.test_delivery_push import (
     init_repo,
     note_events,
     run_to_human_review,
-    wait_status,
 )
 
 CI_LOGS = Path(__file__).parent / "fixtures" / "ci_logs"
 TIMEOUT_LOG = (CI_LOGS / "run_timeout_output.log").read_text()
 RED_LOG = (CI_LOGS / "run_4327.log").read_text()
+REFUSED_LOG = (CI_LOGS / "run_merge_refused.log").read_text()
 
 
 def _land_with_log(tmp_path, monkeypatch, log_text):
@@ -96,7 +99,7 @@ def test_first_timeout_reruns_and_second_parks(tmp_path, monkeypatch):
         assert deadline_notes[0]["run_id"] == 41
         assert server.reruns == [41]
 
-        gate = wait_status(client, sid, ("human_review",), timeout=30.0)
+        gate = wait_for_status(client, sid, ("human_review",))
         assert "CI pod timeout" in gate["error"]
         assert server.reruns == [41]
         notes = [n for n in note_events(client.get(f"/api/v1/stories/{sid}").json())
@@ -108,8 +111,28 @@ def test_first_timeout_reruns_and_second_parks(tmp_path, monkeypatch):
 
 def test_non_timeout_failure_bounces_as_before(tmp_path, monkeypatch):
     def check(client, sid, server):
-        gate = wait_status(client, sid, ("human_review",), timeout=30.0)
+        gate = wait_for_status(client, sid, ("human_review",))
         assert gate["error"] == "land failed: Failing after 35m"
         assert server.reruns == []
 
     _drive(tmp_path, monkeypatch, RED_LOG, check)
+
+
+def test_refused_merge_shows_the_forge_text_and_spends_no_retry(tmp_path, monkeypatch):
+    def check(client, sid, server):
+        gate = wait_for_status(client, sid, ("human_review",))
+        assert gate["error"] == (
+            "land failed: merge refused: Not all required status checks successful"
+        )
+        assert server.reruns == []
+        notes = note_events(client.get(f"/api/v1/stories/{sid}").json())
+        assert [n for n in notes if n.get("infra_retry")] == []
+
+    _drive(tmp_path, monkeypatch, REFUSED_LOG, check)
+
+
+def test_merge_refusal_is_the_last_refused_answer_with_a_message():
+    refusal = runner_module._merge_refusal
+    assert refusal('merge API returned 500\nmerge failed:\n{"message":"boom"}') == "boom"
+    assert refusal('merge API returned 200\n{"message":"fine"}') is None
+    assert refusal("merge API returned 405\nnot json") is None

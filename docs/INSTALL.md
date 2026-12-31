@@ -12,8 +12,39 @@ make backend          # API on :8000 — http://localhost:8000/docs for OpenAPI
 make frontend         # UI on :5173, proxies /api to the backend
 ```
 
-Open http://localhost:5173. The built-in **echo** provider works with zero
-configuration, so you can exercise the whole pipeline immediately.
+Open http://localhost:5173. A new install starts protected: sign in first
+(below). The built-in **echo** provider needs no key, so you can then exercise
+the whole pipeline.
+
+### First sign-in
+
+A new database starts with auth on and `run_executor` set to `pod`. An existing
+database keeps its settings.
+
+1. Export a secret of your own and start the backend:
+
+   ```sh
+   export FUBALA_OWNER_BOOTSTRAP="$(openssl rand -hex 24)"
+   make backend
+   ```
+
+2. Issue the first human token (the secret works once):
+
+   ```sh
+   curl -s http://localhost:8000/api/v1/auth/bootstrap \
+     -H 'Content-Type: application/json' \
+     -d "{\"label\": \"owner\", \"secret\": \"$FUBALA_OWNER_BOOTSTRAP\"}"
+   ```
+
+3. Sign in on the board with that human token. Keep it in a password manager.
+4. Generate an API token for agents and MCP clients in Settings.
+
+A machine without a cluster must set `run_executor` to `in_process` (Settings,
+or `PATCH /api/v1/settings`), or runs wait.
+
+**Locked out** (auth on and no working token): set a new
+`FUBALA_OWNER_BOOTSTRAP`, restart, and repeat steps 2 to 4. Localhost is no
+way in.
 
 A second, separate instance with its own Gitea: see [`docs/runbooks/second-instance.md`](runbooks/second-instance.md).
 
@@ -63,8 +94,9 @@ can connect at once.
 **Connect.** With Claude Code:
 
 ```sh
-# same machine (loopback needs no token)
-claude mcp add --transport http fubala http://localhost:8000/mcp
+# same machine (localhost needs the token too when auth is on)
+claude mcp add --transport http fubala http://localhost:8000/mcp \
+  --header "Authorization: Bearer fubala_..."
 
 # another machine (use TLS, see Security)
 claude mcp add --transport http fubala https://fubala.example.com/mcp \
@@ -85,12 +117,14 @@ Other clients use their HTTP MCP config, for example:
 }
 ```
 
-**Auth.** `/mcp` sits behind the same token wall as `/api/v1`. It is off by
-default. Turn it on in Settings → Application → *Require a token for API
-calls*. With it on, loopback clients are always allowed and every other
-client needs the Bearer token. Generate or rotate the token on the same page
-(or `POST /api/v1/auth/token` from loopback). The full token is shown exactly
-once; afterwards only its last four characters are visible.
+**Auth.** `/mcp` sits behind the same token wall as `/api/v1`. A new install
+has it on; an upgraded one keeps its setting (Settings → Application → *Require
+a token for API calls*). With it on, every client needs a token, on localhost
+too. With it off, a client without a token is an agent and is refused the
+human-only actions. Generate or rotate the API token on the same page (or `POST
+/api/v1/auth/token`); this needs a human token, or the current API token while
+no human token exists. The full token is shown exactly once; afterwards only
+its last four characters are visible.
 
 ### New machine
 
@@ -209,6 +243,23 @@ redacted with the key as an extra literal.
 
 Requirement: the `claude` CLI on the host that runs Fubala. The Docker image
 installs it for the non-root runtime user.
+
+### Where runs execute (`run_executor`)
+
+- `in_process` (the default): the coder, verify and review run as processes of
+  the Fubala server. In-process means that AI-written code runs on that machine
+  with the server user's rights: it can read and change whatever that user can.
+  Choose it for local development only. The server logs a warning at start.
+- `verify`: verify runs happen in worker pods; the coder still runs in the
+  server process with the server user's rights. When no pod can be had, verify
+  runs in-process.
+- `pod`: spec, coder, verify and review runs happen in worker pods. Without a
+  usable pod a run **waits** (the story shows the reason) and retries by itself;
+  it never starts on the server. A waiting review keeps its stage and its work.
+
+Still run by the server in `pod` mode: `regenerate_on_conflict` commands, the
+memory batch (a CLI session without tools), and git and the static complexity
+tools, which read story code but do not run it.
 
 ## Reporting builds
 

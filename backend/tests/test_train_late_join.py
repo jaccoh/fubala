@@ -3,6 +3,7 @@
 import json
 import threading
 
+from headless_helpers import wait_for_condition
 from sqlmodel import Session, select
 from test_merge_train import (
     Train,
@@ -13,7 +14,6 @@ from test_merge_train import (
     _make_train,
     _run_stories_together,
     _stop_server,
-    wait_for,
 )
 
 from app import pr as pr_module
@@ -32,10 +32,10 @@ def _to_code_gate(client, project_id: str) -> str:
     def at_gate() -> bool:
         return client.get(f"/api/v1/stories/{sid}").json()["status"] == "human_review"
 
-    wait_for(at_gate, what="spec gate")
+    wait_for_condition(at_gate, what="spec gate")
     approved = client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"}).json()
     assert approved["status"] == "executing", approved
-    wait_for(at_gate, what="code gate")
+    wait_for_condition(at_gate, what="code gate")
     return sid
 
 
@@ -88,7 +88,7 @@ def test_story_joining_during_the_flush_lands_in_the_next_batch(tmp_path, monkey
         threads[0].join(timeout=30.0)
 
         assert sorted(m["id"] for m in batch1["members"]) == sorted(early)
-        wait_for(lambda: len(_forming(t)) == 1, what="the next forming batch")
+        wait_for_condition(lambda: len(_forming(t)) == 1, what="the next forming batch")
         nxt = _forming(t)[0]
         assert [m["id"] for m in nxt["members"]] == [late]
         assert _batch_of(client, late) == nxt["id"]
@@ -96,7 +96,7 @@ def test_story_joining_during_the_flush_lands_in_the_next_batch(tmp_path, monkey
         train_module.TRAIN_HOLD_FORMING = False
 
         def merge_open(want_id: str | None) -> dict:
-            wait_for(
+            wait_for_condition(
                 lambda: any(
                     b["state"] == "open" and (want_id is None or b["id"] == want_id)
                     for b in t.batches()
@@ -122,15 +122,12 @@ def test_story_joining_during_the_flush_lands_in_the_next_batch(tmp_path, monkey
 
         merge_open(batch1["id"])
         for sid in early:
-            wait_for(lambda sid=sid: t.story(sid)["status"] == "done", what="done")
+            wait_for_condition(lambda sid=sid: t.story(sid)["status"] == "done", what="done")
         merge_open(nxt["id"])
         _git(repo, "reset", "-q", "--hard", "origin/main")
 
         for sid in [*early, late]:
-            wait_for(
-                lambda sid=sid: t.story(sid)["status"] == "done",
-                what=f"{sid} done",
-            )
+            wait_for_condition(lambda sid=sid: t.story(sid)["status"] == "done", what=f"{sid} done")
             assert t.story(sid)["error"] is None
         merged = {b["id"]: b for b in t.batches() if b["state"] == "merged"}
         assert sorted(m["id"] for m in merged[batch1["id"]]["members"]) == sorted(early)
@@ -171,7 +168,7 @@ def test_member_added_outside_the_lock_is_moved_to_a_forming_batch(
         batch1 = _depart(t, 2, what="the first batch to open")
 
         assert late not in [m["id"] for m in batch1["members"]]
-        wait_for(lambda: len(_forming(t)) == 1, what="the moved member's batch")
+        wait_for_condition(lambda: len(_forming(t)) == 1, what="the moved member's batch")
         nxt = _forming(t)[0]
         assert [m["id"] for m in nxt["members"]] == [late]
         story = t.story(late)

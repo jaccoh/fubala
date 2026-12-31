@@ -68,7 +68,7 @@ def test_verify_runs_repo_pinned_to_exact_patch(tmp_path, monkeypatch):
             pytest.fail(f"FUBALA_EXPECT_PYTHON={PINNED} but uv cannot find it")
         pytest.skip(f"no CPython {PINNED} in this sandbox")
     repo = _fixture_repo(tmp_path, PINNED)
-    rc, output = _run_verify_command(repo, VERIFY, 120)
+    rc, output = _run_verify_command(repo, VERIFY, 120, allow_local=True)
     assert rc == 0, output
     assert "Ran 1 test" in output, output
 
@@ -78,6 +78,6 @@ def test_missing_interpreter_fails_in_one_line(tmp_path, monkeypatch):
     if not _have_interpreter("3.12") and not _have_interpreter(PINNED):
         pytest.skip("uv is not usable in this sandbox")
     repo = _fixture_repo(tmp_path, "3.15.99")
-    rc, output = _run_verify_command(repo, VERIFY, 120)
+    rc, output = _run_verify_command(repo, VERIFY, 120, allow_local=True)
     assert rc != 0, output
     assert len([ln for ln in output.splitlines() if "3.15.99" in ln]) == 1, output

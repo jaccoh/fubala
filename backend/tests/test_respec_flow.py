@@ -3,28 +3,15 @@ AI-review rejections, labelled feedback, revise-not-restart prompts, reviewer
 accountability, and spec-verdict history."""
 
 import json
-import time
 from contextlib import contextmanager
 
-import pytest
+from headless_helpers import wait_for_condition, wait_for_status
 
 
 def create_story(client, **body) -> dict:
     res = client.post("/api/v1/stories", json={"title": "Add login", **body})
     assert res.status_code == 201
     return res.json()
-
-
-def wait_for_status(client, story_id: str, want, timeout: float = 30.0) -> dict:
-    want = (want,) if isinstance(want, str) else tuple(want)
-    deadline = time.time() + timeout
-    story = None
-    while time.time() < deadline:
-        story = client.get(f"/api/v1/stories/{story_id}").json()
-        if story["status"] in want:
-            return story
-        time.sleep(0.05)
-    pytest.fail(f"story never reached {want}; last status: {story and story['status']}")
 
 
 class ScriptedGateway:
@@ -66,15 +53,6 @@ def make_client(tmp_path, monkeypatch, gateway):
     with TestClient(app) as client:
         client.patch("/api/v1/settings", json={"story_poll_interval": 0.05})
         yield client
-
-
-def wait_for(cond, timeout: float = 30.0, what: str = "condition"):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if cond():
-            return
-        time.sleep(0.05)
-    pytest.fail(f"timed out waiting for {what}")
 
 
 def spec_prompts(gateway) -> list[str]:
@@ -233,7 +211,7 @@ def test_respec_prompt_labels_and_dedupes_feedback(tmp_path, monkeypatch):
         # round 5 regenerates and approves again — wait for its spec call,
         # not for a status (the story already sits at human_review from
         # round 4, so the status would return before round 5 starts)
-        wait_for(lambda: len(spec_prompts(gateway)) >= 5, what="5 spec prompts")
+        wait_for_condition(lambda: len(spec_prompts(gateway)) >= 5, what="5 spec prompts")
         prompts = spec_prompts(gateway)
         assert len(prompts) == 5
 
@@ -271,7 +249,7 @@ def test_respec_prompt_includes_rejected_spec_to_revise(tmp_path, monkeypatch):
         client.patch("/api/v1/settings", json={"spec_reject_limit": 5})
         story = create_story(client)
         client.post(f"/api/v1/stories/{story['id']}/queue")
-        wait_for_status(client, story["id"], "human_review", timeout=30)
+        wait_for_status(client, story["id"], "human_review")
 
         prompts = spec_prompts(gateway)
         assert len(prompts) >= 2
@@ -473,7 +451,7 @@ def test_retry_of_unrejected_spec_starts_fresh_then_reject_revises(tmp_path, mon
 
         res = client.post(f"/api/v1/stories/{story['id']}/retry", json={"stage": "queued"})
         assert res.status_code == 200
-        wait_for(lambda: len(spec_prompts(gateway)) >= 1, what="first spec prompt")
+        wait_for_condition(lambda: len(spec_prompts(gateway)) >= 1, what="first spec prompt")
         first = spec_prompts(gateway)[0]
         for text in (
             "Rejected spec to revise",
@@ -485,7 +463,7 @@ def test_retry_of_unrejected_spec_starts_fresh_then_reject_revises(tmp_path, mon
         wait_for_status(client, story["id"], "human_review")
         seen = len(spec_prompts(gateway))
         client.post(f"/api/v1/stories/{story['id']}/reject", json={"reason": reason})
-        wait_for(lambda: len(spec_prompts(gateway)) > seen, what="re-spec prompt")
+        wait_for_condition(lambda: len(spec_prompts(gateway)) > seen, what="re-spec prompt")
         nxt = spec_prompts(gateway)[seen]
         assert reason in nxt
         assert "## Rejected spec to revise" in nxt
@@ -619,7 +597,7 @@ def test_respec_note_never_reaches_the_spec_prompt(tmp_path, monkeypatch):
 
         out = client.post(f"/api/v1/stories/{story['id']}/re-spec", json={}).json()
         assert out["status"] == "queued"
-        wait_for(lambda: len(spec_prompts(gateway)) >= 2, what="2 spec prompts")
+        wait_for_condition(lambda: len(spec_prompts(gateway)) >= 2, what="2 spec prompts")
         last = spec_prompts(gateway)[-1]
         assert "re-spec by operator" not in last
         assert "Feedback from previous rejected attempt" not in last

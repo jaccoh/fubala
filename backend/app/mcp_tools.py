@@ -4,8 +4,9 @@ module-level async functions.
 The tools call the REST API in-process: an ``httpx.AsyncClient`` with an
 ``ASGITransport`` bound to the running FastAPI app (``bind_app``), so a tool
 runs the exact REST code path and there is no second implementation. The
-``/mcp`` endpoint is already behind the Bearer wall, hence the loopback client
-address the in-process transport presents is correct.
+in-process request carries no credential and its client address gives no
+rights: the outer caller travels on the ``ACTOR_SCOPE_KEY`` scope key, and a
+call without a request is an agent.
 
 ``build_mcp_server(app)`` registers every tool on a fresh ``MCPServer`` (a
 session manager can only ``run()`` once, and the tests build many apps).
@@ -23,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import functools
+import inspect
 import json
 import logging
 from pathlib import Path
@@ -51,7 +53,8 @@ _CURRENT_TOOL: contextvars.ContextVar[str] = contextvars.ContextVar(
     "mcp_current_tool", default="-"
 )
 
-# who made the running tool call; forwarded to the REST API for the record
+# who made the running tool call; forwarded to the REST API, which derives the
+# rights from it and records it
 _ACTOR: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
     "mcp_actor", default=None
 )
@@ -72,7 +75,12 @@ _RESERVED_ARGS = {"as": "as_"}
 
 
 def _tool(fn):
-    """Register `fn` as an MCP tool; record its name for the call log."""
+    """Register `fn` as an MCP tool; record its name for the call log.
+
+    The SDK injects ``ctx`` into every tool, so the caller is always known;
+    only a function that declares ``ctx`` receives it."""
+    signature = inspect.signature(fn, eval_str=True)
+    declares_ctx = "ctx" in signature.parameters
 
     @functools.wraps(fn)
     async def wrapper(*args, **kwargs):
@@ -80,8 +88,9 @@ def _tool(fn):
             if word in kwargs:
                 kwargs[param] = kwargs.pop(word)
         token = _CURRENT_TOOL.set(fn.__name__)
+        ctx = kwargs.get("ctx") if declares_ctx else kwargs.pop("ctx", None)
         try:
-            request = kwargs["ctx"].request_context.request
+            request = ctx.request_context.request
         except (KeyError, AttributeError, ValueError):  # no ctx, or no request
             request = None
         # a nested tool call gets no ctx and keeps the outer caller
@@ -93,6 +102,19 @@ def _tool(fn):
                 _ACTOR.reset(actor)
             _CURRENT_TOOL.reset(token)
 
+    if not declares_ctx:
+        # the SDK finds the parameter in the type hints and leaves it out of
+        # the schema it builds from the signature
+        wrapper.__annotations__ = {**fn.__annotations__, "ctx": Context}
+        wrapper.__signature__ = signature.replace(
+            parameters=[
+                *signature.parameters.values(),
+                inspect.Parameter(
+                    "ctx", inspect.Parameter.KEYWORD_ONLY, default=None, annotation=Context
+                ),
+            ]
+        )
+
     TOOLS.append(wrapper)
     return wrapper
 
@@ -100,11 +122,11 @@ def _tool(fn):
 def _client(timeout: float) -> httpx.AsyncClient:
     if _APP is None:
         raise RuntimeError("MCP tools are not bound to an app (call bind_app)")
-    app = _APP
-    if (actor := _ACTOR.get()) is not None:
+    # no tool call with a request behind it: an agent
+    actor = _ACTOR.get() or {"actor_role": "agent"}
 
-        async def app(scope, receive, send, inner=_APP):
-            await inner({**scope, ACTOR_SCOPE_KEY: actor}, receive, send)
+    async def app(scope, receive, send, inner=_APP):
+        await inner({**scope, ACTOR_SCOPE_KEY: actor}, receive, send)
 
     return httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 0)),
@@ -297,7 +319,8 @@ def _verify_block(verify: dict, *, external: bool = False) -> str:
             f", fix rounds: {max(attempts - 1, 0)}"
         )
     if verify.get("reused"):
-        lines.append(f"- reused: in-round suite of {verify.get('ran_at')}")
+        base = f" on base {verify['base']}" if verify.get("base") else ""
+        lines.append(f"- reused: in-round suite of {verify.get('ran_at')}{base}")
     counts = verify.get("counts")
     if isinstance(counts, dict) and counts.get("totals") is not None:
         t = counts["totals"]
@@ -938,7 +961,8 @@ def _compact_text(story: dict) -> str:
                 f" · skipped {verify.get('skipped_count')}"
             ]
             if verify.get("reused"):
-                lines.append(f"reused: in-round suite of {verify.get('ran_at')}")
+                base = f" on base {verify['base']}" if verify.get("base") else ""
+                lines.append(f"reused: in-round suite of {verify.get('ran_at')}{base}")
             if verify.get("output_tail"):
                 lines.append("output (last 30 lines):")
                 lines.append(verify["output_tail"])
@@ -1563,7 +1587,11 @@ async def retry_story(
     the merge — see story_action override_verify), "executing" (coder re-run
     in the existing worktree, partial work preserved) or "queued" (re-route
     per base_ref). Spec and base_ref are kept; the run is recorded as an
-    operator retry. 409s from any other status, 400 on an unknown stage. A
+    operator retry. Run review again: stage "ai_review" also takes a
+    human_review story whose code review ended INCOMPLETE; `reason` is
+    required, there is no coder run and no new verify, and a changed tree
+    gives 409 (reject the story instead).
+    409s from any other status, 400 on an unknown stage. A
     human_review story whose error starts "failed with unmerged work:" can be
     retried too; stage "human_review" clears the error so it can be approved.
     To discard the spec, use respec_story (REST: POST /stories/{id}/re-spec).
@@ -3354,14 +3382,16 @@ async def search_memory(
     most 200 characters, both in Dutch and in English. Filters only narrow:
     scope, project, epic, kinds, since (updated since, ISO time). limit:
     default 10, at most 50. Facts and stories, specs, notes and current briefs
-    (with their story's live status) come in one order, most words of the
-    question first; at equal words current facts, then doubtful ones, then
-    candidates and texts; replaced and retired facts last. When texts match,
-    checked facts take at most half of limit unless places stay unused. A fact
-    or decision candidate is left out when its story, spec or note is in the
-    answer. A landing (the fact of a landed story) ranks with candidates and
-    texts and does not count against that half; its story appears once, and a
-    text kept for it carries (fact m-... [state]).
+    (with their story's live status) come in one order, highest score first:
+    rare words and words in a title count more, long texts count less (a fact
+    of at most 40 words is its own title), and a checked current fact gets a
+    little more. Replaced and retired facts are last. When texts match, checked
+    facts take at most half of limit unless places stay unused. A fact or
+    decision candidate is left out when its story, spec or note is in the
+    answer. A story appears once among its texts and its landing (the fact of a
+    landed story), with its best hit; a landing does not count against that
+    half, and a text kept for a story with a landing carries
+    (fact m-... [state]).
     A candidate is marked "not yet checked":
     nobody has confirmed it, e.g. one captured from a gate rejection.
     sources: "facts" or "texts" for one of the two; scope and kinds apply to

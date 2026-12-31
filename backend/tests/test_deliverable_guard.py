@@ -6,9 +6,9 @@ section validation in Runner._generate_spec.
 """
 
 import json
-import time
 
 import pytest
+from headless_helpers import wait_for_status
 
 
 def create_story(client, **body) -> dict:
@@ -22,17 +22,6 @@ CAP_SPEC = "## Goal\nx\n## Implementation steps\n1. y\n## Acceptance checks\n- [
 
 
 
-
-
-def wait_for_status(client, story_id: str, want: str, timeout: float = 30.0) -> dict:
-    deadline = time.time() + timeout
-    story = None
-    while time.time() < deadline:
-        story = client.get(f"/api/v1/stories/{story_id}").json()
-        if story["status"] == want:
-            return story
-        time.sleep(0.05)
-    pytest.fail(f"story never reached {want}; last status: {story and story['status']}")
 
 
 # ---- fakes ---------------------------------------------------------------

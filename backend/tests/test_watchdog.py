@@ -17,11 +17,16 @@ import subprocess
 import time
 from contextlib import contextmanager
 
-import pytest
 from conftest import MINIMAL_SPEC
 from db_rows import read_rows
 from fastapi.testclient import TestClient
-from headless_helpers import TakeInGW, cli_prompts, use_script_fake
+from headless_helpers import (
+    TakeInGW,
+    cli_prompts,
+    use_script_fake,
+    wait_for_condition,
+    wait_for_status,
+)
 
 from app import runner as runner_module
 from app.main import create_app
@@ -78,37 +83,16 @@ def watchdog_client(
         yield client, db_path
 
 
-def wait_status(client, sid, want, timeout=180.0) -> dict:
-    deadline = time.time() + timeout
-    cur = None
-    while time.time() < deadline:
-        cur = client.get(f"/api/v1/stories/{sid}").json()
-        if cur["status"] in want:
-            return cur
-        time.sleep(0.05)
-    pytest.fail(
-        f"never reached {want}; last: {cur and cur['status']} {cur and cur.get('error')}"
-    )
-
-
-def wait_coder_done(client, sid, timeout=180.0) -> dict:
+def wait_coder_done(client, sid) -> dict:
     """Wait until the coder stage produced a verify_result AND the pipeline
     parked somewhere terminal-ish (human_review/done/failed)."""
-    deadline = time.time() + timeout
-    cur = None
-    while time.time() < deadline:
+    def finished():
         cur = client.get(f"/api/v1/stories/{sid}").json()
-        if cur.get("verify_result") and cur["status"] in (
-            "human_review",
-            "done",
-            "failed",
-        ):
+        if cur.get("verify_result") and cur["status"] in ("human_review", "done", "failed"):
             return cur
-        time.sleep(0.05)
-    pytest.fail(
-        f"coder stage never finished; last: "
-        f"{cur and cur['status']} {cur and cur.get('error')}"
-    )
+        return None
+
+    return wait_for_condition(finished, "the coder stage to finish")
 
 
 def watchdog_note(db_path) -> str | None:
@@ -127,7 +111,7 @@ def run_to_coder(client) -> str:
     story = client.post("/api/v1/stories", json={"title": "w", "execution": "headless"}).json()
     sid = story["id"]
     client.post(f"/api/v1/stories/{sid}/queue")
-    parked = wait_status(client, sid, ("human_review", "failed"))
+    parked = wait_for_status(client, sid, ("human_review", "failed"))
     assert parked["status"] == "human_review", parked.get("error")
     client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
     return sid

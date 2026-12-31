@@ -38,8 +38,6 @@ from app.main import create_app
 from app.models import Story, StoryEvent, TrainBatch, TrainBatchState, utcnow
 from app.runner import StoryRunner
 
-pytestmark = pytest.mark.timeout(120)
-
 
 class Crash(BaseException):
     """A process cut off mid-flush (not an Exception)."""

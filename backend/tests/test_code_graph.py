@@ -7,13 +7,17 @@ import asyncio
 import json
 import os
 import subprocess
-import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
-from headless_helpers import TakeInGW, cli_prompts, use_script_fake
+from headless_helpers import (
+    TakeInGW,
+    cli_prompts,
+    use_script_fake,
+    wait_for_status,
+)
 from sqlmodel import Session, select
 from test_claude_code_phases import MODEL, TOKEN, _spec_spawn
 from test_headless import (
@@ -21,7 +25,6 @@ from test_headless import (
     _events,
     _headless_client,
     _init_repo,
-    _wait_for_status,
     install_fake_claude,
     make_config,
     on_path,
@@ -268,13 +271,7 @@ def test_code_review_prompt_carries_the_impact_report(tmp_path, data_dir, monkey
         client.post(f"/api/v1/stories/{story['id']}/queue")
 
         def wait():
-            deadline = time.time() + 60
-            while time.time() < deadline:
-                cur = client.get(f"/api/v1/stories/{story['id']}").json()
-                if cur["status"] in ("human_review", "failed"):
-                    return cur
-                time.sleep(0.05)
-            raise AssertionError("timeout")
+            return wait_for_status(client, story["id"], ("human_review", "failed"))
 
         assert wait()["status"] == "human_review"
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "tester"})
@@ -375,9 +372,9 @@ def _max_flow(tmp_path, monkeypatch, gateway, *, graph: bool):
             },
         ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
-        _wait_for_status(client, story["id"], "human_review", 60)  # spec gate
+        wait_for_status(client, story["id"], "human_review")  # spec gate
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
-        _wait_for_status(client, story["id"], "human_review", 120)  # code gate
+        wait_for_status(client, story["id"], "human_review")  # code gate
         notes = [e["data"] for e in _events(client, story["id"], "note")]
     finally:
         client.__exit__(None, None, None)
@@ -431,9 +428,9 @@ def _review_prompts(tmp_path, monkeypatch, content: str) -> list[str]:
             json={"title": "graph", "project_id": project["id"], "execution": "headless"},
         ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
-        _wait_for_status(client, story["id"], "human_review", 60)  # spec gate
+        wait_for_status(client, story["id"], "human_review")  # spec gate
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
-        _wait_for_status(client, story["id"], "human_review", 120)  # code gate
+        wait_for_status(client, story["id"], "human_review")  # code gate
     return [
         p
         for p in gw.prompts

@@ -777,6 +777,7 @@ class StoryCompactVerify(BaseModel):
     output_tail: str = Field(default="", description="Last 30 lines of the output")
     reused: bool = False
     ran_at: str | None = None
+    base: str | None = None
 
 
 class StoryCompactDiffstat(BaseModel):
@@ -921,7 +922,11 @@ class RetryBody(BaseModel):
         ),
     )
     reason: str | None = Field(
-        default=None, description="Required when fresh_branch throws away unmerged code"
+        default=None,
+        description=(
+            "Required when fresh_branch throws away unmerged code, and to run an "
+            "INCOMPLETE review again (stage ai_review from human_review)"
+        ),
     )
     replaced_by: str | None = Field(default=None, max_length=200)
 

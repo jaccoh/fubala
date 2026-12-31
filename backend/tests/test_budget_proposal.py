@@ -3,6 +3,10 @@
 import json
 import time
 
+from headless_helpers import (
+    wait_for_condition,
+    wait_for_status,
+)
 from sqlmodel import Session, select
 from test_deliverable_guard import (
     VALID_SPEC,
@@ -11,7 +15,6 @@ from test_deliverable_guard import (
     _close_clients,  # noqa: F401 - autouse: stops the app _app_with started
     _open_clients,
     _usage,
-    wait_for_status,
 )
 
 from app.models import StoryEvent
@@ -124,14 +127,13 @@ def test_respec_without_line_clears_old_proposal(tmp_path, monkeypatch):
     assert wait_for_status(client, sid, "human_review")["proposed_max_tool_calls"] == 80
     res = client.post(f"/api/v1/stories/{sid}/reject", json={"reason": "redo it"})
     assert res.status_code == 200, res.text
-    deadline = time.time() + 30
-    story = client.get(f"/api/v1/stories/{sid}").json()
-    while time.time() < deadline and not (
-        story["status"] == "human_review" and story["spec_version"] >= 2
-    ):
-        time.sleep(0.05)
+    def second_spec():
         story = client.get(f"/api/v1/stories/{sid}").json()
-    assert story["status"] == "human_review" and story["spec_version"] >= 2, story["status"]
+        if story["status"] == "human_review" and story["spec_version"] >= 2:
+            return story
+        return None
+
+    story = wait_for_condition(second_spec, "spec version 2 at human_review")
     assert story["proposed_max_tool_calls"] is None
     assert story["proposed_max_tool_calls_reason"] is None
 

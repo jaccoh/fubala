@@ -416,6 +416,24 @@ def train_ready(project: Project | None) -> bool:
     )
 
 
+def landing_tested(project: Project | None) -> bool:
+    """Does the landing test the merged result before it reaches the target?
+    True for push delivery with the full pr_* wiring (the PR's CI, on any
+    forge); with the merge train on, the train must be able to run."""
+    if project is None or (project.delivery or ProjectDelivery.MERGE) != ProjectDelivery.PUSH:
+        return False
+    if train_enabled(project):
+        return train_ready(project)
+    return all(
+        (
+            project.pr_api_base,
+            project.pr_repo,
+            project.pr_base_branch,
+            project.pr_token_file,
+        )
+    )
+
+
 # ---- join (called from _approve_push) --------------------------------------
 
 

@@ -80,7 +80,8 @@ def test_verify_command_sees_shared_cache_dirs(tmp_path):
     ws.mkdir(parents=True)
 
     rc, output = _run_verify_command(
-        ws, "echo $npm_config_cache $UV_CACHE_DIR", 30, str(repo)
+        ws, "echo $npm_config_cache $UV_CACHE_DIR", 30, str(repo),
+        allow_local=True,
     )
 
     assert rc == 0
@@ -201,13 +202,13 @@ def test_run_verify_writes_stamp_after_green_round(tmp_path):
     ws.mkdir(parents=True)
     pkg = make_pkg(ws)
 
-    rc, output = _run_verify_command(ws, "true", 30, str(repo))
+    rc, output = _run_verify_command(ws, "true", 30, str(repo), allow_local=True)
     assert rc == 0
     assert "skipped" not in output
     assert _stamp_path(pkg).is_file()
 
     # second round: lockfile unchanged -> npm ci is replaced and noted
-    rc, output = _run_verify_command(ws, "npm ci && true", 30, str(repo))
+    rc, output = _run_verify_command(ws, "npm ci && true", 30, str(repo), allow_local=True)
     assert rc == 0
     assert "npm ci skipped (lockfile unchanged)" in output
 

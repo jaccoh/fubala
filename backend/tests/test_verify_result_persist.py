@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 from conftest import MINIMAL_SPEC, git
-from sqlmodel import Session
+from sqlmodel import Session, select
 from test_execution import init_repo
 from test_slots import (
     SlotGateway,
@@ -24,7 +24,7 @@ from test_slots import (
 from app import headless as headless_exec
 from app import runner as runner_mod
 from app import workspaces
-from app.models import Story, StoryStatus
+from app.models import Epic, Project, Story, StoryEvent, StoryStatus
 from app.settings_store import load_settings, save_settings
 
 pytestmark = pytest.mark.timeout(60)
@@ -112,7 +112,7 @@ def test_headless_run_suite_sets_verify_result(tmp_path, monkeypatch):
 
     calls: list[str] = []
 
-    def verify(ws, command, timeout, project_root=None, story_id=None, executor=None):
+    def verify(ws, command, timeout, project_root=None, story_id=None, executor=None, **kw):
         calls.append(command)
         if len(calls) == 1:
             return 1, "1 failed, 172 passed in 3.00s\n"
@@ -238,19 +238,24 @@ def run_reuse_story(
     after_suite=None,
     before_verify=None,
     fix_round_suite=False,
+    project=None,
 ):
     """One headless story: the coder asks for the suite once, then ends.
     `suite` is the first command's (rc, output); every later run is green.
     `after_suite(worktree)` runs in the resumed session, `before_verify`
     (runner, story_id, worktree) right before the verify stage. With
     `fix_round_suite` the first verify run is red and the suite is asked for
-    inside the fix round instead."""
+    inside the fix round instead. `project` (`make_tested_project` arguments) puts
+    the story in a project; the runner is left in `LAST`."""
     runner = make_runner(
         tmp_path, SlotGateway(), **coder_settings(tmp_path, verify_command="pytest -q")
     )
     sid = add_story(
         runner, "reuse", StoryStatus.EXECUTING, spec=MINIMAL_SPEC, execution="headless"
     )
+    if project is not None:
+        make_tested_project(runner, sid, tmp_path, **project)
+    LAST.update(runner=runner, sid=sid)
     calls: list[str] = []
     rounds: list[bool] = []
     seen: dict = {}
@@ -260,7 +265,12 @@ def run_reuse_story(
         seen["worktree"] = Path(worktree)
         (tmp_path / "kept").mkdir(exist_ok=True)
         ask = len(rounds) == (2 if fix_round_suite else 1)
-        if not resume:
+        first = Path(worktree) / "feature1.py"
+        if first.exists() and "<<<<<<<" in first.read_text():
+            LAST["conflict_rounds"] = LAST.get("conflict_rounds", 0) + 1
+            first.write_text("x = 3\n")
+            git(Path(worktree), "add", "feature1.py")
+        elif not resume:
             (Path(worktree) / f"feature{len(rounds)}.py").write_text("x = 1\n")
         elif after_suite:
             after_suite(Path(worktree))
@@ -269,7 +279,7 @@ def run_reuse_story(
             session_id="sid", config_dir=str(tmp_path / "kept"),
         )
 
-    def verify(ws, command, timeout, project_root=None, story_id=None, executor=None):
+    def verify(ws, command, timeout, project_root=None, story_id=None, executor=None, **kw):
         calls.append(command)
         if fix_round_suite:
             return (1, "1 failed in 1.00s\n") if len(calls) == 1 else (0, GREEN)
@@ -359,14 +369,160 @@ def test_verify_runs_again_when_anything_differs(tmp_path, monkeypatch, case):
     assert "reused" not in stored
 
 
-def test_green_suite_inside_a_fix_round_is_followed_by_a_real_verify(
+def test_green_suite_inside_a_fix_round_is_reused_for_the_next_verify(
     tmp_path, monkeypatch
 ):
     calls, stored, _ = run_reuse_story(tmp_path, monkeypatch, fix_round_suite=True)
-    # red verify, green in-round suite, real verify
+    # red verify, green in-round suite, no third run
+    assert len(calls) == 2
+    assert stored["reused"] is True
+    assert stored["ran_at"]
+    assert stored["attempts"] == 2
+    events = events_of("verify")
+    assert [e["attempt"] for e in events] == [1, 2]
+    assert [e.get("reused", False) for e in events] == [False, True]
+
+
+def test_change_after_a_fix_round_suite_runs_the_verify_again(tmp_path, monkeypatch):
+    calls, stored, _ = run_reuse_story(
+        tmp_path, monkeypatch, fix_round_suite=True, after_suite=change_one_byte
+    )
     assert len(calls) == 3
     assert stored["attempts"] == 2
     assert "reused" not in stored
+
+
+RED = (1, "1 failed in 1.00s\n")
+
+
+def run_script(tmp_path, monkeypatch, segments, results):
+    """One headless story following a script. Each of `segments` is (text to
+    write to feature.py or None, ask for the suite); each of `results` is one
+    command's (rc, output). Past either script: no edit, no request, green.
+    Returns the commands run, the session prompts and the test slots taken."""
+    runner = make_runner(
+        tmp_path, SlotGateway(), **coder_settings(tmp_path, verify_command="pytest -q")
+    )
+    sid = add_story(
+        runner, "script", StoryStatus.EXECUTING, spec=MINIMAL_SPEC, execution="headless"
+    )
+    LAST.clear()
+    LAST.update(runner=runner, sid=sid)
+    calls: list[str] = []
+    prompts: list[str] = []
+    slots: list[str] = []
+
+    def fake_code_stage(*, story_id, worktree, prompt, config, on_event, **resume):
+        step = len(prompts)
+        prompts.append(prompt)
+        edit, ask = segments[step] if step < len(segments) else (None, False)
+        if edit is not None:
+            (Path(worktree) / "feature.py").write_text(edit)
+        (tmp_path / "kept").mkdir(exist_ok=True)
+        return headless_exec.HeadlessOutcome(
+            outcome="run_tests" if ask else "ok", num_turns=1, duration_ms=1,
+            session_id="sid", config_dir=str(tmp_path / "kept"),
+        )
+
+    def verify(ws, command, timeout, project_root=None, story_id=None, executor=None, **kw):
+        calls.append(command)
+        return results[len(calls) - 1] if len(calls) <= len(results) else (0, GREEN)
+
+    original = runner._test_slot
+
+    def test_slot(story_id, **kwargs):
+        slots.append(story_id)
+        return original(story_id, **kwargs)
+
+    monkeypatch.setattr(headless_exec, "run_code_stage", fake_code_stage)
+    monkeypatch.setattr(runner_mod, "_run_verify_command", verify)
+    monkeypatch.setattr(runner, "_test_slot", test_slot)
+
+    async def scenario() -> None:
+        launch_coders(runner, [sid])
+        await drain(runner)
+
+    asyncio.run(scenario())
+    return calls, prompts, slots
+
+
+def test_a_later_red_run_on_the_same_tree_is_not_replaced(tmp_path, monkeypatch):
+    calls, _, _ = run_script(
+        tmp_path,
+        monkeypatch,
+        [("x = 0\n", False), ("a = 1\n", True), ("b = 1\n", True), ("a = 1\n", True)],
+        [RED, (0, GREEN), RED, RED],
+    )
+    stored = verify_result_of(LAST["runner"], LAST["sid"])
+    assert len(calls) == 5
+    assert stored["attempts"] == 2
+    assert "reused" not in stored
+
+
+def test_marker_on_an_unchanged_green_tree_is_answered_without_a_run(
+    tmp_path, monkeypatch
+):
+    calls, prompts, slots = run_script(
+        tmp_path, monkeypatch, [("x = 1\n", True), (None, True)], []
+    )
+    assert len(calls) == 1
+    assert len(slots) == 1
+    ran_at = verify_result_of(LAST["runner"], LAST["sid"])["ran_at"]
+    assert prompts[2] == (
+        "=== TEST RESULT ===\nCommand: pytest -q\nExit code: 0\nOutput (tail):\n"
+        f"{GREEN}\n\nNothing changed since this run of {ran_at}, so it was not run "
+        f"again. End your turn without {headless_exec.RUN_TESTS_MARKER} when the "
+        "work is done."
+    )
+    (note,) = [d for d in events_of("note") if "test_requests" in d]
+    assert note["test_requests"] == 2
+
+
+def test_marker_after_a_change_runs_the_suite_again(tmp_path, monkeypatch):
+    calls, _, _ = run_script(
+        tmp_path, monkeypatch, [("x = 1\n", True), ("x = 2\n", True)], []
+    )
+    assert len(calls) == 2
+
+
+def test_an_unchanged_red_tree_gets_one_more_run(tmp_path, monkeypatch):
+    calls, prompts, slots = run_script(
+        tmp_path,
+        monkeypatch,
+        [("x = 1\n", True), (None, True), (None, True)],
+        [RED, RED],
+    )
+    # two in-round runs, then the stage verify
+    assert len(calls) == 3
+    assert len(slots) == 3
+    assert "was not run again" not in prompts[2]
+    assert "Exit code: 1" in prompts[3]
+    assert RED[1] in prompts[3]
+    assert "was not run again" in prompts[3]
+
+
+def test_unchanged_suite_needs_the_same_command_and_no_pending_merge(tmp_path):
+    runner = make_runner(tmp_path, SlotGateway())
+    sid = add_story(runner, "direct", StoryStatus.EXECUTING)
+    root = Path(init_repo(tmp_path))
+    (root / "new.py").write_text("x = 1\n")
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", "new")
+    stored = {
+        "passed": True,
+        "command": "pytest -q",
+        "suite_tree": workspaces.working_tree_hash(root),
+        "ran_at": "2026-12-30T00:00:00Z",
+    }
+    runner._store_verify_result(sid, stored)
+
+    def unchanged(command: str) -> dict | None:
+        return asyncio.run(runner._unchanged_suite(sid, root, command))
+
+    assert unchanged("pytest -q") == stored
+    assert unchanged("pytest -q -x") is None
+    pend_merge(runner, sid, root)
+    assert unchanged("pytest -q") is None
 
 
 def test_working_tree_hash_matches_the_commit_and_leaves_status(tmp_path):
@@ -380,3 +536,200 @@ def test_working_tree_hash_matches_the_commit_and_leaves_status(tmp_path):
     git(root, "add", "-A")
     git(root, "commit", "-qm", "new")
     assert workspaces.worktree_tree(root) == tree
+
+
+# ---- the base moves during the suite ---------------------------------------
+
+LAST: dict = {}
+PR_FIELDS = {
+    "pr_api_base": "http://forge.invalid/api/v1",
+    "pr_repo": "o/r",
+    "pr_base_branch": "main",
+    "pr_token_file": "token",
+}
+
+
+def make_tested_project(runner, sid, tmp_path, *, delivery="push", target=None, fields=PR_FIELDS):
+    """Put the story in a project on the test repo; push delivery gets a real
+    bare origin."""
+    root = Path(load_settings(runner.engine)["project_root"])
+    git(root, "branch", "-M", "main")
+    if delivery == "push":
+        git(tmp_path, "init", "-q", "--bare", "-b", "main", "origin.git")
+        git(root, "remote", "add", "origin", str(tmp_path / "origin.git"))
+        git(root, "push", "-q", "-u", "origin", "main")
+    if fields:
+        (tmp_path / "token").write_text("t\n")
+        fields = {**fields, "pr_token_file": str(tmp_path / "token")}
+    with Session(runner.engine) as db:
+        project = Project(name="p", root=str(root), delivery=delivery, **fields)
+        db.add(project)
+        db.commit()
+        story = db.get(Story, sid)
+        story.project_id = project.id
+        if target:
+            epic = Epic(title="proto", target_branch=target)
+            db.add(epic)
+            db.commit()
+            story.epic_id = epic.id
+        db.add(story)
+        db.commit()
+
+
+def move_base(tmp_path, files: dict[str, str], branch: str = "main") -> str:
+    """Another landing: commit `files` on the base branch; returns the commit."""
+    origin = tmp_path / "origin.git"
+    if origin.exists():
+        clone = tmp_path / "mover"
+        git(tmp_path, "clone", "-q", "-b", branch, str(origin), str(clone))
+    else:
+        clone = tmp_path / "project"
+    for name, text in files.items():
+        (clone / name).write_text(text)
+    git(clone, "add", "-A")
+    git(clone, "commit", "-qm", "base moves")
+    if origin.exists():
+        git(clone, "push", "-q", "origin", branch)
+    return git(clone, "rev-parse", "HEAD").strip()
+
+
+def take_in_notes(phase: str = "post-round-take-in") -> list[dict]:
+    return [d for d in events_of("note") if d.get("phase") == phase]
+
+
+def events_of(kind: str) -> list[dict]:
+    with Session(LAST["runner"].engine) as db:
+        rows = db.exec(select(StoryEvent).where(StoryEvent.story_id == LAST["sid"])).all()
+    return [json.loads(r.data) for r in rows if r.kind == kind]
+
+
+def run_moved_base(
+    tmp_path, monkeypatch, *, files=None, after=None, branch="main", project=None, **kwargs
+):
+    """`run_reuse_story` in a tested-landing project, with the base moved
+    after the suite, in the resumed session."""
+    LAST.clear()
+
+    def after_suite(worktree: Path) -> None:
+        if "moved" in LAST:
+            return
+        LAST["fork"] = git(worktree, "merge-base", f"origin/{branch}", "HEAD").strip() if (
+            tmp_path / "origin.git"
+        ).exists() else git(worktree, "merge-base", "main", "HEAD").strip()
+        LAST["moved"] = move_base(tmp_path, files or {"other.py": "y = 1\n"}, branch)
+        if after:
+            after(worktree)
+
+    return run_reuse_story(
+        tmp_path, monkeypatch, after_suite=after_suite,
+        project={} if project is None else project, **kwargs,
+    )
+
+
+@pytest.mark.parametrize("target", [None, "proto/x"], ids=["main", "proto"])
+def test_green_suite_stands_when_the_base_moved_cleanly(tmp_path, monkeypatch, target):
+    calls, stored, worktree = run_moved_base(
+        tmp_path, monkeypatch, project={"target": target}, branch=target or "main"
+    )
+    assert calls == ["pytest -q"]
+    assert StoryStatus.AI_REVIEW in [e["to"] for e in events_of("status")]
+    assert stored["reused"] is True
+    assert stored["base"] == LAST["fork"] != LAST["moved"]
+    (event,) = events_of("verify")
+    assert event["reused"] is True and event["base"] == LAST["fork"]
+    assert not (worktree / "other.py").exists()
+    assert take_in_notes() == []
+
+
+def test_conflicting_base_is_taken_in_and_tested_again(tmp_path, monkeypatch):
+    calls, stored, worktree = run_moved_base(
+        tmp_path, monkeypatch, files={"feature1.py": "x = 2\n"}
+    )
+    assert LAST["conflict_rounds"] == 1
+    assert len(calls) == 2
+    assert "reused" not in stored
+    (note,) = take_in_notes()
+    assert note["head_from"] != note["head_to"]
+    assert note["head_to"] == git(worktree, "rev-parse", "HEAD").strip()
+    assert note["base_ref_from"] == LAST["fork"]
+    assert note["base_ref_to"] == LAST["moved"]
+    assert note["feedback"] is False
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        {"files": {"feature1.py": "x = 1\n", "other.py": "y = 1\n"}},
+        {"project": {"delivery": "merge"}},
+        {"project": {"fields": {}}},
+        {"after": change_one_byte},
+        {"after": lambda wt: change_command(LAST["runner"], LAST["sid"], wt)},
+        {"suite": (0, "1 failed, 172 passed in 3.00s\n")},
+    ],
+    ids=["already-in-base", "merge-delivery", "no-pr-fields", "one-byte", "command",
+         "mismatch"],
+)
+def test_base_is_taken_in_as_before(tmp_path, monkeypatch, case):
+    calls, stored, worktree = run_moved_base(tmp_path, monkeypatch, **case)
+    assert len(calls) == 2
+    assert "reused" not in stored
+    assert (worktree / "other.py").exists()
+    assert len(take_in_notes()) == 1
+
+
+def test_no_project_takes_the_base_in(tmp_path, monkeypatch):
+    LAST.clear()
+    calls, stored, worktree = run_reuse_story(
+        tmp_path, monkeypatch,
+        after_suite=lambda wt: move_base(tmp_path, {"other.py": "y = 1\n"}, branch="HEAD"),
+    )
+    assert len(calls) == 2
+    assert "reused" not in stored
+    assert (worktree / "other.py").exists()
+
+
+def test_unknown_clean_merge_takes_the_base_in(tmp_path, monkeypatch):
+    monkeypatch.setattr(workspaces, "merges_cleanly", lambda *a: None)
+    calls, stored, _ = run_moved_base(tmp_path, monkeypatch)
+    assert len(calls) == 2
+    assert "reused" not in stored
+
+
+def test_pending_merge_after_a_skipped_take_in_runs_again(tmp_path, monkeypatch):
+    calls, stored, _ = run_moved_base(tmp_path, monkeypatch, before_verify=pend_merge)
+    assert len(calls) > 1
+    assert "reused" not in stored
+
+
+def test_new_round_on_a_behind_branch_takes_the_base_in_first(tmp_path, monkeypatch):
+    LAST.clear()
+    runner = make_runner(
+        tmp_path, SlotGateway(), **coder_settings(tmp_path, verify_command="")
+    )
+    sid = add_story(
+        runner, "behind", StoryStatus.EXECUTING, spec=MINIMAL_SPEC, execution="headless"
+    )
+    make_tested_project(runner, sid, tmp_path)
+    LAST.update(runner=runner, sid=sid)
+    root = load_settings(runner.engine)["project_root"]
+    wt, _base, _new = workspaces.create(root, sid)
+    old_head = git(wt, "rev-parse", "HEAD").strip()
+    move_base(tmp_path, {"other.py": "y = 1\n"})
+    seen: list[bool] = []
+
+    def fake_code_stage(*, story_id, worktree, prompt, config, on_event, **resume):
+        seen.append((Path(worktree) / "other.py").exists())
+        (Path(worktree) / "feature.py").write_text("x = 1\n")
+        return headless_exec.HeadlessOutcome(outcome="ok", num_turns=1, duration_ms=1)
+
+    monkeypatch.setattr(headless_exec, "run_code_stage", fake_code_stage)
+
+    async def scenario() -> None:
+        launch_coders(runner, [sid])
+        await drain(runner)
+
+    asyncio.run(scenario())
+    assert seen == [True]
+    (note,) = take_in_notes("pre-round-take-in")
+    assert note["head_from"] == old_head != note["head_to"]
+    assert take_in_notes() == []

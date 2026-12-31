@@ -1,5 +1,6 @@
 import { useState } from "react";
 
+import { canRunReviewAgain } from "@/components/boardColumns";
 import { useStore } from "@/store";
 import type { Story } from "@/types";
 
@@ -50,6 +51,7 @@ export function StoryActions({
   detailPending?: boolean;
 }) {
   const retryFresh = useStore((s) => s.retryFresh);
+  const retryReview = useStore((s) => s.retryReview);
   /** Draft of the spec-gate tool-budget bump; null = input idle. */
   const [budgetDraft, setBudgetDraft] = useState<string | null>(null);
   /** True once the operator typed a budget to send with this approve. */
@@ -192,6 +194,19 @@ export function StoryActions({
           >
             ⟲ Reject & requeue
           </button>
+          {canRunReviewAgain(live) && (
+            <button
+              onClick={() => {
+                const reason = window.prompt("Run the AI review again?\n\nWhy? (required)", "");
+                if (!reason?.trim()) return;
+                retryReview(live.id, "human", reason.trim()).catch((e: Error) => alert(e.message));
+              }}
+              className="rounded-lg border border-fuchsia-700 px-3 py-1.5 text-xs text-fuchsia-300 transition hover:bg-fuchsia-950"
+              title="The review ended incomplete: run only the review again, without a coder run or a new verify."
+            >
+              Run review again...
+            </button>
+          )}
           {live.base_ref && live.execution !== "external" && (
             <button
               onClick={() => {

@@ -1,19 +1,19 @@
 """Every gate decision records who decided: the role of the request's token."""
 
-# the fixtures are imported from the neighbouring test modules
-# ruff: noqa: F811
-
 import json
 from datetime import timedelta
 
 import pytest
 from fastapi.testclient import TestClient
+from finish_guard_helpers import commit_file, seed, wt_of
+from headless_helpers import wait_for_status
 from sqlmodel import Session, select
-from test_code_never_lost import wt_of
-from test_finish_guard import commit_file, seed, world  # noqa: F401
 from test_land_conflict_round import Env, stub_coder
 from test_mcp_http import call
-from test_story_gates import gate_client, make_project, wait_status
+from test_story_gates import (
+    gate_client,
+    make_project,
+)
 from test_train_ops import _ci, _post, train_env
 
 from app import mcp_tools
@@ -152,8 +152,8 @@ def test_reject_and_retry(client, headers, expected):
 
 
 @pytest.mark.parametrize("headers,expected", ROLES)
-def test_override_and_discard(client, world, headers, expected):
-    sid = seed(client, world[0])
+def test_override_and_discard(client, guard_world, headers, expected):
+    sid = seed(client, guard_world[0])
     with session_scope(client.app.state.engine) as db:
         db.get(Story, sid).verify_result = json.dumps({"passed": False, "attempts": 1})
     assert post(client, sid, "approve", headers).status_code == 409
@@ -167,8 +167,8 @@ def test_override_and_discard(client, world, headers, expected):
     (row,) = decided(client, sid)
     assert row["text"].endswith(", verify overridden, review skipped")
 
-    other = seed(client, world[0])
-    commit_file(wt_of(world, other), "feature.txt")
+    other = seed(client, guard_world[0])
+    commit_file(wt_of(guard_world, other), "feature.txt")
     res = post(client, other, "discard", headers, by="boss", reason="old")
     if res.status_code != 200:  # unmerged code: a human or the coordinator
         res = post(client, other, "discard", HUMAN_H, by="boss", reason="old")
@@ -179,8 +179,8 @@ def test_override_and_discard(client, world, headers, expected):
     assert discard["actor_role"] == expected[0]
 
 
-def test_a_green_approve_does_not_claim_an_override(client, world):
-    sid = seed(client, world[0])
+def test_a_green_approve_does_not_claim_an_override(client, guard_world):
+    sid = seed(client, guard_world[0])
     add_event(client, sid, "status", {"from": "queued", "to": "executing"})
     add_event(client, sid, "ai_review", {"verdict": "approved"})
     res = post(client, sid, "approve", AGENT_H, override_verify=True, justification="x")
@@ -189,8 +189,8 @@ def test_a_green_approve_does_not_claim_an_override(client, world):
     assert data["override_verify"] is False and data["review_skipped"] is False
 
 
-def test_retry_without_a_review_then_approve_is_marked(client, world):
-    sid = seed(client, world[0])
+def test_retry_without_a_review_then_approve_is_marked(client, guard_world):
+    sid = seed(client, guard_world[0])
     # reviewed before the last coder run, not after it
     add_event(client, sid, "ai_review", {"verdict": "approved"})
     add_event(client, sid, "status", {"from": "queued", "to": "executing"})
@@ -233,7 +233,7 @@ def test_auto_gates_record_auto(tmp_path, monkeypatch, legacy_review, stub_proof
             json={"title": "g", "project_id": project["id"], "execution": "headless"},
         ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
-        done = wait_status(client, story["id"], ("done", "human_review", "failed"))
+        done = wait_for_status(client, story["id"], ("done", "human_review", "failed"))
         assert done["status"] == "done", done.get("error")
         rows = client.get(f"/api/v1/stories/{story['id']}").json()["decisions"]
         assert [(r["gate"], r["actor_role"], r["text"]) for r in rows] == [

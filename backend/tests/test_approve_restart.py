@@ -10,7 +10,10 @@ from pathlib import Path
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
-from headless_helpers import use_script_fake
+from headless_helpers import (
+    use_script_fake,
+    wait_for_status,
+)
 from sqlmodel import Session, select
 from test_delivery_push import (
     ScriptedGW,
@@ -18,7 +21,6 @@ from test_delivery_push import (
     _push_project,
     init_remote,
     init_repo,
-    wait_status,
 )
 
 from app import pr as pr_module
@@ -70,13 +72,13 @@ def env(tmp_path, monkeypatch):
                 json={"title": "feature", "execution": "headless", "project_id": pid},
             ).json()["id"]
             client.post(f"/api/v1/stories/{sid}/queue")
-            wait_status(client, sid, ("human_review",))  # spec gate
+            wait_for_status(client, sid, ("human_review",))  # spec gate
             client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
             deadline = time.time() + 90
             while not (Path(repo) / ".fubala-worktrees" / sid).exists():
                 assert time.time() < deadline, "code stage never started"
                 time.sleep(0.05)
-            wait_status(client, sid, ("human_review",))  # code gate
+            wait_for_status(client, sid, ("human_review",))  # code gate
             yield client, sid, server
     finally:
         server.shutdown()

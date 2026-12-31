@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from tests.headless_helpers import TakeInGW, _takein_wait_status, use_script_fake
+from tests.headless_helpers import (
+    TakeInGW,
+    use_script_fake,
+    wait_for_status,
+)
 from tests.test_coder_feedback_prompt import _coder_prompts
 
 DECISION = "use the blue palette, not the green one"
@@ -39,12 +43,12 @@ def _run(tmp_path, monkeypatch, *, pre_spec_feedback=False):
     if pre_spec_feedback:
         client.post(f"/api/v1/stories/{sid}/notes", json={"body": OLD, "as_feedback": True})
     client.post(f"/api/v1/stories/{sid}/queue")
-    _takein_wait_status(client, sid, ("human_review", "failed"))
+    wait_for_status(client, sid, ("human_review", "failed"))
     r = client.post(f"/api/v1/stories/{sid}/notes", json={"body": DECISION, "as_feedback": True})
     note_id = r.json()["id"]
     client.post(f"/api/v1/stories/{sid}/notes", json={"body": PLAIN})
     client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
-    final = _takein_wait_status(client, sid, ("human_review", "failed"), timeout=40.0)
+    final = wait_for_status(client, sid, ("human_review", "failed"))
     assert final["status"] == "human_review", final.get("error")
     return client, sid, gw, log, note_id
 

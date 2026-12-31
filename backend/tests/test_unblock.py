@@ -6,7 +6,10 @@ import threading
 
 import pytest
 from fastapi.testclient import TestClient
-from headless_helpers import use_script_fake
+from headless_helpers import (
+    use_script_fake,
+    wait_for_status,
+)
 from sqlmodel import Session, select
 from test_delivery_push import ScriptedGW
 from test_failed_lane import (
@@ -17,7 +20,6 @@ from test_failed_lane import (
     _push_project,
     init_remote,
     init_repo,
-    wait_status,
 )
 
 from app import runner as runner_module
@@ -211,7 +213,7 @@ def test_reconcile_site_runner_reconcile_one_failed_resumes_dependents(tmp_path,
             _block(engine, backlog, "backlog", sid)
             _force_story_row(db_path, story_id=sid, pr_index=7)
             server.branches[f"fubala/{sid}"] = failed["pushed_sha"]
-            wait_status(client, sid, ("done",), timeout=30.0)
+            wait_for_status(client, sid, ("done",))
             _assert_resumed(engine, queued, "queued", title=title, settled=False)
             _assert_resumed(engine, backlog, "backlog", title=title)
     finally:

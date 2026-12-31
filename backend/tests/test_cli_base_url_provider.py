@@ -7,10 +7,10 @@ import time
 
 import pytest
 from fastapi.testclient import TestClient
+from headless_helpers import wait_for_status
 from test_headless import (
     _events,
     _init_repo,
-    _wait_for_status,
     install_fake_claude,
 )
 
@@ -57,7 +57,7 @@ def test_zai_plan_story_runs_every_phase_through_the_cli(tmp_path, monkeypatch):
             },
         ).json()
         client.post(f"/api/v1/stories/{story['id']}/queue")
-        _wait_for_status(client, story["id"], "human_review", 60)  # spec + AI review
+        wait_for_status(client, story["id"], "human_review")  # spec + AI review
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
         deadline = time.monotonic() + 60
         lines: list[dict] = []

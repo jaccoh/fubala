@@ -114,7 +114,8 @@ def test_verify_timeout_kills_grandchildren(tmp_path):
     pidfile = ws / "pids"
 
     rc, output = _run_verify_command(
-        ws, SPAWNING_COMMAND.format(pidfile=pidfile), 1.0, str(repo)
+        ws, SPAWNING_COMMAND.format(pidfile=pidfile), 1.0, str(repo),
+        allow_local=True,
     )
 
     assert rc == 124
@@ -137,6 +138,7 @@ def test_verify_timeout_leaves_no_group_member(tmp_path):
         "echo $$ >" + str(pgidfile) + "; sleep 300 & exec sleep 300",
         1.0,
         str(repo),
+        allow_local=True,
     )
     assert rc == 124
     pgid = int(pgidfile.read_text().strip())
@@ -150,7 +152,7 @@ def test_verify_timeout_returns_promptly(tmp_path):
     ws = repo / ".fubala-worktrees" / "s3"
     ws.mkdir(parents=True)
     start = time.monotonic()
-    rc, _ = _run_verify_command(ws, "sleep 300", 0.5, str(repo))
+    rc, _ = _run_verify_command(ws, "sleep 300", 0.5, str(repo), allow_local=True)
     elapsed = time.monotonic() - start
     assert rc == 124
     assert elapsed < 5, f"the timeout path took {elapsed:.1f}s"
@@ -200,6 +202,7 @@ def test_cancel_kills_registered_group(tmp_path):
                 300.0,
                 str(repo),
                 story_id,
+                allow_local=True,
             )
 
         task = asyncio.ensure_future(verify())
@@ -546,7 +549,9 @@ def test_verify_reaps_the_escapee(tmp_path, reports, timeout, reason):
     command = ESCAPEE.format(pidfile=pidfile)
     if reason == "timeout":
         command += "; sleep 300"
-    rc, _ = _run_verify_command(ws, command, timeout, str(repo), "story-esc-verify")
+    rc, _ = _run_verify_command(
+        ws, command, timeout, str(repo), "story-esc-verify", allow_local=True
+    )
     assert rc == (124 if reason == "timeout" else 0)
     pid = int(pidfile.read_text())
     _wait_story_gone("story-esc-verify")
@@ -613,6 +618,7 @@ def test_cancel_reaps_the_escapee(tmp_path, reports):
                 300.0,
                 str(repo),
                 story_id,
+                allow_local=True,
             )
         )
         runner._running.add(story_id)
@@ -713,7 +719,8 @@ def test_sweep_kills_the_leftovers_of_a_finished_run(tmp_path, reports):
 def test_kill_group_does_not_wait_out_the_grace_on_a_zombie_leader(monkeypatch):
     # without /proc, killpg(pgid, 0) still finds the unreaped leader (macOS)
     monkeypatch.setattr(procs, "_HAS_PROC", False)
-    child, _pgid = procs.popen(["/bin/sh", "-c", "sleep 30"])
+    # exec: the leader alone. A forked sleep can miss the SIGTERM on a loaded host
+    child, _pgid = procs.popen(["/bin/sh", "-c", "exec sleep 30"])
     start = time.monotonic()
     assert procs.kill_group(child.pid, wait=True, proc=child) is True
     assert time.monotonic() - start < 3

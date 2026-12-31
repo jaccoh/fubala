@@ -1,13 +1,10 @@
 """API token authentication: middleware, endpoints, hints, redaction, MCP.
 
-TestClient's peer address is the literal string "testclient" — i.e. NOT
-loopback — which makes it the perfect stand-in for a remote client. Loopback
-cases are covered by wrapping the app in a tiny ASGI shim that rewrites
-`scope["client"]` before the app sees it.
-
-Both clients share ONE app (and therefore one engine): a token minted through
-the loopback client must be exactly the token the remote client is judged
-against.
+The client address gives no rights: one view of the app presents the peer
+"testclient", a second one 127.0.0.1 through a tiny ASGI shim that rewrites
+`scope["client"]`. Both share ONE app (and therefore one engine). The database
+exists before the lifespan runs, so these are the settings of an upgrade (auth
+off); the new-install seed is covered in test_production_identity.py.
 """
 
 from __future__ import annotations
@@ -18,14 +15,16 @@ from fastapi.testclient import TestClient
 from app import mcp
 from app.auth import (
     generate_token,
-    is_loopback,
     session_value,
     verify,
     verify_session_cookie,
 )
+from app.db import init_db
 from app.guardrails import redact_secrets
 from app.main import create_app
-from app.settings_store import get_api_token, set_api_token
+from app.settings_store import get_api_token, save_settings, set_api_token
+
+pytestmark = pytest.mark.usefixtures("production_identity")
 
 
 class LoopbackShim:
@@ -61,20 +60,23 @@ class Api:
 @pytest.fixture
 def api(tmp_path, monkeypatch):
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "auth.db"))
-    with Api(create_app()) as a:
+    application = create_app()
+    init_db(application.state.engine)
+    with Api(application) as a:
         yield a
 
 
 def _mint(c: TestClient) -> str:
-    res = c.post("/api/v1/auth/token")
-    assert res.status_code == 200, res.text
-    return res.json()["token"]
+    """Store a fresh API token, as an owner who already generated one."""
+    token = generate_token()
+    app = c.app.app if isinstance(c.app, LoopbackShim) else c.app
+    set_api_token(app.state.engine, token)
+    return token
 
 
-def _enable(c: TestClient, **extra) -> None:
-    res = c.patch("/api/v1/settings", json={"api_auth_enabled": True, **extra})
-    assert res.status_code == 200, res.text
-    assert res.json()["api_auth_enabled"] is True
+def _enable(c: TestClient) -> None:
+    app = c.app.app if isinstance(c.app, LoopbackShim) else c.app
+    save_settings(app.state.engine, {"api_auth_enabled": True})
 
 
 # ---- unit: token primitives -------------------------------------------
@@ -93,15 +95,6 @@ def test_verify_constant_time_compare():
     assert not verify(token + "x", token)
     assert not verify(token, None)
     assert not verify("", token)
-
-
-def test_is_loopback():
-    for host in ("127.0.0.1", "::1", "localhost", "[::1]", "::1%lo0", "LOCALHOST"):
-        assert is_loopback(host), host
-    # no peer info at all is NOT trusted: a wall that lets empty through lets
-    # any proxy that drops client info through
-    for host in (None, "", "192.0.2.5", "198.51.100.1", "testclient", "example.com"):
-        assert not is_loopback(host), host
 
 
 # ---- default-off: nothing changes -------------------------------------
@@ -181,33 +174,23 @@ def test_bearer_required_when_no_token_configured(api):
     assert res.status_code == 401
 
 
-# ---- loopback trust ---------------------------------------------------
+# ---- the client address gives no rights ------------------------------
 
 
-def test_enabled_loopback_unaffected(api):
+def test_enabled_loopback_needs_a_credential(api):
+    token = _mint(api.local)
     _enable(api.local)
-    assert api.local.get("/api/v1/stories").status_code == 200
+    assert api.local.get("/api/v1/stories").status_code == 401
+    assert api.local.post("/api/v1/auth/session").status_code == 401
     assert api.local.patch(
         "/api/v1/settings", json={"story_poll_interval": 0.05}
+    ).status_code == 401
+    assert api.local.get(
+        "/api/v1/stories", headers={"Authorization": f"Bearer {token}"}
     ).status_code == 200
 
 
 # ---- session cookie ---------------------------------------------------
-
-
-def test_session_minted_from_loopback_authorizes_remote(api):
-    _enable(api.local)
-    token = _mint(api.local)
-    res = api.local.post("/api/v1/auth/session")
-    assert res.status_code == 200, res.text
-    cookie = api.local.cookies.get("fubala_session")
-    assert cookie == session_value(token)
-    assert verify_session_cookie(cookie, token)
-
-    # the same cookie now vouches for a non-loopback-flagged request
-    assert api.remote.get(
-        "/api/v1/stories", cookies={"fubala_session": cookie}
-    ).status_code == 200
 
 
 def test_session_minted_from_remote_bearer_authorizes_remote(api):
@@ -281,36 +264,26 @@ def test_session_cookie_secure_iff_https(api):
     assert "secure" not in res.headers.get("set-cookie", "").lower()
     assert "httponly" in res.headers.get("set-cookie", "").lower()
 
-    # loopback mint: TestClient sends no X-Forwarded-Proto → not Secure
+
+def test_session_needs_a_bearer_with_auth_off(api):
+    _mint(api.local)
     res = api.local.post("/api/v1/auth/session")
-    assert res.status_code == 200, res.text
-    assert "secure" not in res.headers.get("set-cookie", "").lower()
-
-    # ... and with the header it IS Secure, on the loopback branch too
-    res = api.local.post("/api/v1/auth/session", headers={"X-Forwarded-Proto": "https"})
-    assert res.status_code == 200, res.text
-    assert "secure" in res.headers.get("set-cookie", "").lower()
-
-
-def test_session_requires_configured_token(api):
-    _enable(api.local)
-    assert api.local.post("/api/v1/auth/session").status_code == 409
+    assert res.status_code == 401
+    assert "set-cookie" not in {k.lower() for k in res.headers.keys()}
 
 
 def test_rotation_invalidates_old_cookie_and_token(api):
     _enable(api.local)
     old = _mint(api.local)
-    cookie = api.local.post("/api/v1/auth/session").cookies["fubala_session"]
-    assert api.remote.get(
-        "/api/v1/stories", headers={"Authorization": f"Bearer {old}"}
-    ).status_code == 200
+    old_auth = {"Authorization": f"Bearer {old}"}
+    cookie = api.local.post("/api/v1/auth/session", headers=old_auth).cookies["fubala_session"]
+    api.local.cookies.clear()
+    assert api.remote.get("/api/v1/stories", headers=old_auth).status_code == 200
 
-    new = _mint(api.local)
+    new = api.remote.post("/api/v1/auth/token", headers=old_auth).json()["token"]
     assert new != old
     # old token dead, new token live, old cookie dead
-    assert api.remote.get(
-        "/api/v1/stories", headers={"Authorization": f"Bearer {old}"}
-    ).status_code == 401
+    assert api.remote.get("/api/v1/stories", headers=old_auth).status_code == 401
     assert api.remote.get(
         "/api/v1/stories", headers={"Authorization": f"Bearer {new}"}
     ).status_code == 200
@@ -322,11 +295,9 @@ def test_rotation_invalidates_old_cookie_and_token(api):
 def test_delete_token(api):
     _enable(api.local)
     token = _mint(api.local)
-    # revocation is an admin action: performed from the local UI
-    assert api.local.delete("/api/v1/auth/token").status_code in (200, 204)
-    assert api.remote.get(
-        "/api/v1/stories", headers={"Authorization": f"Bearer {token}"}
-    ).status_code == 401
+    auth = {"Authorization": f"Bearer {token}"}
+    assert api.remote.delete("/api/v1/auth/token", headers=auth).status_code == 200
+    assert api.remote.get("/api/v1/stories", headers=auth).status_code == 401
     assert get_api_token(api.app.state.engine) is None
 
 
@@ -389,8 +360,6 @@ def test_token_never_in_merged_settings(api):
 def test_set_and_clear_token_row(tmp_path, monkeypatch):
     monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "t.db"))
     app = create_app()
-    from app.db import init_db
-
     engine = app.state.engine
     init_db(engine)
     assert get_api_token(engine) is None
@@ -408,7 +377,6 @@ def test_middleware_sets_caller_name_for_human_tokens_only(tmp_path, monkeypatch
     from sqlmodel import Session
 
     from app.auth import human_session_value, token_hash
-    from app.db import init_db
     from app.main import ApiAuthMiddleware
     from app.models import HumanToken
 
@@ -421,8 +389,6 @@ def test_middleware_sets_caller_name_for_human_tokens_only(tmp_path, monkeypatch
         db.add(HumanToken(label="bob", token_hash=token_hash(other), hint=""))
         db.commit()
     set_api_token(application.state.engine, legacy)
-    from app.settings_store import save_settings
-
     save_settings(application.state.engine, {"api_auth_enabled": True})
 
     seen: list[dict] = []
@@ -438,7 +404,11 @@ def test_middleware_sets_caller_name_for_human_tokens_only(tmp_path, monkeypatch
             "client": (host, 1),
             "app": application,
         }
-        await ApiAuthMiddleware(inner)(scope, None, None)
+        async def send(message):
+            if message["type"] == "http.response.start":
+                seen.append({"status": message["status"]})
+
+        await ApiAuthMiddleware(inner)(scope, None, send)
 
     cookie = f"fubala_session={human_session_value(token_hash(other))}".encode()
     anyio.run(hit, [(b"authorization", f"Bearer {human}".encode())])
@@ -448,4 +418,4 @@ def test_middleware_sets_caller_name_for_human_tokens_only(tmp_path, monkeypatch
     assert seen[0]["caller_name"] == "alice"
     assert seen[1]["caller_name"] == "bob"
     assert "caller_name" not in seen[2] and seen[2]["caller_role"] == "agent"
-    assert "caller_name" not in seen[3]
+    assert seen[3] == {"status": 401}

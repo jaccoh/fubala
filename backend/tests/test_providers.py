@@ -3,7 +3,14 @@
 import json
 import time
 
-from headless_helpers import TakeInGW, _headless_client, cli_calls, use_script_fake
+from headless_helpers import (
+    TakeInGW,
+    _headless_client,
+    cli_calls,
+    use_script_fake,
+    wait_for_condition,
+    wait_for_status,
+)
 
 from app import registry as registry_module
 
@@ -327,7 +334,7 @@ def test_story_with_no_usable_model_stays_queued(client, monkeypatch):
     )
     other_id = other.json()["id"]
     client.post(f"/api/v1/stories/{other_id}/queue")
-    wait_for_status(client, other_id, "human_review", timeout=30)
+    wait_for_status(client, other_id, "human_review")
 
 
 def test_story_without_model_routes_to_first_claude_max(client, monkeypatch):
@@ -380,11 +387,11 @@ def test_infra_failure_keeps_model_and_retry_reruns_on_same_model(
             json={"title": "Infra failure", "execution": "headless", "model": "echo/dev"},
         ).json()
         c.post(f"/api/v1/stories/{story['id']}/queue")
-        approved = wait_for_status(c, story["id"], "human_review", timeout=60)
+        approved = wait_for_status(c, story["id"], "human_review")
         spec_before = approved["spec"]
         c.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "t"})
 
-        failed = wait_for_status(c, story["id"], "failed", timeout=60)
+        failed = wait_for_status(c, story["id"], "failed")
         assert failed["error"].startswith("infrastructure: ")
         assert "401" in failed["error"]
         assert failed["spec"] == spec_before  # untouched: no re-spec
@@ -401,7 +408,7 @@ def test_infra_failure_keeps_model_and_retry_reruns_on_same_model(
         # retry at stage=queued re-runs the coder on the SAME model without
         # re-speccing
         c.post(f"/api/v1/stories/{story['id']}/retry", json={"stage": "queued"})
-        retried = wait_for_status(c, story["id"], "human_review", timeout=60)
+        retried = wait_for_status(c, story["id"], "human_review")
         assert retried["spec"] == spec_before
         assert retried["spec_version"] == approved["spec_version"]
         assert retried["model"] == "echo/dev"
@@ -471,13 +478,11 @@ class _ModelRecordingGW(TakeInGW):
             yield ev
 
 
-def _wait_for_code_round(client, story_id: str, log, timeout: float = 30.0) -> dict:
+def _wait_for_code_round(client, story_id: str, log) -> dict:
     """After approve: wait for the CLI code round to be logged and the story to
     reach the next human_review."""
-    deadline = time.time() + timeout
-    while time.time() < deadline and not cli_calls(log, "code"):
-        time.sleep(0.05)
-    return wait_for_status(client, story_id, "human_review", timeout=timeout)
+    wait_for_condition(lambda: cli_calls(log, "code"), "a logged CLI code round")
+    return wait_for_status(client, story_id, "human_review")
 
 
 def test_unusable_model_reroutes_to_default_model(
@@ -526,7 +531,7 @@ def test_unusable_model_reroutes_to_default_model(
         assert res.status_code == 204
 
         c.post(f"/api/v1/stories/{story['id']}/queue")
-        current = wait_for_status(c, story["id"], "human_review", timeout=30)
+        current = wait_for_status(c, story["id"], "human_review")
         assert current["model"] == "echo/dev"
         reroutes = _notes_with(current, '"replaced"')
         assert reroutes, "expected a reroute note naming old and new"
@@ -608,7 +613,7 @@ def test_no_default_model_for_replacement_keeps_story_queued_and_board_flowing(
         )
         other_id = other.json()["id"]
         c.post(f"/api/v1/stories/{other_id}/queue")
-        done = wait_for_status(c, other_id, "human_review", timeout=30)
+        done = wait_for_status(c, other_id, "human_review")
         assert done["model"] == "echo/dev"
 
 
@@ -653,7 +658,7 @@ def test_deleted_provider_row_reroutes_to_default_model(
         assert c.delete("/api/v1/providers/claude-max").status_code == 204
 
         c.post(f"/api/v1/stories/{story['id']}/queue")
-        current = wait_for_status(c, story["id"], "human_review", timeout=30)
+        current = wait_for_status(c, story["id"], "human_review")
         assert current["model"] == "echo/dev"
         reroutes = _notes_with(current, '"replaced"')
         assert reroutes, "expected a reroute note naming old and new"
@@ -667,22 +672,6 @@ def test_deleted_provider_row_reroutes_to_default_model(
         assert code, "expected a CLI code round"
         assert code[-1]["model"] == "dev"
         assert gateway.models[-1] == "echo/dev"
-
-def wait_for_status(client, story_id: str, want: str, timeout: float = 30.0) -> dict:
-    import time
-
-    deadline = time.time() + timeout
-    story = None
-    while time.time() < deadline:
-        story = client.get(f"/api/v1/stories/{story_id}").json()
-        if story["status"] == want:
-            return story
-        time.sleep(0.05)
-    raise AssertionError(
-        f"story never reached {want}; last: {story and story['status']}, "
-        f"error: {story and story.get('error')}"
-    )
-
 
 def test_default_model_prefers_keyed_provider_over_echo(client):
     registry = client.app.state.registry

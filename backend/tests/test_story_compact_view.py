@@ -24,7 +24,7 @@ FIELDS = {
 }
 VERIFY_FIELDS = {
     "passed", "applicable", "passed_count", "failed_count", "skipped_count",
-    "exit_code", "output_tail", "reused", "ran_at",
+    "exit_code", "output_tail", "reused", "ran_at", "base",
 }
 
 
@@ -154,6 +154,17 @@ def test_compact_view_and_mcp_show_a_reused_verify(client, monkeypatch):
     body = client.get(f"/api/v1/stories/{sid}?view=compact").json()
     assert body["verify"]["reused"] is True and body["verify"]["ran_at"] == ran_at
     assert f"reused: in-round suite of {ran_at}" in asyncio.run(mcp.get_story(sid))
+    assert body["verify"]["base"] is None
+
+    with Session(client.app.state.engine) as db:
+        row = db.get(Story, sid)
+        row.verify_result = json.dumps({**json.loads(row.verify_result), "base": "abc123"})
+        db.add(row)
+        db.commit()
+    body = client.get(f"/api/v1/stories/{sid}?view=compact").json()
+    assert body["verify"]["base"] == "abc123"
+    text = asyncio.run(mcp.get_story(sid))
+    assert f"reused: in-round suite of {ran_at} on base abc123" in text
 
 
 def test_full_view_is_unchanged(client, monkeypatch):

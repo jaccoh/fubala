@@ -1,7 +1,7 @@
 """Epics and story dependencies."""
 
-import time
 
+from headless_helpers import wait_for_status
 from sqlmodel import Session, select
 
 from app.models import EpicProject
@@ -9,18 +9,6 @@ from app.models import EpicProject
 
 def create_story(client, **body) -> dict:
     return client.post("/api/v1/stories", json={"title": "S", **body}).json()
-
-
-def wait_for_status(client, story_id: str, want: str, timeout: float = 30.0) -> dict:
-    deadline = time.time() + timeout
-    story = None
-    while time.time() < deadline:
-        story = client.get(f"/api/v1/stories/{story_id}").json()
-        if story["status"] == want:
-            return story
-        time.sleep(0.05)
-    assert story is not None
-    raise AssertionError(f"never reached {want}, last: {story['status']}")
 
 
 # ---- epics ---------------------------------------------------------------

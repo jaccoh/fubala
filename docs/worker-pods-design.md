@@ -157,14 +157,16 @@ coordinator**.
 
 ## 15. API pod resources
 
-With `run_executor=pod` every Claude Code CLI session of the spec phase (the main session and
-its one corrective nudge) runs in a worker pod, next to the coder rounds and the verify runs. The
-API pod no longer spawns `claude` child processes for them: it only orchestrates (FastAPI, SQLite,
-git bundles, gateway HTTP). Out of scope, separate stories: the AI review and chat on claude-max
-still spawn `claude` in the API pod. A session falls back to a local child only when the pod is
-unavailable before the exec starts (`PodUnavailable`), so a pod problem is never a new way for a
-story to fail. A prompt over 64 kB goes through a file in the pod (one argv entry is capped at
-128 KiB by the kernel).
+With `run_executor=pod` no spec, coder, verify or review run starts a process in the API pod:
+the spec session and its one corrective nudge, the coder rounds (conflict rounds included), the
+verify runs, the AI spec review, the code review and the conflict review all run in a worker pod.
+The API pod only orchestrates (FastAPI, database, git bundles, gateway HTTP). There is no local
+fallback: when a pod is unavailable (before or during a run) the story waits, shows the reason and
+retries by itself; a review waits in `ai_review` and keeps its work. Still in the API pod:
+`regenerate_on_conflict` commands and the memory batch (a CLI session without tools), each a
+separate story, plus git and the static complexity tools, which read story code but do not run it.
+In `verify` mode only verify runs in pods and falls back to the API pod. A prompt over 64 kB goes
+through a file in the pod (one argv entry is capped at 128 KiB by the kernel).
 
 Proposed API pod resources, **to be confirmed by the coordinator from `kubectl top` after
 deploy**:
@@ -175,5 +177,5 @@ deploy**:
 | limit | 2 | 2Gi |
 
 Reason: the request covers the steady orchestration load; the limit leaves room for the
-snapshot bundles and the in-process fallback sessions without letting the API pod crowd the ems
+snapshot bundles and the remaining server-side processes without letting the API pod crowd the ems
 on stor01. The homelab2 manifest change stays a coordinator step (Fubala does not deploy).

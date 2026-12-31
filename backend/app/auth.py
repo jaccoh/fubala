@@ -1,11 +1,12 @@
-"""API token authentication for non-local clients.
+"""API token authentication: only a credential gives a caller rights.
 
 When ``api_auth_enabled`` is on, every ``/api/v1/*`` request except
-``/api/v1/health`` must present either:
+the health paths and ``/api/v1/auth/bootstrap`` must present either:
 
-* a loopback client address (the local UI just works),
 * a valid ``Authorization: Bearer fubala_…`` token, or
-* a valid ``fubala_session`` cookie (HMAC of the token, minted from loopback).
+* a valid ``fubala_session`` cookie (HMAC of the token, minted for its Bearer).
+
+The client address gives no rights, localhost included.
 
 The token itself lives in its own ``AppSetting`` row ("api_token") so it can
 never leak into the merged settings dict that ``GET /api/v1/settings`` echoes.
@@ -25,8 +26,6 @@ from fastapi import HTTPException, Request
 TOKEN_SETTINGS_KEY = "api_token"
 SESSION_COOKIE = "fubala_session"
 
-LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
-
 
 def generate_token() -> str:
     """New opaque bearer token; shown to the operator exactly once."""
@@ -38,14 +37,6 @@ def verify(token: str, expected: str | None) -> bool:
     if not token or not expected:
         return False
     return secrets.compare_digest(token, expected)
-
-
-def is_loopback(client_host: str | None) -> bool:
-    """True for loopback addresses. X-Forwarded-For is deliberately ignored."""
-    if not client_host:
-        return False
-    host = client_host.split("%", 1)[0]  # strip IPv6 zone id (::1%lo0)
-    return host.strip("[]").lower() in LOOPBACK_HOSTS
 
 
 def session_value(token: str) -> str:
@@ -119,19 +110,27 @@ def human_session_value(hash_hex: str) -> str:
 
 def resolve_caller(
     scope_headers: list[tuple[bytes, bytes]],
-    client_host: str | None,
     settings: dict[str, Any],
     token_row: str | None,
     human_labels: Mapping[str, str | None],
+    actor: Mapping[str, str] | None = None,
 ) -> tuple[str | None, bool, str | None]:
     """Decide one request: ``(role, bootstrap, name)``. Pure: no DB, no I/O.
 
     Role is ``human``, ``legacy``, ``agent`` or None (unauthenticated).
-    Legacy credentials count as ``legacy`` while no unrevoked human token
-    exists (bootstrap) and as ``agent`` once one does. ``name`` is the label
-    of the matched human token (Bearer or cookie), else None.
+    ``actor`` is the outer MCP caller, forwarded on the ASGI scope; when set,
+    the headers are not read. It keeps ``legacy`` only; a human actor is an
+    ``agent``. The API token counts as ``legacy`` while no unrevoked human
+    token exists (bootstrap) and as ``agent`` once one does. A caller without
+    a credential is nobody with auth on and an ``agent`` with auth off.
+    ``name`` is the label of the matched human token (Bearer or cookie), else
+    None.
     """
     bootstrap = not human_labels
+    legacy = "legacy" if bootstrap else "agent"
+    if actor is not None:
+        role = legacy if actor.get("actor_role") == "legacy" else "agent"
+        return role, bootstrap, None
     bearer = bearer_from_headers(scope_headers) or ""
     cookie = _cookie_from_headers(scope_headers, SESSION_COOKIE) or ""
     if bearer and token_hash(bearer) in human_labels:
@@ -140,13 +139,10 @@ def resolve_caller(
         for h, label in human_labels.items():
             if secrets.compare_digest(cookie, human_session_value(h)):
                 return "human", bootstrap, label or None
-    legacy = "legacy" if bootstrap else "agent"
-    if not settings.get("api_auth_enabled", False):
-        return legacy, bootstrap, None
-    if is_loopback(client_host):
-        return legacy, bootstrap, None
     if verify(bearer, token_row) or verify_session_cookie(cookie, token_row):
         return legacy, bootstrap, None
+    if not settings.get("api_auth_enabled", False):
+        return "agent", bootstrap, None
     return None, bootstrap, None
 
 

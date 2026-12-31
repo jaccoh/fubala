@@ -215,7 +215,8 @@ def test_cap0_verify_command_never_runs_locally(tmp_path, monkeypatch):
         ex = r._make_executor("s3", asyncio.get_running_loop())
         with pytest.raises(pods.FallbackCapFull):
             await asyncio.to_thread(
-                runner_mod._run_verify_command, tmp_path, "true", 5, None, "s3", ex
+                runner_mod._run_verify_command, tmp_path, "true", 5, None, "s3", ex,
+                allow_local=True,
             )
 
     asyncio.run(scenario())

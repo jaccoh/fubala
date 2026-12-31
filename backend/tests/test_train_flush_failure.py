@@ -2,6 +2,8 @@
 
 import asyncio
 
+from headless_helpers import wait_for_condition
+
 from tests.test_merge_train import (
     Train,
     _close_clients,
@@ -9,7 +11,6 @@ from tests.test_merge_train import (
     _make_train,
     _run_story,
     _stop_server,
-    wait_for,
 )
 
 
@@ -18,7 +19,7 @@ def _fail_and_check(t, client, sid) -> dict:
     from app import train as train_module
 
     train_module.TRAIN_HOLD_FORMING = False
-    wait_for(
+    wait_for_condition(
         lambda: any(b["state"] == "red" for b in t.batches()), what="the red batch"
     )
     batch = next(b for b in t.batches() if b["state"] == "red")

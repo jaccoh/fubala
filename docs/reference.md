@@ -10,14 +10,15 @@ API, lifecycle and feature detail, moved from the front page [README](../README.
 │  (React 19)  │                 │  ├─ story engine            │
 └──────────────┘                 │  ├─ Claude Code headless ───┼──► claude CLI
                                  │  │   (claude-max, zai-plan) │
-┌──────────────┐   MCP           │  └─ SQLite (SQLModel)       │
-│ AI agents    │ ──────────────► │                             │
+┌──────────────┐   MCP           │  └─ SQLite or Postgres      │
+│ AI agents    │ ──────────────► │     (SQLModel)              │
 └──────────────┘                 └─────────────────────────────┘
 ```
 
 One always-on server owns all state. Every consumer — including the bundled web
 UI — is a client of the same HTTP API. Every model call runs through the Claude
-Code CLI in headless mode.
+Code CLI in headless mode. State lives in Postgres when `FUBALA_DATABASE_URL` is
+set (it wins), otherwise in SQLite at `FUBALA_DATABASE_PATH`.
 
 **Canonical model ids** are `provider/model` (split on the *first* slash), for
 example `zai-plan/glm-4.7` or `claude-max/claude-sonnet-5-6`.
@@ -197,24 +198,32 @@ memory route answers 501 `Memory needs Postgres; this Fubala runs on SQLite.`
   two parts can shift the next part by one; a new download fixes that. An
   unknown project or epic is a 422.
 - **Search.** Pass Dutch and English phrasings. Checked facts, candidates,
-  landings and texts share one order: a hit that matches more distinct words of
-  one phrasing (its coverage, per language configuration) comes first; at equal
-  coverage current facts, then doubtful ones, then candidates, current and
-  doubtful landings and texts; after that the sum of the reciprocal ranks over
-  all phrasings and both configurations decides. Replaced and retired facts are
-  last, only in places left over. `limit` defaults to 10 (at most 50); when
+  landings and texts share one order, highest score first. A row's score is the
+  sum, over the distinct words of one phrasing that it matches in one language
+  configuration, of `rarity * (length_norm + title)`; it keeps its highest over
+  all phrasings and both configurations. `rarity` is
+  `ln(1 + (N - n + 0.5) / (n + 0.5))`, with `N` all indexed texts and `n` those
+  that match the word, whatever the filters (also for facts). `length_norm` is
+  `1 / (1 + ln(1 + L / 200))` with `L` the number of distinct terms stored for
+  the row. `title` is 1 when the word is in the title, else 0; a fact of at most
+  40 words has its text as its title (`words`, `why`, tags and the quote do not
+  count), a longer one has none. Notes are found by their body only. A current
+  fact that is not a landing has its score multiplied by 1.1. At equal scores
+  current facts come first, then doubtful ones, then candidates, current and
+  doubtful landings and texts. Replaced and retired facts are last, only in
+  places left over. `limit` defaults to 10 (at most 50); when
   texts match, checked facts take at most half (rounded up) unless the texts
   leave places unused: the first ones in the order stay, the others are dropped.
   No places are reserved for landings. A candidate of kind `fact` or `decision`
   captured from a story is left out when that story, its spec or its note is in
   the answer, and the next hit takes its place; a `lesson` or `owner_rule`
-  candidate always stays. When a landing matches, its story appears once: only
-  the highest hit among its landings and its story, spec and note texts is kept
-  (of several landings the best state, then the newest). A text kept this way
-  carries `fact_id`, `fact_state` and, if set, `doubt_reason` (MCP shows
-  `(fact m-... [state])`). A landing kept in
-  place of its story's matching text counts as a text when checked facts leave
-  places for texts. `sources`
+  candidate always stays. A story appears once: only the highest hit among its
+  landings and its story, spec and note texts is kept (of several landings the
+  best state, then the newest); briefs and other facts are never combined. A
+  text kept in this way for a story whose landing matches carries `fact_id`,
+  `fact_state` and, if set, `doubt_reason` (MCP shows `(fact m-... [state])`).
+  A landing kept in place of its story's matching text counts as a text when
+  checked facts leave places for texts. `sources`
   (`facts` or `texts`) limits the search to one. `project`, `epic` and `since`
   (last update) apply to both; `scope` and `kinds` exist only on facts, so they
   leave texts out (422 with `sources=texts`). No hits answers `not known`. A
@@ -330,8 +339,8 @@ memory route answers 501 `Memory needs Postgres; this Fubala runs on SQLite.`
   project id for a brief), `story_id`, `title`, `date`, `project`, `snippet`
   (secrets redacted) and the story's live `status` (null for briefs). A story
   is indexed by title, description and coder note; its spec and notes are
-  separate hits; of a brief only the current version is searched. A title match
-  ranks above a body match.
+  indexed separately, and a search shows only the best of them; of a brief only
+  the current version is searched.
 - **Text index.** `memory_texts` is filled by the scheduler, 100 rows per tick;
   once caught up it checks every 30 s, so new text is searchable after about
   30 s. It is derived data: emptying the table refills it.

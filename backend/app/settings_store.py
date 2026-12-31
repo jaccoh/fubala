@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy import insert, inspect
 from sqlalchemy.engine import Engine
 from sqlmodel import Session, select
 
@@ -96,9 +97,9 @@ DEFAULTS: dict[str, Any] = {
     # None = the gateway's own round budget (Settings.max_output_tokens,
     # FUBALA_MAX_OUTPUT_TOKENS); set a number only to override it per phase.
     "spec_max_output_tokens": None,
-    # require a Bearer token (or loopback/session trust) for /api/v1/* when
-    # the board is reachable from beyond this machine. Default off: the local
-    # UI keeps working with zero configuration either way.
+    # require a Bearer token or session cookie for /api/v1/* and /mcp, from
+    # any address. This default is what an upgrade keeps; a new install starts
+    # with it on (seed_new_install).
     "api_auth_enabled": False,
     # wall-clock bound for ONE headless Claude Code child process (the CODE
     # stage of a headless-execution story). Only the headless path reads it;
@@ -161,6 +162,29 @@ DEFAULTS: dict[str, Any] = {
     "memory_weekly_token_cap": 400_000,
     "memory_batch_runs_per_day": 1,
 }
+
+
+# what a new install starts with; DEFAULTS stay what an upgrade keeps
+NEW_INSTALL_SETTINGS: dict[str, Any] = {"api_auth_enabled": True, "run_executor": "pod"}
+
+
+def seed_new_install(engine: Engine) -> None:
+    """Start a new install protected. Call before the tables are created: a
+    database with `app_settings` or `stories` (a very old one has only the
+    latter) is an upgrade and stays as it is. One transaction: a half-finished
+    seed would leave an unprotected "existing" database."""
+    if {AppSetting.__tablename__, "stories"} & set(inspect(engine).get_table_names()):
+        return
+    with engine.begin() as conn:
+        if engine.dialect.name == "sqlite":
+            # the driver would commit the CREATE TABLE on its own
+            conn.exec_driver_sql("BEGIN")
+        AppSetting.__table__.create(conn, checkfirst=False)
+        conn.execute(
+            insert(AppSetting.__table__).values(
+                key=SETTINGS_KEY, value=json.dumps(NEW_INSTALL_SETTINGS)
+            )
+        )
 
 
 def get_api_token(engine: Engine) -> str | None:

@@ -16,6 +16,10 @@ from conftest import MINIMAL_SPEC, FakeGateway
 HERE = Path(__file__).parent
 FAKE_SCRIPT = HERE / "headless_fake_claude.py"
 
+# The one limit for waits on a story: high enough for a full node, and below the
+# per-test timeout in pyproject.toml.
+WAIT_LIMIT_S = 180
+
 
 def install_fake_claude(
     tmp_path: Path, mode: str, *, env: dict[str, str] | None = None
@@ -74,19 +78,36 @@ def _init_repo(tmp_path: Path) -> str:
     return str(repo)
 
 
-def _wait_for_status(client, story_id: str, want, timeout: float = 90.0) -> dict:
+def wait_for_status(client, story_id: str, want, timeout: float = WAIT_LIMIT_S) -> dict:
+    """Poll until the story has one of the statuses in `want`; returns its detail."""
     wants = {want} if isinstance(want, str) else set(want)
     deadline = time.monotonic() + timeout
-    last = None
-    while time.monotonic() < deadline:
-        last = client.get(f"/api/v1/stories/{story_id}").json()
-        if last.get("status") in wants:
-            return last
-        time.sleep(0.1)
+    while True:
+        story = client.get(f"/api/v1/stories/{story_id}").json()
+        if story.get("status") in wants:
+            return story
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
+    events = [(e["kind"], e["data"]) for e in story.get("events", [])[-3:]]
     pytest.fail(
-        f"story never reached {want}; last: "
-        f"{last and last.get('status')} {last and last.get('error')}"
+        f"story never reached {sorted(wants)} within {timeout}s; "
+        f"last status: {story.get('status')}; error: {story.get('error')}; "
+        f"last events: {events}"
     )
+
+
+def wait_for_condition(predicate, what: str, timeout: float = WAIT_LIMIT_S):
+    """Poll until `predicate()` is truthy and return that result."""
+    deadline = time.monotonic() + timeout
+    while True:
+        result = predicate()
+        if result:
+            return result
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
+    pytest.fail(f"timed out after {timeout}s waiting for {what}")
 
 
 def wait_for_park(marker: Path, timeout: float = 30.0) -> int:
@@ -182,20 +203,6 @@ def _headless_client(
     body.update(settings)
     client.patch("/api/v1/settings", json=body)
     return client
-
-
-def _takein_wait_status(client, sid, want, timeout=30.0):  # noqa: ANN001
-    """Poll GET /stories/{id} until it reaches one of `want` statuses."""
-    deadline = time.time() + timeout
-    cur = None
-    while time.time() < deadline:
-        cur = client.get(f"/api/v1/stories/{sid}").json()
-        if cur["status"] in want:
-            return cur
-        time.sleep(0.05)
-    pytest.fail(
-        f"never reached {want}; last: {cur and cur['status']} {cur and cur.get('error')}"
-    )
 
 
 class TakeInGW:
@@ -321,9 +328,9 @@ def _takein_story_to_review_gate(client, repo, title, verify_command):  # noqa: 
         "/api/v1/stories", json={"title": title, "execution": "headless"}
     ).json()["id"]
     client.post(f"/api/v1/stories/{sid}/queue")
-    cur = _takein_wait_status(client, sid, ("human_review", "failed"))
+    cur = wait_for_status(client, sid, ("human_review", "failed"))
     assert cur["status"] == "human_review", cur.get("error")
     client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
-    cur = _takein_wait_status(client, sid, ("human_review", "failed", "done"))
+    cur = wait_for_status(client, sid, ("human_review", "failed", "done"))
     assert cur["status"] == "human_review", cur.get("error")
     return sid

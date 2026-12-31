@@ -230,7 +230,8 @@ class ExecTimeout(Exception):
 
 class FallbackCapFull(Exception):
     """The worker pod landed on the backend node while worker_fallback_parallel
-    runs already load it. The pod is deleted; the runner requeues the story."""
+    runs already load it. The pod is deleted; the runner requeues the story,
+    except a story with a test slot, which parks and keeps its place."""
 
 
 class QuotaFull(FallbackCapFull):
@@ -1085,7 +1086,10 @@ def pending_limit(settings: dict) -> int:
 
 
 def local_fallback_disabled(settings: dict) -> bool:
-    """In-cluster with a fallback cap of 0: nothing may run on the backend node."""
+    """run_executor pod, or in-cluster with a fallback cap of 0: no run may fall
+    back to the server process."""
+    if settings.get("run_executor") == "pod":
+        return True
     return bool(backend_node()) and fallback_cap(settings) == 0
 
 
@@ -1148,6 +1152,7 @@ class PodExecutor:
         self.node_name: str | None = None
         self.pod_name: str | None = None
         self.disabled = False
+        self.unavailable_reason: str | None = None  # why the pod path is disabled
         self._story_log = story_log
         self._on_output = on_output
         self._on_devnode_wait = on_devnode_wait
@@ -1208,7 +1213,9 @@ class PodExecutor:
         warn_once(cause, message)
         if not self.disabled:
             self.disabled = True
-            self._log_line(f"[verify] worker pod unavailable ({message}); running in-process\n")
+            self.unavailable_reason = message
+            then = "the run waits" if self.mode == "pod" else "running in-process"
+            self._log_line(f"[verify] worker pod unavailable ({message}); {then}\n")
         self._delete_pod(reason=f"fallback:{cause}")
         return PodUnavailable(message)
 
@@ -1233,6 +1240,16 @@ class PodExecutor:
             if self.pod_name is None:
                 self._create(kube)
             self._wait_running(kube)
+
+    def prepare_in_wait(self) -> None:
+        """`prepare()` for a story that waits for pod room. A cancel cannot
+        stop the thread, so a pod made after `close()` is deleted here."""
+        if self._closed:
+            raise PodUnavailable("executor closed")
+        self.prepare()
+        if self._closed:
+            self._delete_pod(reason="close")
+            raise PodUnavailable("executor closed")
 
     def drop_if_ended(self, needed_s: float | None = None) -> bool:
         """Delete the pod when it is gone or has ended, or (with `needed_s`)
@@ -1965,6 +1982,7 @@ class PodExecutor:
         resume: tuple[str, str] | None = None,
         base_ref: str | None = None,
         merge_head: str | None = None,
+        resolved: list[str] | tuple[str, ...] = (),
     ) -> headless.HeadlessOutcome:
         """One headless CODE round in the pod.
 
@@ -1996,7 +2014,7 @@ class PodExecutor:
                     raise self.fallback("bundle", f"reading the conflicts failed: {e}") from e
             self.sync_workspace(workspace, reset_to=start, merge_head=merge_head)
             if merge_head:
-                self._redo_merge(start, merge_head, local_conflicts)
+                self._redo_merge(start, merge_head, local_conflicts, resolved)
             if self.refs_dir is not None:
                 self._push_refs()
                 config = dataclasses.replace(config, add_dirs=(REFS_DIR,))
@@ -2088,10 +2106,18 @@ class PodExecutor:
                 outcome.config_dir = config_dir
             return outcome
 
-    def _redo_merge(self, start: str, merge_head: str, local_conflicts: list[str]) -> None:
+    def _redo_merge(
+        self,
+        start: str,
+        merge_head: str,
+        local_conflicts: list[str],
+        resolved: list[str] | tuple[str, ...] = (),
+    ) -> None:
         """Clean tree at `start`, then the take-in merge again in the pod.
-        A conflict is expected (exit 1); other conflict paths than the local
-        merge had fail the round (PodRunLost)."""
+        `resolved` paths were settled and staged on the server (regenerated):
+        their synced versions replace the pod's conflicts. A conflict is
+        expected (exit 1); other conflict paths than the local merge had fail
+        the round (PodRunLost)."""
         try:
             rc, out, err = self._exec(
                 ["sh", "-c", MERGE_SCRIPT, "_", start, merge_head], None, 120.0
@@ -2101,6 +2127,13 @@ class PodExecutor:
         if rc != 0:
             raise PodRunLost(f"redoing the merge in the pod failed (rc {rc}): {err[-300:]}")
         pod_conflicts = sorted(p for p in out.splitlines() if p.strip())
+        for path in resolved:
+            # the synced snapshot holds the server's staged version
+            if self.git("--literal-pathspecs", "ls-tree", self._synced_sha or "", "--", path):
+                self.git("--literal-pathspecs", "checkout", self._synced_sha or "", "--", path)
+            else:
+                self.git("--literal-pathspecs", "rm", "-qf", "--ignore-unmatch", "--", path)
+        pod_conflicts = [p for p in pod_conflicts if p not in resolved]
         if pod_conflicts != sorted(local_conflicts):
             raise PodRunLost(
                 f"in-pod merge conflicts {pod_conflicts} differ from local "
@@ -2305,8 +2338,9 @@ def build_executor(
     sleep: Callable[[float], None] = time.sleep,
 ) -> PodExecutor | None:
     """A PodExecutor for run_executor verify|pod, or None when the run stays
-    in-process (mode in_process, or a preflight failure: one warning per
-    process, one story-log line per run)."""
+    in-process (mode in_process, or a preflight failure in mode verify: one
+    warning per process, one story-log line per run). In mode pod a preflight
+    failure raises PodUnavailable: the run waits."""
     if mode not in ("verify", "pod"):
         return None
     if kube_factory is None and _kube_factory is RealKubeApi:
@@ -2315,14 +2349,15 @@ def build_executor(
         reason = _injected_preflight(settings)
     if reason is not None:
         warn_once(f"preflight:{reason}", reason)
+        if mode == "pod":
+            if story_log is not None:
+                story_log(f"[verify] run_executor=pod but {reason}; the run waits\n")
+            raise PodUnavailable(reason)
         if story_log is not None:
             story_log(f"[verify] run_executor={mode} but {reason}; running in-process\n")
         return None
     if mode == "pod" and story_log is not None:
-        story_log(
-            "run_executor=pod: headless runs in the worker pod; "
-            "pump tools stay in-process until step 2\n"
-        )
+        story_log("run_executor=pod: headless runs in the worker pod\n")
     return PodExecutor(
         story_id,
         settings,

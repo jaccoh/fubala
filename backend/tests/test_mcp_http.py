@@ -5,7 +5,10 @@ import logging
 
 import pytest
 from fastapi.testclient import TestClient
-from test_stories import create_story, wait_for_status
+from headless_helpers import wait_for_status
+from test_stories import (
+    create_story,
+)
 
 from app.brief import approx_tokens
 from app.main import create_app

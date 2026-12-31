@@ -40,8 +40,8 @@ dev = [
     "ruff>=0.6",
     "pytest-xdist>=3.8.0",
     # pytest-timeout: a hung test must FAIL (traceback in the log), not
-    # swallow the CI job to its timeout. Per-file timeout=300 below is the
-    # safety net; tests/test_merge_train.py sets a tighter 120 s per test.
+    # swallow the CI job to its timeout. timeout=300 below is the safety net;
+    # the status waits fail earlier (headless_helpers.WAIT_LIMIT_S).
     "pytest-timeout>=2.3",
 ]
 

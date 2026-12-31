@@ -16,12 +16,16 @@ no importable package (tests are collected as top-level modules)."""
 
 import json
 import subprocess
-import time
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from headless_helpers import TakeInGW, cli_prompts, use_script_fake
+from headless_helpers import (
+    TakeInGW,
+    cli_prompts,
+    use_script_fake,
+    wait_for_status,
+)
 
 from app.main import create_app
 
@@ -44,19 +48,6 @@ def _git_out(repo: str, *args: str) -> str:
     return subprocess.run(
         ["git", "-C", repo, *args], capture_output=True, text=True, check=True
     ).stdout.strip()
-
-
-def wait_status(client, sid, want, timeout=90.0):
-    deadline = time.time() + timeout
-    cur = None
-    while time.time() < deadline:
-        cur = client.get(f"/api/v1/stories/{sid}").json()
-        if cur["status"] in want:
-            return cur
-        time.sleep(0.05)
-    pytest.fail(
-        f"never reached {want}; last: {cur and cur['status']} {cur and cur.get('error')}"
-    )
 
 
 def note_events(detail: dict) -> list[dict]:
@@ -97,12 +88,12 @@ def _run_to_code_review_gate(client, sid: str) -> dict:
     Returns the story once it is back at human_review (the post-code gate)
     or failed — the two outcomes the pipeline can produce."""
     client.post(f"/api/v1/stories/{sid}/queue")
-    spec_gate = wait_status(client, sid, ("human_review", "failed"))
+    spec_gate = wait_for_status(client, sid, ("human_review", "failed"))
     assert spec_gate["status"] == "human_review", spec_gate.get("error")
     # approving the spec hands the story to the coder; the next stop is the
     # code-review human gate (or a failure anywhere in between)
     client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
-    return wait_status(client, sid, ("human_review", "failed"))
+    return wait_for_status(client, sid, ("human_review", "failed"))
 
 
 def test_code_review_uses_the_story_project_root(tmp_path, monkeypatch):

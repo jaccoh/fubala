@@ -11,10 +11,14 @@ Acceptance criteria verified:
 """
 
 import subprocess
-import time
 
 from fastapi.testclient import TestClient
-from headless_helpers import TakeInGW, cli_prompts, use_script_fake
+from headless_helpers import (
+    TakeInGW,
+    cli_prompts,
+    use_script_fake,
+    wait_for_status,
+)
 
 from app import workspaces
 from app.main import create_app
@@ -197,23 +201,13 @@ def test_code_reviewer_gets_a_large_diff_one_file_per_prompt(
         client.post(f"/api/v1/stories/{story['id']}/queue")
 
         # Wait for spec review -> human_review
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            cur = client.get(f"/api/v1/stories/{story['id']}").json()
-            if cur["status"] in ("human_review", "failed"):
-                break
-            time.sleep(0.05)
+        cur = wait_for_status(client, story["id"], ("human_review", "failed"))
         assert cur["status"] == "human_review", cur.get("error")
 
         # Approve spec -> executing -> coder -> per-file code review -> human_review
         client.post(f"/api/v1/stories/{story['id']}/approve", json={"by": "tester"})
 
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            cur = client.get(f"/api/v1/stories/{story['id']}").json()
-            if cur["status"] in ("human_review", "failed"):
-                break
-            time.sleep(0.05)
+        cur = wait_for_status(client, story["id"], ("human_review", "failed"))
         assert cur["status"] == "human_review", cur.get("error")
 
         # Verify the AI review result
