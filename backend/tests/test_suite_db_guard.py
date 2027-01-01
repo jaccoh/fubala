@@ -5,12 +5,16 @@ from __future__ import annotations
 import contextlib
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
 from pathlib import Path
 
 import pytest
+from conftest import _TMP_ROOT, _is_test_database
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import make_url
 
 BACKEND = Path(__file__).resolve().parents[1]
 # one fast test that builds the app through the `client` fixture
@@ -83,3 +87,43 @@ def test_foreign_engine_ends_the_session(tmp_path, mode):
     if not mode:
         assert r.returncode == 2
         assert not marker.exists()
+
+
+def test_guard_allows_encoded_file_uri_under_tmp(tmp_path):
+    db = tmp_path / "with space" / "src.db"
+    db.parent.mkdir()
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("CREATE TABLE t AS SELECT 7 AS x")
+    encoded = str(db).replace(" ", "%20")
+    url = make_url(f"sqlite:///file:{encoded}?mode=ro&uri=true")
+    assert _is_test_database(url)
+    engine = create_engine(url)
+    try:
+        with engine.connect() as c:
+            assert c.execute(text("SELECT x FROM t")).scalar() == 7
+    finally:
+        engine.dispose()
+
+
+def test_guard_allows_plain_file_uri_under_tmp(tmp_path):
+    db = tmp_path / "src.db"
+    assert _is_test_database(make_url(f"sqlite:///file:{db}?mode=ro&uri=true"))
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "/nonexistent/live.db",
+        f"{_TMP_ROOT}/../fubala-live.db",
+        f"{_TMP_ROOT}/%2e%2e/fubala-live.db",
+        f"//otherhost{_TMP_ROOT}/x.db",
+    ],
+    ids=["outside", "dotdot", "encoded-dotdot", "authority"],
+)
+def test_guard_refuses_foreign_file_uri(name):
+    # predicate only: a refused engine would end the session
+    assert not _is_test_database(make_url(f"sqlite:///file:{name}?mode=ro&uri=true"))
+
+
+def test_guard_refuses_file_uri_without_uri_flag():
+    assert not _is_test_database(make_url(f"sqlite:///file:{_TMP_ROOT}/x.db?mode=ro"))

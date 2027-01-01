@@ -11,7 +11,7 @@ from headless_helpers import (
 )
 from sqlmodel import Session, SQLModel, create_engine, select
 from test_headless import _seed_provider
-from test_mcp_http import app_client, call, call_raw  # noqa: F401
+from test_mcp_http import call_raw
 from test_scope_prompt import _Gw
 
 from app import brief
@@ -40,7 +40,7 @@ def _project(c, tmp_path, headers=None) -> str:
     return r.json()["id"]
 
 
-def test_api_round_trip(app_client, tmp_path):  # noqa: F811
+def test_api_round_trip(app_client, tmp_path):
     c = app_client
     _project(c, tmp_path)
     epic = c.post("/api/v1/epics", json={"title": "e", **SCOPE}).json()
@@ -53,7 +53,7 @@ def test_api_round_trip(app_client, tmp_path):  # noqa: F811
     assert all(plain[k] == "" for k in SCOPE)
 
 
-def test_mcp_round_trip(app_client, tmp_path):  # noqa: F811
+def test_mcp_round_trip(app_client, tmp_path):
     c = app_client
     _project(c, tmp_path)
     made = call_raw(c, "create_epic", {"title": "m", "goal": "G1", "in_scope": "I1"})
@@ -64,7 +64,7 @@ def test_mcp_round_trip(app_client, tmp_path):  # noqa: F811
     assert got["goal"] == "G1" and got["done_criterion"] == "D2"
 
 
-def test_events_record_actor_role(app_client, tmp_path):  # noqa: F811
+def test_events_record_actor_role(app_client, tmp_path):
     c = app_client
     _project(c, tmp_path)
     epic = c.post("/api/v1/epics", json={"title": "e", "goal": "g"}).json()

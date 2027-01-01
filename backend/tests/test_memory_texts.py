@@ -268,7 +268,7 @@ def test_restart_during_the_first_fill(memory_pg, monkeypatch):
             db.add_all([StoryNote(story_id=f"s{n}", body="note") for n in range(20)])
             db.commit()
         c.patch("/api/v1/settings", json={"story_poll_interval": 0.05})
-        app.state.story_runner._next_memory_index = 0.0
+        app.state.story_runner._memory_due["memory"] = 0.0
         _wait(lambda: _rows(c, count))
     other = create_app(gateway=FakeGateway())
     with TestClient(other) as c:
@@ -295,7 +295,7 @@ def test_health_answers_while_a_batch_is_blocked(client, monkeypatch):
     engine = client.app.state.engine
     with engine.connect() as conn:
         conn.execute(text("LOCK TABLE memory_texts IN ACCESS EXCLUSIVE MODE"))
-        client.app.state.story_runner._next_memory_index = 0.0
+        client.app.state.story_runner._memory_due["memory"] = 0.0
         assert entered.wait(30)
         started = time.monotonic()
         assert client.get("/api/v1/health").status_code == 200
@@ -328,7 +328,7 @@ def test_more_words_beat_candidates_with_one_common_word(client, phrasings):
     _add(client, _story("s1", "Zoo", description=FOUR_WORDS))
     recent = _background(client, "device apparaat start")
     for n in range(6):
-        _candidate(client, f"e{n}", f"device {n}")
+        _candidate(client, f"e{n}", f"device start {n}")
     hits = _search(client, *phrasings, **recent)["hits"]
     assert [h["type"] for h in hits] == ["story"] + ["fact"] * 6
     assert {h["label"] for h in hits[1:]} == {"not yet checked"}

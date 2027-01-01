@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import timedelta
 
 import pytest
@@ -12,7 +13,9 @@ from sqlmodel import Session
 from app.db import init_db
 from app.main import create_app
 from app.models import EpicEvent, Story, StoryEvent, StoryStatus, utcnow
+from app.schemas import HEAVY_KEYS
 from app.settings_store import set_api_token
+from tests.test_story_list_light import count_statements
 
 LEGACY = "fubal_legacy"
 H = {"Authorization": f"Bearer {LEGACY}"}
@@ -201,3 +204,48 @@ def test_gate_decisions_of_the_last_week(env, tmp_path):
     text = _digest_text(d)
     assert "human 1, agent 1, auto 1, legacy 0, not_recorded 1; overrides 1" in text
     assert f"- {b} approved (automatic), review skipped" in text
+
+
+def test_digest_reads_no_heavy_story_column(env, tmp_path):
+    # scheduler hard-off: its polling would add statements
+    env.portal.call(env.app.state.story_runner.stop)
+    pid = _project(env, tmp_path, "p")
+    long = dict.fromkeys(
+        ("description", "acceptance", "spec", "spec_history", "verify_result", "ai_review"),
+        "x" * 500,
+    )
+    recent = _story(env, pid, "recent", age_h=1, epic_id="e1", tier=2, tier_reason="r",
+                    filed_by="alice", created_by="tok", tier_decided_by="bob",
+                    scope_verdict="in_scope", scope_verdict_at=utcnow(), **long)
+    proposal = _story(env, pid, "proposal", StoryStatus.PROPOSED, age_h=500,
+                      proposal_grows="g", proposal_why="w",
+                      proposal_unlocks=json.dumps([recent]), **long)
+    gate = {"decision": "approve", "gate": "code", "by": "x", "actor_role": "human"}
+    with Session(env.app.state.engine) as db:
+        db.add(EpicEvent(epic_id="e1", kind="updated",
+                         data=json.dumps({"in_scope": "A", "actor_role": "agent"})))
+        db.add(StoryEvent(story_id=proposal, kind="tier",
+                          data=json.dumps({"from": 1, "to": 2, "reason": "up"})))
+        db.add(StoryEvent(story_id=recent, kind="gate_decision", data=json.dumps(gate)))
+        db.commit()
+    heavy = re.compile(rf"stories\.({'|'.join(HEAVY_KEYS)})\b")
+
+    with count_statements(env.app.state.engine) as statements:
+        res = _digest(env, pid)
+
+    assert res.status_code == 200
+    d = res.json()
+    assert [(s["title"], s["status"], s["tier"], s["tier_reason"], s["creator"],
+             s["tier_decided_by"]) for s in d["stories"]] == [
+        ("recent", "backlog", 2, "r", "alice", "bob")
+    ]
+    assert [(s["id"], s["proposal_grows"], s["proposal_why"], s["proposal_unlocks"])
+            for s in d["proposals"]] == [(proposal, "g", "w", [recent])]
+    assert [(m["title"], m["from"], m["to"]) for m in d["tier_moves"]] == [("proposal", 1, 2)]
+    assert [(w["epic_id"], w["fields"]) for w in d["epic_scope_writes"]] == [("e1", ["in_scope"])]
+    assert d["scope_verdicts"]["in_scope"] == 1
+    assert [(r["story_id"], r["title"]) for r in d["gate_decisions"]["decisions"]] == [
+        (recent, "recent")
+    ]
+    assert any("stories." in s for s in statements)
+    assert [s for s in statements if heavy.search(s)] == []

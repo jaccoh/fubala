@@ -800,10 +800,10 @@ class Ledger:
 
     @property
     def all_mutations_killed(self) -> bool:
-        """At least one mutation (generated or hand-picked) ran and every one
-        that ran was killed; a timeout or "not run" counts as not killed."""
-        ran = [m for m in self.mutations if m.status in (SURVIVED, KILLED, TIMEOUT, NOT_RUN)]
-        return bool(ran) and all(m.status == KILLED for m in ran)
+        """True when there is at least one mutation (generated or hand-picked)
+        and every one was killed; survived, timeout and "not run" all count as
+        not killed."""
+        return bool(self.mutations) and all(m.status == KILLED for m in self.mutations)
 
     @property
     def budget_note(self) -> str:
@@ -1214,16 +1214,15 @@ def _basis(decision: str, cause: str | None, ledger: Ledger) -> str:
     if decision != "approved":
         return f"{decision}: {cause or 'reviewer rejected'}"
     runs = [run for run in (ledger.test_run, ledger.frontend_test_run) if run is not None]
-    ran = [m for m in ledger.mutations if m.status in (SURVIVED, KILLED, TIMEOUT, NOT_RUN)]
-    killed = sum(m.status == KILLED for m in ran)
+    killed = sum(m.status == KILLED for m in ledger.mutations)
     if not runs and ledger.docs_only:
         return "approved: documentation only"
     if not runs:
         return (
-            f"approved: no changed tests; {killed} of {len(ran)} mutations killed "
+            f"approved: no changed tests; {killed} of {len(ledger.mutations)} mutations killed "
             "by existing tests"
         )
-    return f"approved: changed tests passed; {killed} of {len(ran)} mutations killed"
+    return f"approved: changed tests passed; {killed} of {len(ledger.mutations)} mutations killed"
 
 
 def render_section(ledger: Ledger, cause: str | None = None, basis: str | None = None) -> str:

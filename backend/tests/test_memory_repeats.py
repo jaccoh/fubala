@@ -1,11 +1,13 @@
 """Repeated rejections become one proposed lesson, on Postgres."""
 
+import threading
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from conftest import FakeGateway
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import event, insert, select
 from sqlmodel import Session
 
 from app import (
@@ -16,7 +18,8 @@ from app import (
     memory_repeats,
 )
 from app.main import create_app
-from app.memory_models import memory_facts
+from app.memory_models import memory_contradictions as pair_table
+from app.memory_models import memory_facts, memory_log
 from app.models import Project, Story
 from app.runner import StoryRunner, record_event
 
@@ -115,7 +118,7 @@ def test_the_sweep_does_not_merge_a_contradicted_candidate(client):
     ids = [_reject(client, s) for s in ("s1", "s2", "s3")]
     other = _reject(client, "s4", "Invoices are sent on Fridays")
     with memory.transaction(client.app.state.engine) as conn:
-        facts = [memory._locked(conn, i) for i in (ids[0], other)]
+        facts = [memory.lock_fact(conn, i) for i in (ids[0], other)]
         assert memory_contradictions.report(conn, *facts, "Kim", "human")
     _sweep(client)
     (proposal,) = _proposals(client)
@@ -138,9 +141,9 @@ def test_rejections_the_batch_merged_give_a_proposal(client):
     first, *others = [_reject(client, s, t) for s, t in zip(("s1", "s2", "s3"), texts, strict=True)]
     with memory.transaction(client.app.state.engine) as conn:
         for fact_id in others:
-            target = memory._locked(conn, first)
+            target = memory.lock_fact(conn, first)
             item = {"relation": "same"}
-            memory_batch._apply_item(conn, item, memory._locked(conn, fact_id), target)
+            memory_batch._apply_item(conn, item, memory.lock_fact(conn, fact_id), target)
     _sweep(client)
     (proposal,) = _proposals(client)
     assert proposal["doc"]["proposed_for"] == ["s1", "s2", "s3"]
@@ -196,3 +199,111 @@ def test_old_rejections_do_not_count(client, monkeypatch):
     monkeypatch.setattr(memory_repeats, "datetime", Later)
     _sweep(client)
     assert _proposals(client) == []
+
+
+@contextmanager
+def _recorded(client):
+    """Transactions begun and row locks taken by this thread, not the scheduler."""
+    engine = client.app.state.engine
+    me = threading.get_ident()
+    seen = {"begins": 0, "locks": []}
+
+    def begin(conn):
+        if threading.get_ident() == me:
+            seen["begins"] += 1
+
+    def execute(conn, cursor, statement, *args):
+        if threading.get_ident() == me and "FOR UPDATE" in statement:
+            seen["locks"].append(statement)
+
+    event.listen(engine, "begin", begin)
+    event.listen(engine, "before_cursor_execute", execute)
+    try:
+        yield seen
+    finally:
+        event.remove(engine, "begin", begin)
+        event.remove(engine, "before_cursor_execute", execute)
+
+
+def _recorded_sweep(client) -> dict:
+    with _recorded(client) as seen:
+        _sweep(client)
+    return seen
+
+
+def _two(client) -> list[str]:
+    return [_reject(client, "s1"), _reject(client, "s2", "Invoices are sent on Fridays")]
+
+
+def _log_contradiction(client, fact_id, other_id):
+    """A `contradict` row as written before pairs existed."""
+    with memory.transaction(client.app.state.engine) as conn:
+        conn.execute(
+            insert(memory_log).values(
+                fact_id=fact_id,
+                action="contradict",
+                after={"state": "candidate"},
+                by="Kim",
+                role="human",
+                reason=f"contradicts {other_id}",
+                at=datetime.now(UTC),
+            )
+        )
+
+
+def _pairs(client):
+    with client.app.state.engine.connect() as conn:
+        return [dict(r) for r in conn.execute(select(pair_table)).mappings()]
+
+
+def test_a_logged_contradiction_without_a_pair_gets_one(client):
+    first, second = _two(client)
+    baseline = _recorded_sweep(client)["begins"]
+    _log_contradiction(client, first, second)
+    _log_contradiction(client, second, first)
+    opened = _recorded_sweep(client)["begins"]
+    _sweep(client)
+    (pair,) = _pairs(client)
+    assert (pair["first_id"], pair["second_id"]) == tuple(sorted((first, second)))
+    assert pair["state"] == "open"
+    assert opened == baseline + 1
+
+
+@pytest.mark.parametrize("settled", [False, True], ids=["open", "settled"])
+def test_a_recorded_pair_takes_no_lock(client, settled):
+    first, second = _two(client)
+    baseline = _recorded_sweep(client)["begins"]
+    with memory.transaction(client.app.state.engine) as conn:
+        facts = [memory.lock_fact(conn, i) for i in (first, second)]
+        assert memory_contradictions.report(conn, *facts, "Kim", "human")
+    if settled:
+        (pair,) = _pairs(client)
+        with memory.transaction(client.app.state.engine) as conn:
+            memory_contradictions.settle(
+                conn,
+                pair["id"],
+                role="human",
+                action="keep_both",
+                loser=None,
+                by="Kim",
+                reason="because",
+                quote=None,
+                date=None,
+            )
+    _log_contradiction(client, second, first)  # `report` logged the other direction
+    seen = _recorded_sweep(client)
+    assert seen == {"begins": baseline, "locks": []}
+
+
+@pytest.mark.parametrize("state", ["retired", "replaced"])
+def test_a_logged_contradiction_of_a_gone_fact_takes_no_lock(client, state):
+    first, second = _two(client)
+    with memory.transaction(client.app.state.engine) as conn:
+        fact = memory.lock_fact(conn, second)
+        doc = {"replaced_by": first} if state == "replaced" else None
+        memory.save_fact(conn, "retire", fact, "Kim", "human", state=state, doc=doc)
+    baseline = _recorded_sweep(client)["begins"]
+    _log_contradiction(client, first, second)
+    seen = _recorded_sweep(client)
+    assert seen == {"begins": baseline, "locks": []}
+    assert _pairs(client) == []

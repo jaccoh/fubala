@@ -17,12 +17,14 @@ from test_claude_code_phases import _spec_spawn, _story, _wait_spec
 from test_headless import (
     _headless_client,
 )
-from test_pod_spec import SpecKube, no_local_cli, pod_client, pod_env  # noqa: F401
+from test_pod_spec import SpecKube, pod_client
 
 from app import headless as hx
 from app import pods
 from app.providers import claude_code as cc
 from app.providers.gateway import LiteLLMGateway
+
+pytestmark = pytest.mark.usefixtures("spec_pod_env")
 
 CEILING = 1000
 ERROR = (
@@ -124,7 +126,7 @@ class CeilingKube(SpecKube):
 
 
 def test_pod_path_kills_in_the_pod_and_fails_deliberately(
-    tmp_path, monkeypatch, gateway, no_local_cli  # noqa: F811
+    tmp_path, monkeypatch, gateway, no_local_cli
 ):
     kube = CeilingKube()
     client = pod_client(tmp_path, monkeypatch, gateway, kube, spec_token_ceiling=CEILING)
@@ -139,7 +141,7 @@ def test_pod_path_kills_in_the_pod_and_fails_deliberately(
         client.__exit__(None, None, None)
 
 
-def test_ceiling_zero_changes_nothing(tmp_path, monkeypatch, gateway, no_local_cli):  # noqa: F811
+def test_ceiling_zero_changes_nothing(tmp_path, monkeypatch, gateway, no_local_cli):
     kube = CeilingKube()
     kube.results = [json.dumps({"type": "result", "is_error": False, "result": MINIMAL_SPEC,
                                 "usage": {"input_tokens": 4, "output_tokens": 9}})]

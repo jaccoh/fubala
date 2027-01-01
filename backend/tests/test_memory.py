@@ -16,7 +16,7 @@ from mcp.client import Client
 from sqlalchemy import func, select, text, update
 from sqlmodel import Session, SQLModel
 
-from app import memory, memory_export, memory_pack
+from app import memory, memory_export, memory_pack, memory_repeats
 from app.brief import approx_tokens
 from app.main import create_app
 from app.mcp_tools import build_mcp_server
@@ -564,11 +564,12 @@ def test_pack_references_and_project_list(client):
     assert empty.startswith("# Memory: general | ")
     assert "nothing recorded yet" in empty
     assert "- alpha pa\n- beta pb\n" in empty and "gamma" not in empty
-    for param, notice in (
-        ("project", "Unknown or ambiguous project"),
-        ("epic", "Unknown epic"),
-        ("story", "Unknown story"),
-    ):
+    for value in ("zz-secret-value", "a\x00b"):
+        res = client.get(f"{BASE}/pack", params={"project": value})
+        assert res.status_code == 422
+        assert res.json()["detail"].startswith("project not found, pass one of: ")
+        assert "zz-secret" not in res.text and "a\\u0000b" not in res.text
+    for param, notice in (("epic", "Unknown epic"), ("story", "Unknown story")):
         for value in ("zz-secret-value", "a\x00b"):
             pack = _pack(client, **{param: value})
             assert notice in pack and "- alpha pa" in pack and value not in pack
@@ -1128,7 +1129,6 @@ def test_changes_and_export_take_the_projects_epics(client, monkeypatch):
 
 def test_export_and_changes_refusals(client):
     for params, detail in (
-        ({"project": "zz-secret-value"}, "Unknown or ambiguous project"),
         ({"project": " "}, "Unknown or ambiguous project"),
         ({"project": "alpha", "epic": "zz-secret-value"}, "Unknown epic"),
         ({"project": "alpha", "epic": "a\x00b"}, "Unknown epic"),
@@ -1138,6 +1138,12 @@ def test_export_and_changes_refusals(client):
                 continue
             res = client.get(f"{BASE}/{path}", params={"since": "2026-01-01", **params})
             assert (res.status_code, res.json()) == (422, {"detail": detail})
+    for path in ("export", "changes"):
+        params = {"since": "2026-01-01", "project": "zz-secret-value"}
+        res = client.get(f"{BASE}/{path}", params=params)
+        assert res.status_code == 422 and "zz-secret-value" not in res.text
+        assert res.json()["detail"].startswith("project not found, pass one of: ")
+        assert "alpha (pa)" in res.json()["detail"]
     expected = "since must be an ISO 8601 time, for example 2026-12-28T14:00:00Z"
     for since in ("zz-secret-value", "", "0001-01-01T00:00:00+01:00"):
         res = client.get(f"{BASE}/changes", params={"since": since})
@@ -1370,3 +1376,137 @@ def test_prompt_block_holds_a_landing_only_when_cited(client):
     fact_id = _landing(client, "Landed: Order export rows")
     assert block() == before
     assert fact_id in block([fact_id])[1]
+
+
+PROJECT_ROUTES = [
+    "/facts",
+    "/search",
+    "/migrate-brief",
+    "/owner-rules",
+    "/owner-rules/accept",
+    "/pack",
+    "/export",
+    "/changes",
+]
+
+
+def _with_project(client, route, value):
+    if route == "/facts":
+        return _post(client, scope="project", project=value)
+    bodies = {
+        "/search": {"phrasings": ["merge"]},
+        "/migrate-brief": {"by": "Kim", "mode": "preview"},
+        "/owner-rules/accept": {"by": "Kim", "list_id": "x", "quote": "q", "date": "2026-12-01"},
+    }
+    if route in bodies:
+        return client.post(f"{BASE}{route}", json={**bodies[route], "project": value})
+    params = {"project": value}
+    if route == "/changes":
+        params["since"] = "2026-01-01"
+    return client.get(f"{BASE}{route}", params=params)
+
+
+@pytest.mark.parametrize("route", PROJECT_ROUTES)
+def test_unknown_project_is_never_echoed(client, route):
+    res = _with_project(client, route, " zz-secret-value ")
+    assert res.status_code == 422, res.text
+    assert "zz-secret-value" not in res.text
+    assert res.json()["detail"].startswith("project not found, pass one of: ")
+    assert "alpha (pa)" in res.json()["detail"]
+
+
+@pytest.mark.parametrize("route", PROJECT_ROUTES)
+def test_ambiguous_project_lists_only_the_matches(client, route):
+    with Session(client.app.state.engine) as db:
+        db.add(Project(id="t1", name="Twin", root="/tmp/t1"))
+        db.add(Project(id="t2", name="twin", root="/tmp/t2"))
+        db.commit()
+    res = _with_project(client, route, "TWIN")
+    assert res.status_code == 422, res.text
+    detail = res.json()["detail"]
+    assert detail.startswith("project name is ambiguous, one of: ")
+    assert "Twin (t1)" in detail and "twin (t2)" in detail
+    assert "TWIN" not in res.text and "alpha" not in res.text
+
+
+def test_project_id_prefix_and_name_resolve_alike(client):
+    pid = "0123456789abcdef"
+    with Session(client.app.state.engine) as db:
+        db.add(Project(id=pid, name="Delta", root="/tmp/d", coordinator="Kim"))
+        db.commit()
+    for n, value in enumerate((pid, pid[:8], "Delta", "dELTA")):
+        res = _post(client, f"Delta rule {n}", scope="project", project=value, relation="addition")
+        assert res.status_code == 201, res.text
+        assert res.json()["project_id"] == pid
+        assert _pack(client, project=value).startswith("# Memory: Delta | ")
+
+
+def test_unknown_epic_is_never_echoed_and_blank_search_project_refused(client):
+    res = _post(client, scope="epic", epic="zz-secret-value")
+    assert (res.status_code, res.json()) == (422, {"detail": "Unknown epic"})
+    res = client.post(f"{BASE}/search", json={"phrasings": ["merge"], "project": " "})
+    assert (res.status_code, res.json()) == (422, {"detail": "Unknown or ambiguous project"})
+
+
+def test_pack_story_with_unresolved_project_is_a_notice(client):
+    with Session(client.app.state.engine) as db:
+        _story_row(db, "lost", pid="zz-gone-project")
+        db.commit()
+    pack = _pack(client, story="lost")
+    assert "Unknown or ambiguous project" in pack and "zz-gone-project" not in pack
+
+
+@pytest.mark.parametrize(
+    ("a", "b", "expected"),
+    [({"a", "b"}, {"b", "c"}, 1 / 3), ({"a", "b"}, {"a", "b"}, 1.0), ({"a"}, {"b"}, 0.0)],
+)
+def test_word_overlap(a, b, expected):
+    assert memory.word_overlap(a, b) == expected
+
+
+def test_source_label():
+    label = memory.source_label
+    assert label({"type": "story"}) == "story"
+    assert label({"type": "story", "id": "c-1"}) == "story c-1"
+    dated = {"type": "story", "id": "c-1", "date": "2026-12-01"}
+    assert label(dated) == "story c-1, 2026-12-01"
+    assert label(dated, dated=False) == "story c-1"
+    spaced = {**dated, "id": "c-1 "}
+    assert label(spaced, clean=str) == "story c-1 , 2026-12-01"
+    assert label(spaced, clean=memory_pack.flat) == "story c-1, 2026-12-01"
+
+
+def test_repeat_overlap_of_empty_texts_is_no_match():
+    assert memory_repeats._overlap([set()], [set()]) is False
+
+
+PHRASINGS_LINE = "- search with up to 6 phrasings: everyday Dutch, technical English, likely titles"
+
+
+def test_pack_left_out_advises_phrasings_once_and_counts_it(client):
+    for n in range(12):
+        _add(client, f"general {n} " + "word " * 50)
+        _add(client, f"alpha {n} " + "word " * 50, scope="project", project="alpha")
+    left = _pack(client, project="alpha", budget=1500).split("## Left out\n")[1].splitlines()
+    calls = [i for i, line in enumerate(left) if "search_memory(" in line]
+    assert len(calls) == 2
+    assert left.count(PHRASINGS_LINE) == 1 and left.index(PHRASINGS_LINE) == calls[-1] + 1
+
+    res = client.get(f"{BASE}/pack", params={"project": "alpha", "budget": 1})
+    minimum = int(res.json()["detail"].split("minimum ")[1].split()[0])
+    assert PHRASINGS_LINE in _pack(client, project="alpha", budget=minimum)
+    res = client.get(f"{BASE}/pack", params={"project": "alpha", "budget": minimum - 1})
+    assert res.status_code == 422
+
+
+def test_pack_without_search_calls_has_no_phrasings_line(client):
+    assert _pack(client, project="alpha").endswith("## Left out\n- nothing")
+    _board(client)
+    with Session(client.app.state.engine) as db:
+        for n in range(60):
+            task = {"kind": StoryKind.TASK, "assignee": "Kim", "title": "word " * 30}
+            _story_row(db, f"task-{n:02}", StoryStatus.BACKLOG, **task)
+        db.commit()
+    left = _pack(client, project="alpha", budget=1500).split("## Left out\n")[1]
+    assert "my_work" in left
+    assert "search_memory" not in left and PHRASINGS_LINE not in left

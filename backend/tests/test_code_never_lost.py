@@ -220,6 +220,28 @@ def test_failed_push_is_shown_and_the_sweep_delivers(guard_client, guard_world, 
     assert events(guard_client, sid, "branch_push")[-1]["ok"]
 
 
+def test_sweep_passes_a_malformed_push_row(guard_client, guard_world, monkeypatch):
+    bad = running(guard_client, guard_world, StoryStatus.HUMAN_REVIEW)
+    with session_scope(guard_client.app.state.engine) as db:  # the lowest event id
+        db.add(StoryEvent(story_id=bad, kind="branch_push", data="{broken"))
+    good = running(guard_client, guard_world, StoryStatus.HUMAN_REVIEW)
+    left = flaky_push(monkeypatch, 100)
+    push_round(guard_client, good)
+    left[0] = 0
+    runner_of(guard_client)._retry_round_pushes_sync()
+    for sid in (bad, good):
+        assert remote_ref(guard_world, f"fubala/{sid}") == workspaces.worktree_head(
+            wt_of(guard_world, sid)
+        )
+        with Session(guard_client.app.state.engine) as db:
+            newest = db.exec(
+                select(StoryEvent.data)
+                .where(StoryEvent.story_id == sid, StoryEvent.kind == "branch_push")
+                .order_by(StoryEvent.id.desc())
+            ).first()
+        assert json.loads(newest)["ok"]
+
+
 def test_repeated_failures_leave_one_event_per_head(guard_client, guard_world, monkeypatch):
     sid = running(guard_client, guard_world)
     left = flaky_push(monkeypatch, 100)

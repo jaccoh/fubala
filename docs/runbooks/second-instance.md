@@ -77,14 +77,14 @@ A new instance starts in `pod` mode: set `run_executor` to `in_process`. Setting
 
 | Setting | Default | Meaning | Source |
 |---|---|---|---|
-| `run_executor` | `in_process` | `in_process` runs everything in the backend process, AI-written code with the server user's rights; `verify` runs verify in worker pods (the coder stays in the backend); `pod` runs spec, coder, verify and review in worker pods and waits when there is none | `settings_store.py:109` |
-| `worker_image` | empty | image tag for pods; empty = no pods; the coordinator moves it via the settings API after a green `worker-image.yaml` run, `latest` is never followed, `/health` warns when it is older than the newest published tag | `settings_store.py:111` |
-| `worker_fallback_parallel` | `2` | most coder runs on the backend's own node at once; `0` is only accepted with `run_executor=pod` (400 otherwise) | `settings_store.py:114`, `routers/settings.py:323-328` |
-| `self_update_enabled` | `False` | laptop self-update; leave off for a server install | `settings_store.py:78` |
+| `run_executor` | `in_process` | `in_process` runs everything in the backend process, AI-written code with the server user's rights; `verify` runs verify in worker pods (the coder stays in the backend); `pod` runs spec, coder, verify and review in worker pods and waits when there is none | `settings_store.py` |
+| `worker_image` | empty | image tag for pods; empty = no pods; the coordinator moves it via the settings API after a green `worker-image.yaml` run, `latest` is never followed, `/health` warns when it is older than the newest published tag | `settings_store.py` |
+| `worker_fallback_parallel` | `2` | most coder runs on the backend's own node at once; `0` is only accepted with `run_executor=pod` (400 otherwise) | `settings_store.py`, `routers/settings.py` (`patch_settings`) |
+| `self_update_enabled` | `False` | laptop self-update; leave off for a server install | `settings_store.py` |
 
-Other settings used by the smoke test: `verify_command` (`settings_store.py:59`, empty = verify
-skipped, and the merge gate with it) and `context_files` (`settings_store.py:82`, default
-`AGENTS.md, CLAUDE.md, HANDOVER.md`). `spec_model` (`settings_store.py:135`) defaults to
+Other settings used by the smoke test: `verify_command` (`settings_store.py`, empty = verify
+skipped, and the merge gate with it) and `context_files` (`settings_store.py`, default
+`AGENTS.md, CLAUDE.md, HANDOVER.md`). `spec_model` (`settings_store.py`) defaults to
 `claude-max/claude-opus-5-6`: set it to a model your providers on this instance can serve.
 Presets only seed an empty database: before upgrading an existing install, add the
 `claude-opus-5-6` and `claude-sonnet-5-6` rows to `claude-max`, or set `spec_model`.

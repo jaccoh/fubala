@@ -8,7 +8,6 @@ number is a hint, never proof."""
 from __future__ import annotations
 
 import argparse
-import json
 import re
 
 from sqlalchemy.engine import Engine
@@ -18,9 +17,8 @@ from . import finish, workspaces
 from .config import get_settings
 from .db import make_engine
 from .guardrails import redact_secrets
-from .models import Project, ProjectDelivery, Story, StoryEvent, StoryKind, StoryStatus
-from .settings_store import load_settings
-from .target_branch import story_target_branch
+from .models import Project, Story, StoryKind, StoryStatus
+from .target_branch import configured_target, project_root_or_default
 
 MAX_HINTS = 3
 _SHA = re.compile(r"\b[0-9a-f]{7,40}\b")
@@ -31,32 +29,18 @@ _NOT_HINTS = ("approved_sha", "target_sha")
 
 def _note_texts(db: Session, story: Story) -> list[str]:
     texts = [story.coder_note or ""]
-    rows = db.exec(
-        select(StoryEvent.data)
-        .where(StoryEvent.story_id == story.id, StoryEvent.kind == "note")
-        .order_by(StoryEvent.id)
-    ).all()
-    for row in rows:
-        try:
-            data = json.loads(row or "{}")
-        except ValueError:
-            continue
-        if isinstance(data, dict):
-            texts += [str(v) for k, v in data.items() if k not in _NOT_HINTS]
+    for data in finish.note_events(db, story.id):
+        texts += [str(v) for k, v in data.items() if k not in _NOT_HINTS]
     return texts
 
 
 def _checkout(db: Session, story: Story) -> tuple[str, str]:
     """(root, target branch), without a fetch; "" for what is unknown."""
     project = db.get(Project, story.project_id) if story.project_id else None
-    root = (project.root if project else None) or load_settings(db.get_bind()).get(
-        "project_root"
-    )
+    root = project_root_or_default(db, project)
     if not root:
         return "", ""
-    target = story_target_branch(db, story)
-    if not target and project is not None and project.delivery == ProjectDelivery.PUSH:
-        target = project.pr_base_branch
+    target = configured_target(db, story, project)
     return root, target or workspaces.current_branch(root)
 
 

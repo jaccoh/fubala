@@ -66,10 +66,14 @@ PROCESSED = exists().where(
 )
 LIVE_STATES = ("current", "doubtful", "candidate")
 STATE_ORDER = {"current": 0, "doubtful": 1, "candidate": 2, "replaced": 3, "retired": 3}
+FACT_COLUMNS = tuple(col for col in memory_facts.c if col.name != "tsv")
+ACCEPTED_STATES = ("current", "doubtful")  # LIVE_STATES without the candidates
+UNSTORABLE = re.compile("[\x00\ud800-\udfff]")  # NUL and surrogates: Postgres refuses them
+TEXT_LIMIT = 400  # characters of a fact's text
 # action -> (states it applies to, resulting state; None = read from the log)
 TRANSITIONS = {
     "accept": (("candidate",), "current"),
-    "confirm": (("current", "doubtful"), "current"),
+    "confirm": (ACCEPTED_STATES, "current"),
     "doubt": (("current",), "doubtful"),
     "retire": (LIVE_STATES, "retired"),
     # a live fact only when a model shortened it
@@ -93,11 +97,25 @@ def transaction(engine: Engine) -> Iterator[Connection]:
         raise HTTPException(status_code=503, detail="memory query timed out") from None
 
 
-def _words(value: str) -> list[str]:
+def split_words(value: str) -> list[str]:
     return re.findall(r"\w+", value.casefold())
 
 
-def _is_privileged(
+def word_overlap(a: set[str], b: set[str]) -> float:
+    """Shared words divided by all words. Two empty sets are not guarded
+    against (ZeroDivisionError): each caller keeps its own handling."""
+    return len(a & b) / len(a | b)
+
+
+def source_label(source: dict, *, clean=str, dated: bool = True) -> str:
+    """`type id, date` of a source; `clean` is applied to each part."""
+    said = " ".join(clean(source[k]) for k in ("type", "id") if source.get(k))
+    if dated and source.get("date"):
+        said += f", {clean(source['date'])}"
+    return said
+
+
+def is_privileged(
     conn: Connection,
     role: str,
     by: str,
@@ -125,7 +143,7 @@ def _snapshot(fact: dict) -> dict:
     return {"kind": fact["kind"], "state": fact["state"], "doc": fact["doc"]}
 
 
-def _log(conn, action, before, after, by, role, reason=None, owner=None) -> None:
+def log_change(conn, action, before, after, by, role, reason=None, owner=None) -> None:
     after_doc = _snapshot(after)
     if owner:
         after_doc["owner"] = owner
@@ -143,7 +161,7 @@ def _log(conn, action, before, after, by, role, reason=None, owner=None) -> None
     )
 
 
-def _save(
+def save_fact(
     conn, action, fact, by, role, *, state=None, kind=None, doc=None, reason=None, owner=None
 ) -> dict:
     """Update one fact and log it."""
@@ -159,7 +177,7 @@ def _save(
         .where(memory_facts.c.id == fact["id"])
         .values({k: changed[k] for k in ("kind", "state", "doc", "updated_at")})
     )
-    _log(conn, action, fact, changed, by, role, reason, owner)
+    log_change(conn, action, fact, changed, by, role, reason, owner)
     if changed["state"] in ("replaced", "retired") and changed["state"] != fact["state"]:
         memory_contradictions.on_gone(conn, changed, by, role, reason)
     return changed
@@ -240,7 +258,7 @@ def capture(
             "updated_at": now,
         }
         conn.execute(insert(memory_facts).values(stored))
-        _log(conn, "create", None, stored, by, role)
+        log_change(conn, "create", None, stored, by, role)
     return True
 
 
@@ -257,7 +275,7 @@ def remember(
     relation: str | None,
 ) -> tuple[str, dict]:
     """Store a fact, or renew the one it repeats. Returns ("created" | "renewed", fact)."""
-    privileged = _is_privileged(conn, role, by, scope, project_id, epic_id)
+    privileged = is_privileged(conn, role, by, scope, project_id, epic_id)
     trust = doc["trust"]
     if kind == "owner_rule":
         source = doc["source"]
@@ -292,12 +310,12 @@ def remember(
     now = datetime.now(UTC)
 
     def renew(fact: dict) -> tuple[str, dict]:
-        renewed = _save(conn, "renew", fact, by, role, doc={"confirmed_at": now.isoformat()})
+        renewed = save_fact(conn, "renew", fact, by, role, doc={"confirmed_at": now.isoformat()})
         return "renewed", present(renewed)
 
     contradicted = None
     if relation and relation.startswith("contradicts:"):
-        contradicted = _locked(conn, relation.removeprefix("contradicts:"))
+        contradicted = lock_fact(conn, relation.removeprefix("contradicts:"))
         if (
             contradicted is None
             or contradicted["state"] not in LIVE_STATES
@@ -322,12 +340,11 @@ def remember(
         if replaced["kind"] == "owner_rule" and kind != "owner_rule":
             raise HTTPException(422, "an owner_rule can be replaced only by an owner_rule")
     else:
-        new_words = _words(doc["text"])
+        new_words = split_words(doc["text"])
         equal, similar = [], []
         for fact in live:
-            old_words = _words(fact["doc"]["text"])
-            both = set(new_words) | set(old_words)
-            overlap = len(set(new_words) & set(old_words)) / len(both)
+            old_words = split_words(fact["doc"]["text"])
+            overlap = word_overlap(set(new_words), set(old_words))
             if old_words == new_words:
                 if fact["kind"] == kind:
                     equal.append(fact)
@@ -339,7 +356,7 @@ def remember(
             if equal[0]["id"] == contradicted["id"]:
                 raise HTTPException(422, "a fact cannot contradict itself")
             doc = {"confirmed_at": now.isoformat()}
-            renewed = _save(conn, "renew", equal[0], by, role, doc=doc)
+            renewed = save_fact(conn, "renew", equal[0], by, role, doc=doc)
             memory_contradictions.report(conn, renewed, contradicted, by, role)
             return "renewed", present(renewed)
         if equal:
@@ -389,9 +406,9 @@ def remember(
         "updated_at": now,
     }
     conn.execute(insert(memory_facts).values(fact))
-    _log(conn, "create", None, fact, by, role)
+    log_change(conn, "create", None, fact, by, role)
     if replaced:
-        _save(
+        save_fact(
             conn,
             "replace",
             replaced,
@@ -416,13 +433,11 @@ def set_state(
     quote: str | None,
     date: str | None,
 ) -> dict:
-    query = select(memory_facts).where(memory_facts.c.id == fact_id).with_for_update()
-    row = conn.execute(query).mappings().first()
-    if row is None:
+    fact = lock_fact(conn, fact_id)
+    if fact is None:
         raise HTTPException(404, "fact not found")
-    fact = dict(row)
     any_agent = action == "retire" and fact["state"] == "candidate"
-    if not any_agent and not _is_privileged(
+    if not any_agent and not is_privileged(
         conn, role, by, fact["scope"], fact["project_id"], fact["epic_id"]
     ):
         raise HTTPException(403, f"{action} needs a human or a coordinator")
@@ -459,7 +474,7 @@ def set_state(
         if replaced:
             doc = {"replaced_by": None}
             _unmerge(conn, fact, by, role, reason)
-    changed = _save(
+    changed = save_fact(
         conn, action, fact, by, role, state=target, doc=doc, reason=reason, owner=owner
     )
     if action == "accept" and changed["kind"] == "owner_rule":
@@ -477,7 +492,7 @@ def _before(conn: Connection, fact_id: str, *actions: str) -> dict:
     )
 
 
-def _locked(conn: Connection, fact_id: str) -> dict | None:
+def lock_fact(conn: Connection, fact_id: str) -> dict | None:
     query = select(memory_facts).where(memory_facts.c.id == fact_id).with_for_update()
     row = conn.execute(query).mappings().first()
     return dict(row) if row else None
@@ -485,13 +500,13 @@ def _locked(conn: Connection, fact_id: str) -> dict | None:
 
 def _unmerge(conn: Connection, fact: dict, by: str, role: str, reason: str) -> None:
     """Take a merged fact's source off the fact it went into."""
-    target = _locked(conn, fact["doc"]["replaced_by"])
+    target = lock_fact(conn, fact["doc"]["replaced_by"])
     if target is None:
         return
     sources = target["doc"].get("sources") or []
     kept = [s for s in sources if s.get("candidate") != fact["id"]]
     if len(kept) != len(sources):
-        _save(conn, "unmerge", target, by, role, doc={"sources": kept}, reason=reason)
+        save_fact(conn, "unmerge", target, by, role, doc={"sources": kept}, reason=reason)
 
 
 def _unshorten(conn: Connection, fact: dict, by: str, role: str, reason: str) -> dict:
@@ -499,7 +514,7 @@ def _unshorten(conn: Connection, fact: dict, by: str, role: str, reason: str) ->
     too, so one of the two is always current."""
     old = _before(conn, fact["id"], "shorten")
     doc = {key: old["doc"].get(key, "") for key in ("text", "why", "words")}
-    changed = _save(
+    changed = save_fact(
         conn,
         "restore",
         fact,
@@ -510,16 +525,21 @@ def _unshorten(conn: Connection, fact: dict, by: str, role: str, reason: str) ->
         doc={**doc, "shortened_by": None, "doubt_reason": None},
         reason=reason,
     )
+    # only what it replaced since it was last shortened
+    shortened = select(func.max(memory_log.c.id)).where(
+        memory_log.c.fact_id == fact["id"], memory_log.c.action == "shorten"
+    )
     replaced = conn.scalars(
         select(memory_log.c.fact_id).where(
+            memory_log.c.id > shortened.scalar_subquery(),
             memory_log.c.action == "replace",
             memory_log.c.after["doc"]["replaced_by"].astext == fact["id"],
         )
     ).all()
     for fact_id in replaced:
-        target = _locked(conn, fact_id)
+        target = lock_fact(conn, fact_id)
         if target["state"] == "replaced" and target["doc"]["replaced_by"] == fact["id"]:
-            _save(
+            save_fact(
                 conn,
                 "restore",
                 target,
@@ -558,7 +578,7 @@ def record_use(conn: Connection, event: str, fact_id: str, story_id: str, role: 
 def mark_wrong(conn: Connection, fact: dict, reason: str, role: str) -> None:
     """A stage called a current fact wrong: doubtful until someone confirms it.
     Not `set_state`, which only lets a human or coordinator doubt."""
-    _save(
+    save_fact(
         conn,
         "doubt",
         fact,
@@ -586,10 +606,10 @@ def get_with_history(conn: Connection, fact_id: str) -> dict:
     return fact
 
 
-def _search_words(conn: Connection, phrasing: str) -> list[str]:
+def search_words(conn: Connection, phrasing: str) -> list[str]:
     """The phrasing's words without the stop words of either language (the shared
     tsv keeps Dutch stop words as English terms); all of them if none remain."""
-    words = _words(phrasing)
+    words = split_words(phrasing)
     kept = conn.scalars(
         text(
             "SELECT w FROM unnest(CAST(:words AS text[])) AS w "
@@ -896,7 +916,7 @@ def search(
     half of `limit` unless texts leave places unused. A candidate that repeats a
     story in the answer is left out, and a story appears once among its texts and
     landing."""
-    word_lists = [words for p in phrasings if (words := _search_words(conn, p))]
+    word_lists = [words for p in phrasings if (words := search_words(conn, p))]
     relevance, story_ids = _relevance(conn, word_lists, fact_filters, text_filters)
     facts = _facts(conn, [key[1] for key in relevance if key[0] == "fact"])
 
@@ -918,7 +938,7 @@ def search(
         for key in ranked
         if key in facts
         and not facts[key]["landing"]
-        and facts[key]["state"] in ("current", "doubtful")
+        and facts[key]["state"] in ACCEPTED_STATES
     ]
     # a landing that stands in for its story's text keeps that text's place
     texts_left = sum(key[0] != "fact" or key in stand_ins for key in ranked)

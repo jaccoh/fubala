@@ -12,7 +12,7 @@ from sqlalchemy import func, select, update
 from sqlmodel import Session
 from test_memory import _landing
 
-from app import memory_sources
+from app import mcp_tools, memory_sources
 from app.main import create_app
 from app.memory_models import memory_facts, memory_log
 from app.models import (
@@ -444,3 +444,81 @@ def test_a_landing_is_doubted_when_its_story_is_taken_back(client, status, merge
     _sweep(client)
     assert _fact(client, fact_id)["state"] == state
     assert _fact(client, plain)["state"] == "current"
+
+
+def test_a_story_deleted_without_a_record_keeps_no_older_reason(client):
+    with Session(client.app.state.engine) as db:
+        db.add(
+            DiscardRecord(
+                story_id=SID,
+                story_title="Invoice list",
+                action="discard",
+                reason="wrong approach",
+                branch="b",
+                commit="c",
+            )
+        )
+        db.commit()
+    assert client.delete(f"/api/v1/stories/{SID}").status_code == 204
+    fact_id = _remember(client, {"type": "story", "id": SID})
+    _sweep(client)
+    reason = _fact(client, fact_id)["doubt_reason"]
+    assert reason == f'Story {SID[:8]} "Invoice list" no longer exists.'
+
+
+def test_a_failed_read_asks_for_another_sweep(client, monkeypatch):
+    _remember(client, {"type": "story", "id": SID})
+
+    def broken(*args):
+        raise RuntimeError("database gone")
+
+    monkeypatch.setattr(memory_sources, "_World", broken)
+    memory_sources._changed.clear()
+    with pytest.raises(RuntimeError):
+        _sweep(client)
+    assert memory_sources.pending()
+    memory_sources._changed.clear()
+
+
+def test_a_rule_confirmed_after_the_bulk_read_stays_without_a_note(client, monkeypatch):
+    rule_id = _remember(client, {"type": "story", "id": SID}, kind="owner_rule")
+    _supersede(client)
+    _sweep(client)
+    assert _fact(client, rule_id)["source_note"]
+    real = memory_sources._mark
+
+    def confirmed_first(engine, ident, causes):
+        _confirm(client, ident)
+        real(engine, ident, causes)
+
+    monkeypatch.setattr(memory_sources, "_mark", confirmed_first)
+    _sweep(client)
+    rule = _fact(client, rule_id)
+    assert (rule["state"], rule["source_note"]) == ("current", None)
+
+
+def test_the_tools_show_why_a_fact_is_in_doubt():
+    fact = {
+        "id": "m-1",
+        "state": "doubtful",
+        "kind": "fact",
+        "scope": "general",
+        "text": "t",
+        "source": {"type": "chat"},
+        "trust": "human",
+        "confirmed_at": "2026-01-01",
+        "age_days": 200,
+        "doubt_reason": "Story gone.",
+        "source_note": "Epic deleted.",
+        "not_confirmed": "not confirmed since 2026-01-01",
+    }
+    line = mcp_tools._fact_line(fact)
+    for said in (
+        "\n  doubtful: Story gone.",
+        "\n  source changed: Epic deleted.",
+        "\n  not confirmed since 2026-01-01",
+    ):
+        assert said in line
+    item = {"kind": "doubtful_facts", "detail": "m-1 first\nm-2 second"}
+    out = mcp_tools._render_my_work({"as": "Kim", "items": [item]})
+    assert "\n    m-1 first\n    m-2 second" in out

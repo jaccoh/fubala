@@ -282,5 +282,6 @@ def test_capped_sweep_returns_and_is_not_stacked(client, monkeypatch, caplog):
 def test_stop_shuts_the_gitea_pool_down(client):
     runner = _runner(client)
     asyncio.run(runner.stop())
-    with pytest.raises(RuntimeError):
-        runner._gitea_pool.submit(lambda: None)
+    for pool in (runner._gitea_pool, runner._memory_pool):
+        with pytest.raises(RuntimeError):
+            pool.submit(lambda: None)

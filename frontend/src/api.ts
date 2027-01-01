@@ -81,8 +81,8 @@ export const diffDownloadUrl = (id: string) =>
   `${BASE}/stories/${id}/diff?download=1`;
 
 
-/** The caller is not authenticated (401): no valid session cookie, and the
- * silent loopback mint did not help. The sign-in gate takes over. */
+/** The caller is not authenticated (401): no valid credential. The sign-in
+ * gate takes over. */
 export class UnauthorizedError extends Error {
   constructor(message = "authentication required") {
     super(message);
@@ -138,26 +138,14 @@ async function json<T>(res: Response): Promise<T> {
 }
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
-  let res = await fetch(`${BASE}${path}`, init);
-  if (res.status === 401) {
-    // One silent attempt to mint the session cookie (loopback needs no
-    // credential), then one retry. When that still 401s the caller sees an
-    // UnauthorizedError so the sign-in gate can take over.
-    try {
-      await fetch(`${BASE}/auth/session`, { method: "POST" });
-    } catch {
-      /* offline / network gone: fall through to the error below */
-    }
-    res = await fetch(`${BASE}${path}`, init);
-  }
+  const res = await fetch(`${BASE}${path}`, init);
   return json<T>(res);
 }
 
 export const api = {
   /** The serving probe. It answers 200 with the HealthStatus body whenever
-   * the process serves (the stall signal is body-only), so a plain fetch is
-   * enough — but it bypasses req() all the same: /health is auth-exempt, so
-   * the 401 session-mint retry there never applies. */
+   * the process serves (the stall signal is body-only). It uses a plain fetch
+   * because it reads the body whatever the status. */
   health: async (): Promise<HealthStatus> => {
     const res = await fetch(`${BASE}/health`);
     return (await res.json()) as HealthStatus;
@@ -422,11 +410,7 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     };
-    let res = await fetch(`${BASE}/projects/${id}/brief`, init);
-    if (res.status === 401) {
-      await fetch(`${BASE}/auth/session`, { method: "POST" }).catch(() => undefined);
-      res = await fetch(`${BASE}/projects/${id}/brief`, init);
-    }
+    const res = await fetch(`${BASE}/projects/${id}/brief`, init);
     if (res.status === 409) {
       const detail = (await res.json()).detail as { message: string; current: ProjectBrief };
       return { ok: false, current: detail.current, message: detail.message };
@@ -470,11 +454,7 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     };
-    let res = await fetch(`${BASE}/projects/${id}/scope`, init);
-    if (res.status === 401) {
-      await fetch(`${BASE}/auth/session`, { method: "POST" }).catch(() => undefined);
-      res = await fetch(`${BASE}/projects/${id}/scope`, init);
-    }
+    const res = await fetch(`${BASE}/projects/${id}/scope`, init);
     if (res.status === 409) {
       const detail = (await res.json()).detail as { message: string; current: ProjectScope };
       return { ok: false, current: detail.current, message: detail.message };
@@ -657,8 +637,6 @@ export const api = {
     }),
   revokeHumanToken: (id: number) =>
     req<HumanTokenItem>(`/auth/human-tokens/${id}`, { method: "DELETE" }),
-  /** Ask the server to set the HttpOnly session cookie (loopback only). */
-  mintSession: () => req<{ ok: boolean; cookie: string }>("/auth/session", { method: "POST" }),
   deleteProviderModel: async (id: string, rowId: number) => {
     const res = await fetch(`${BASE}/providers/${id}/models/${rowId}`, { method: "DELETE" });
     if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);

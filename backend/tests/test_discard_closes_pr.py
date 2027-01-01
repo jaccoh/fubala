@@ -6,10 +6,12 @@ import json
 import pytest
 from db_rows import force_row
 from test_azure_devops_discard import ORG, PAT, PR, _stub
-from test_unland_per_pr import FakeForge, _close_clients, _setup  # noqa: F401
+from test_unland_per_pr import FakeForge, _setup
 
 from app import azure_devops
 from app import forge as forge_module
+
+pytestmark = pytest.mark.usefixtures("_close_clients")
 
 
 def _to_review(tmp_path, monkeypatch, forge_name, fake):

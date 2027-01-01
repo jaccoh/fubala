@@ -1,12 +1,15 @@
 """GET /api/v1/my_work and the MCP my_work tool."""
 
 import json
+import re
 from datetime import timedelta
 
 import anyio
 import pytest
 from mcp.client import Client
-from sqlmodel import Session
+from sqlalchemy import event
+from sqlalchemy.exc import InvalidRequestError
+from sqlmodel import Session, select
 
 from app import mcp_tools as mcp
 from app.main import create_app
@@ -23,6 +26,8 @@ from app.models import (
     TrainBatch,
     utcnow,
 )
+from app.my_work import build_my_work, my_work_options, unfinished_owner_ask
+from app.schemas import HEAVY_KEYS
 
 URL = "/api/v1/my_work"
 
@@ -554,3 +559,97 @@ def test_no_memory_candidates_item_without_postgres(client):
     res = _get(client, "X")
     assert res.status_code == 200
     assert [i for i in res.json()["items"] if i["kind"] == "memory_candidates"] == []
+
+
+def _long_texts(*extra):
+    return {k: "x" * 500 for k in (*HEAVY_KEYS, "evidence", *extra)}
+
+
+def _recorded(client, call):
+    """(statement, parameters) of every statement `call` issues."""
+    seen = []
+
+    def record(conn, cursor, statement, parameters, context, executemany):
+        seen.append((statement, parameters))
+
+    event.listen(client.app.state.engine, "before_cursor_execute", record)
+    try:
+        call()
+    finally:
+        event.remove(client.app.state.engine, "before_cursor_execute", record)
+    return seen
+
+
+def test_long_texts_are_read_by_id_only(client):
+    client.portal.call(client.app.state.story_runner.stop)
+    _seed(
+        client,
+        [
+            ("spec-gate", "pa", StoryStatus.HUMAN_REVIEW, _long_texts("error")),
+            (
+                "fail",
+                "pa",
+                StoryStatus.FAILED,
+                {**_long_texts("error"), "fail_kind": "deliberate"},
+            ),
+            ("rev", "pa", StoryStatus.QUEUED, {}),
+            ("child", "pa", StoryStatus.FAILED, {**_long_texts("error"), "depends_on": '["rev"]'}),
+            ("member", "pa", StoryStatus.HUMAN_REVIEW, _long_texts("error")),
+            ("bystander-done", "pa", StoryStatus.DONE, _long_texts("error")),
+            ("bystander-backlog", "pa", StoryStatus.BACKLOG, _long_texts("error")),
+            ("ask", "pa", StoryStatus.QUEUED, {"asked_by": "owner"}),
+        ],
+    )
+    _cycle(client, "pa", "rev")
+    _event(
+        client,
+        "member",
+        "status",
+        {"to": "human_review", "merge_train": True, "train_batch_id": "red00000"},
+        5,
+    )
+    _batch(client, "red00000", "pa", "red", 9, story_ids=json.dumps(["member"]))
+    got = {}
+    with Session(client.app.state.engine) as db:
+        ask = db.get(Story, "ask")
+
+        def call():
+            got["coord"] = build_my_work(db, "X", utcnow())
+            got["owner"] = build_my_work(db, "owner", utcnow())
+            got["ask"] = unfinished_owner_ask(db, ask)
+
+        seen = _recorded(client, call)
+    kinds = {(i["kind"], i["story_id"]) for i in got["coord"]["items"]}
+    assert {("gate", "spec-gate"), ("deliberate_fail", "fail")} <= kinds
+    assert ("review_cycle_stuck", "child") in kinds
+    assert "train" in {k for k, _ in kinds}
+    assert got["ask"] == "building"
+
+    heavy = re.compile(rf"\bstories\.({'|'.join((*HEAVY_KEYS, 'evidence', 'error'))})\b")
+    reads = [(s, p) for s, p in seen if heavy.search(s.partition("FROM")[0])]
+    assert reads
+    for statement, parameters in reads:
+        assert re.search(r"\bstories\.id (IN|=)", statement), statement
+        assert not {"bystander-done", "bystander-backlog"} & set(parameters), statement
+
+
+def test_unloaded_column_raises_without_a_query(client):
+    client.portal.call(client.app.state.story_runner.stop)
+    _seed(client, [("s1", "pa", StoryStatus.QUEUED, {"spec": "long"})])
+    with Session(client.app.state.engine) as db:
+        story = db.exec(select(Story).options(my_work_options())).one()
+
+        def read():
+            with pytest.raises(InvalidRequestError):
+                _ = story.spec
+
+        assert _recorded(client, read) == []
+
+
+def test_story_stays_readable_after_unfinished_owner_ask(client):
+    client.portal.call(client.app.state.story_runner.stop)
+    _seed(client, [("ask", "pa", StoryStatus.QUEUED, {"asked_by": "owner", "spec": "long"})])
+    with Session(client.app.state.engine) as db:
+        story = db.get(Story, "ask")
+        assert unfinished_owner_ask(db, story) == "building"
+        assert story.spec == "long"

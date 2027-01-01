@@ -5,6 +5,13 @@ de root van deze checkout). Starten:
 `cd backend && uv run python -m app`. `FUBALA_HOST`/`FUBALA_PORT` in
 `backend/.env` bepalen de bind (ook voor self-update-herstarts).
 
+**Eerst inloggen.** Een nieuwe installatie start met inloggen aan; localhost
+heeft zelf geen rechten. Het eerste token komt uit het eenmalige secret
+`FUBALA_OWNER_BOOTSTRAP`: volg de stappen in
+[docs/INSTALL.md](docs/INSTALL.md#first-sign-in). Nieuw staat `run_executor` op
+`pod`; zonder cluster zet je die op `in_process`, anders wachten runs. Een
+bestaande database houdt haar instellingen.
+
 ## Het model in één alinea
 
 Fubala is een kanban-bord waar AI-stories door een pijplijn gaan:
@@ -63,7 +70,12 @@ gate beoordeelt).
 
 ## Werken via de API/MCP (voor agent-sessies)
 
-MCP-server: `uv --directory backend run python -m app.mcp`. Tools:
+MCP-server: `/mcp` over HTTP op dezelfde poort, met de header
+`Authorization: Bearer <token>`
+([details](docs/INSTALL.md#mcp-for-ai-agents-http)):
+`claude mcp add --transport http fubala http://localhost:8000/mcp --header "Authorization: Bearer <token>"`.
+`python -m app.mcp` is alleen nog een verouderde (deprecated) stdio-proxy naar
+`/mcp`. Tools:
 `create_story`, `list_stories`, `get_story`, `story_action`
 (queue/approve/reject), `add_story_note`, `wait_for_story`
 (blokkeert met live progress-notificaties). Of direct REST:

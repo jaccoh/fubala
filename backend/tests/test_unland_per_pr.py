@@ -8,6 +8,7 @@ stops the runner before any row is forced."""
 import json
 
 import pytest
+from conftest import _open_clients
 from db_rows import force_row
 from fastapi.testclient import TestClient
 from headless_helpers import use_script_fake
@@ -18,6 +19,8 @@ from test_land_conflict_round import NoCliRegistry
 from app import forge as forge_module
 from app.main import create_app
 from app.models import Story
+
+pytestmark = pytest.mark.usefixtures("_close_clients")
 
 
 class FakeForge:
@@ -39,19 +42,6 @@ class FakeForge:
         self.calls.append("close_pull")
 
 
-@pytest.fixture(autouse=True)
-def _close_clients():
-    clients = []
-    _OPEN.append(clients)
-    yield
-    _OPEN.pop()
-    for c in clients:
-        c.__exit__(None, None, None)
-
-
-_OPEN: list = []
-
-
 def _setup(tmp_path, monkeypatch, forge_name, fake):
     repo = init_repo(tmp_path)
     token_file = tmp_path / "token.txt"
@@ -63,7 +53,7 @@ def _setup(tmp_path, monkeypatch, forge_name, fake):
     client = TestClient(create_app(gateway=ScriptedGW()))
     client.__enter__()
     client.portal.call(client.app.state.story_runner.stop)
-    _OPEN[-1].append(client)
+    _open_clients.append(client)
     pid = client.post(
         "/api/v1/projects",
         json={

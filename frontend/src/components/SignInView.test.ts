@@ -4,14 +4,14 @@
  * valid"; and nothing is ever written to web storage.
  *
  * Same node-env pattern as store.sse.test.ts: stubbed fetch (so the REAL
- * `@/api` module runs — that is where the retry-and-throw logic lives), a
+ * `@/api` module runs — that is where the throw logic lives), a
  * fake `window.location`, a fake `document.location` for the success path.
  * No jsdom.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { performSignIn, INVALID_TOKEN_MESSAGE } from "@/components/SignInView";
-import { UnauthorizedError } from "@/api";
+import { api, UnauthorizedError } from "@/api";
 
 // keep Web Audio out of the node test env (same as store.sse.test.ts)
 vi.mock("@/utils/softDing", () => ({ playReviewDing: vi.fn() }));
@@ -104,6 +104,32 @@ describe("store: 401 during init → sign-in gate", () => {
     setTestFetch(async () => fetchResponse(500));
     await useStore.getState().init();
     expect(useStore.getState().authRequired).toBe(false);
+  });
+});
+
+describe("api: a 401 makes one request and throws", () => {
+  it.each([
+    ["listEpics", () => api.listEpics(), "/api/v1/epics"],
+    [
+      "putProjectBrief",
+      () => api.putProjectBrief("p1", { body: "b", base_version: 1, author: "a" }),
+      "/api/v1/projects/p1/brief",
+    ],
+    [
+      "putProjectScope",
+      () =>
+        api.putProjectScope("p1", {
+          in_scope: "i",
+          out_of_scope: "o",
+          boundaries: "b",
+          base_version: 1,
+          author: "a",
+        }),
+      "/api/v1/projects/p1/scope",
+    ],
+  ])("%s", async (_name, call, url) => {
+    await expect(call()).rejects.toBeInstanceOf(UnauthorizedError);
+    expect(fetchCalls.map((c) => c.url)).toEqual([url]);
   });
 });
 

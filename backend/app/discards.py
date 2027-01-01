@@ -18,13 +18,11 @@ from .guardrails import redact_secrets
 from .models import (
     DiscardRecord,
     Project,
-    ProjectDelivery,
     Story,
     StoryKind,
     StoryStatus,
 )
-from .settings_store import load_settings
-from .target_branch import story_target_branch
+from .target_branch import configured_target, project_root_or_default
 
 log = logging.getLogger("fubala.discards")
 
@@ -66,8 +64,7 @@ class Scan:
 def load(db: Session, story_id: str, root: str | None = None) -> Subject:
     story = db.get(Story, story_id)
     project = db.get(Project, story.project_id) if story and story.project_id else None
-    root = root or (project.root if project else None)
-    out = Subject(story_id, root or load_settings(db.get_bind()).get("project_root"))
+    out = Subject(story_id, root or project_root_or_default(db, project))
     # not the whole row: the diffs can be large
     query = select(DiscardRecord.commit, DiscardRecord.tree_hash)
     out.records = [
@@ -81,9 +78,7 @@ def load(db: Session, story_id: str, root: str | None = None) -> Subject:
     out.base_ref, out.pushed_sha = story.base_ref, story.pushed_sha
     if story.status == StoryStatus.DONE and story.merged:
         out.approved_sha = story.approved_sha
-    out.target = story_target_branch(db, story)
-    if not out.target and project is not None and project.delivery == ProjectDelivery.PUSH:
-        out.target = project.pr_base_branch
+    out.target = configured_target(db, story, project)
     return out
 
 

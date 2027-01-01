@@ -3,6 +3,8 @@
 import json
 import time
 
+import pytest
+from conftest import _open_clients
 from headless_helpers import (
     wait_for_condition,
     wait_for_status,
@@ -12,12 +14,12 @@ from test_deliverable_guard import (
     VALID_SPEC,
     ScriptedGateway,
     _app_with,
-    _close_clients,  # noqa: F401 - autouse: stops the app _app_with started
-    _open_clients,
     _usage,
 )
 
 from app.models import StoryEvent
+
+pytestmark = pytest.mark.usefixtures("_close_clients")
 
 REVIEW = {"deltas": ["approved\n\nVERDICT: APPROVED"], "usage": _usage(50)}
 BUDGET_80 = "FUBALA_BUDGET: 80 reason: moves twelve test files\n"

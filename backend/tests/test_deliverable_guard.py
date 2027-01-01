@@ -8,7 +8,10 @@ section validation in Runner._generate_spec.
 import json
 
 import pytest
+from conftest import _open_clients
 from headless_helpers import wait_for_status
+
+pytestmark = pytest.mark.usefixtures("_close_clients")
 
 
 def create_story(client, **body) -> dict:
@@ -116,18 +119,6 @@ VALID_SPEC = (
     "## Risks & edge cases\n- Signature changes\n\n"
     "## Acceptance checks\n- [ ] tests pass\n"
 )
-
-
-_open_clients: list = []
-
-
-@pytest.fixture(autouse=True)
-def _close_clients():
-    # an entered TestClient keeps its scheduler ticking in this xdist worker:
-    # it drained review_trigger's process-global dirty set behind later tests
-    yield
-    while _open_clients:
-        _open_clients.pop().__exit__(None, None, None)
 
 
 def _app_with(gateway, monkeypatch, tmp_path, name: str):

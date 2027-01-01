@@ -3,7 +3,7 @@
 When ``api_auth_enabled`` is on, every ``/api/v1/*`` request except
 the health paths and ``/api/v1/auth/bootstrap`` must present either:
 
-* a valid ``Authorization: Bearer fubala_…`` token, or
+* a valid ``Authorization: Bearer fubal_…`` token, or
 * a valid ``fubala_session`` cookie (HMAC of the token, minted for its Bearer).
 
 The client address gives no rights, localhost included.

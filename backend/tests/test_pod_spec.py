@@ -8,7 +8,6 @@ answers the exec frame with the CLI's JSON result.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import time
 from pathlib import Path
@@ -32,19 +31,7 @@ from test_pod_executor import FakeKube
 from app import pods
 from app.providers import claude_code as cc
 
-
-@pytest.fixture(autouse=True)
-def pod_env(monkeypatch):
-    monkeypatch.setenv("POD_NAME", "fubala-0")
-    monkeypatch.setenv("POD_UID", "uid-123")
-    monkeypatch.setenv("NODE_NAME", "stor01")
-    monkeypatch.setenv("FUBALA_WORKER_IMAGE_REPO", "registry.example.com/fubala/fubala-worker")
-    pods._WARNED.clear()
-    pods._FALLBACK_HELD.clear()
-    yield
-    pods.set_kube_factory(None)
-    pods._LIVE.clear()
-    pods._FALLBACK_HELD.clear()
+pytestmark = pytest.mark.usefixtures("spec_pod_env")
 
 
 def parse_frame(frame: bytes) -> tuple[dict[str, str], list[str]]:
@@ -86,24 +73,6 @@ class SpecKube(FakeKube):
             out = self.results.pop(0) if len(self.results) > 1 else self.results[0]
             return 0, out, ""
         return super().exec(name, argv, stdin_bytes, on_output, timeout)
-
-
-@pytest.fixture
-def no_local_cli(monkeypatch):
-    """Any local claude child process fails the test."""
-    calls: list[object] = []
-
-    async def spawn(*a, **kw):
-        calls.append(a)
-        raise AssertionError("claude_code._spawn called")
-
-    async def create_subprocess_exec(*a, **kw):
-        calls.append(a)
-        raise AssertionError("create_subprocess_exec called")
-
-    monkeypatch.setattr(cc, "_spawn", spawn)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", create_subprocess_exec)
-    return calls
 
 
 def pod_client(tmp_path, monkeypatch, gateway, kube, mode="pod", **extra):

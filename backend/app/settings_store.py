@@ -108,11 +108,12 @@ DEFAULTS: dict[str, Any] = {
     # cut for a targeted test run the headless CLI starts itself (the full
     # suite runs outside the session, see headless.RUN_TESTS_MARKER)
     "headless_test_timeout_seconds": 120.0,
-    # worker pods: in_process (default) | verify | pod. verify/pod run every
-    # trusted verify/test command in a per-run pod (app/pods.py); pod is
-    # identical to verify until the coder itself moves into the pod.
+    # worker pods: in_process (default) | verify | pod. verify runs the
+    # verify/test commands in a per-run pod (app/pods.py); pod runs spec, coder,
+    # verify and review in worker pods, and a run without a pod waits.
     "run_executor": "in_process",
-    # tag of $FUBALA_WORKER_IMAGE_REPO; empty = no pods (in-process)
+    # tag of $FUBALA_WORKER_IMAGE_REPO; empty = no pods: runs then stay
+    # in-process in verify mode and wait in pod mode
     "worker_image": "",
     # most coder runs that may load the backend's own node at once (worker
     # pods placed there plus in-process runs); extra runs requeue and wait

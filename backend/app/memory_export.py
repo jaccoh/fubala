@@ -14,7 +14,6 @@ LINE_CHARS = 4000  # one fact line of the download
 FACTS_CHARS = 200_000  # the facts part of one download
 CHANGES_CAP = 100  # entries in one answer of changes
 FIELD_CHARS = 500  # `by` and `reason` of a change
-LIVE = ("current", "doubtful")
 SCOPES = ("general", "project", "epic")
 LABELS = {
     "create": "new",
@@ -47,27 +46,19 @@ def _cut(value: str, limit: int, fact_id: str) -> str:
     return value[: max(limit - len(marker), 0)] + marker
 
 
-def _source(doc: dict) -> str:
-    source = doc["source"]
-    said = " ".join(str(source[k]) for k in ("type", "id") if source.get(k))
-    if source.get("date"):
-        said += f", {source['date']}"
-    return said
-
-
 def _fact_line(f: dict) -> str:
-    scope = memory_pack._epic_label(f) if "epic" in f else f["scope"]
+    scope = memory_pack.epic_label(f) if "epic" in f else f["scope"]
     parts = [f"- {f['id']} [{f['state']}] {scope}: {f['text']}"]
     if f.get("why"):
         parts.append(f"why: {f['why']}")
-    parts += [f"source: {_source(f)}", f"confirmed {f['confirmed_at'][:10]}"]
+    parts += [f"source: {memory.source_label(f["source"])}", f"confirmed {f['confirmed_at'][:10]}"]
     if f["kind"] == "owner_rule":
         parts.append(f'quote: "{f["source"].get("quote") or ""}"')
     if f.get("shortened_by"):
         parts.append("shortened by a model")
     if f["state"] == "doubtful":
         parts.append(f"doubtful: {f.get('doubt_reason') or ''}")
-    return _cut(memory_pack._flat(" | ".join(parts)), LINE_CHARS, f["id"])
+    return _cut(memory_pack.flat(" | ".join(parts)), LINE_CHARS, f["id"])
 
 
 def _facts_part(facts: list[dict], offset: int, narrow: str) -> str:
@@ -115,7 +106,7 @@ def export(
     """The Markdown file. `project` and `epic` are (id, name); `items` and
     `coordinator_set` are the open-end inputs of the start pack."""
     time = stamp(at)
-    flat = memory_pack._flat
+    flat = memory_pack.flat
     scope = f"general, project {flat(project[1])} ({project[0]}) and its epics"
     narrow = f'project="{project[0]}"'
     if epic:
@@ -145,8 +136,8 @@ def export(
             pack = e.detail
         blocks.append(pack)
     epic_id = epic[0] if epic else None
-    facts = memory_pack._select(conn, project[0], epic_id)
-    facts += memory_pack._epic_facts(conn, project[0], epic_id)
+    facts = memory_pack.select_facts(conn, project[0], epic_id)
+    facts += memory_pack.epic_facts(conn, project[0], epic_id)
     blocks.append(_facts_part(facts, offset, narrow))
     return "\n\n".join(blocks) + "\n"
 
@@ -159,7 +150,7 @@ def _entry(row, facts: dict) -> dict:
     if not reason and change in ("new", "replaced"):
         reason_of = (new or fact)["id"]
         doc = (new or fact)["doc"]
-        reason = doc.get("why") or f"source: {_source(doc)}"
+        reason = doc.get("why") or f"source: {memory.source_label(doc['source'])}"
     return {
         "id": fact["id"],
         "new_id": new["id"] if new else None,
@@ -206,7 +197,8 @@ def changes(
     for row in conn.execute(query):
         before = (row.before or {}).get("state")
         after = row.after["state"]
-        if before != after and (before in LIVE or after in LIVE):
+        states = memory.ACCEPTED_STATES
+        if before != after and (before in states or after in states):
             latest.setdefault(row.fact_id, row)
     new_ids = {
         row.after["doc"]["replaced_by"] for row in latest.values() if row.action == "replace"

@@ -2,7 +2,7 @@
 
 import json
 
-from test_mcp_http import app_client, call  # noqa: F401
+from test_mcp_http import call
 
 CANARY = "CANARY-tok-9f8e7d6c5b4a"
 SSH_CANARY = "CANARY-ssh-1a2b3c4d5e6f"
@@ -16,7 +16,7 @@ def _make(client, **extra) -> dict:
     return res.json()
 
 
-def test_crud_round_trip(app_client):  # noqa: F811
+def test_crud_round_trip(app_client):
     repo = _make(app_client, path_filter=["src/**"])
     assert repo["path_filter"] == ["src/**"]
     assert repo["has_credentials"] is False and repo["cred_kind"] == "none"
@@ -41,7 +41,7 @@ def test_crud_round_trip(app_client):  # noqa: F811
     assert app_client.delete(f"/api/v1/repos/{repo['id']}").status_code == 404
 
 
-def test_bad_clone_url_is_422(app_client):  # noqa: F811
+def test_bad_clone_url_is_422(app_client):
     for url in ("http://x/y.git", "file:///tmp/r", "/tmp/r", "git@host", "ssh://"):
         res = app_client.post("/api/v1/repos", json={"name": "r", "clone_url": url})
         assert res.status_code == 422, url
@@ -53,7 +53,7 @@ def test_bad_clone_url_is_422(app_client):  # noqa: F811
         assert res.status_code == 201, url
 
 
-def test_credentials_rotation_and_clear(app_client):  # noqa: F811
+def test_credentials_rotation_and_clear(app_client):
     repo = _make(app_client)
     url = f"/api/v1/repos/{repo['id']}/credentials"
     out = app_client.post(url, json={"token": CANARY}).json()
@@ -70,7 +70,7 @@ def test_credentials_rotation_and_clear(app_client):  # noqa: F811
     assert app_client.post("/api/v1/repos/nope/credentials", json={"token": "x"}).status_code == 404
 
 
-def test_canary_never_leaks(app_client):  # noqa: F811
+def test_canary_never_leaks(app_client):
     repo = _make(app_client)
     rid = repo["id"]
     url = f"/api/v1/repos/{rid}/credentials"
@@ -120,7 +120,7 @@ def test_canary_never_leaks(app_client):  # noqa: F811
     assert got["default_branch"] == "dev"
 
 
-def test_mcp_tools_round_trip(app_client):  # noqa: F811
+def test_mcp_tools_round_trip(app_client):
     created = json.loads(
         call(app_client, "create_repo", {**REPO, "path_filter": ["a/*"], "raw": True})
     )

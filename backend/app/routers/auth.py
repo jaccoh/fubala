@@ -143,13 +143,7 @@ def create_session(request: Request, response: Response) -> dict:
     if bearer:
         digest = token_hash(bearer)
         if digest in unrevoked_human_hashes(request.app.state.engine):
-            response.set_cookie(
-                SESSION_COOKIE,
-                human_session_value(digest),
-                httponly=True,
-                samesite="lax",
-                secure=secure,
-            )
+            _set_session_cookie(response, human_session_value(digest), secure)
             return {"ok": True, "cookie": SESSION_COOKIE}
 
     # prove knowledge of the API token, get the cookie in return
@@ -159,14 +153,14 @@ def create_session(request: Request, response: Response) -> dict:
     # never logged: a submitted Bearer is itself a secret)
     if not verify(bearer, stored):
         raise HTTPException(status_code=401, detail="authentication required")
-    _set_session_cookie(response, stored, secure)
+    _set_session_cookie(response, session_value(stored), secure)
     return {"ok": True, "cookie": SESSION_COOKIE}
 
 
-def _set_session_cookie(response: Response, token: str, secure: bool) -> None:
+def _set_session_cookie(response: Response, value: str, secure: bool) -> None:
     response.set_cookie(
         SESSION_COOKIE,
-        session_value(token),
+        value,
         httponly=True,
         samesite="lax",
         secure=secure,

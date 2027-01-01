@@ -1,4 +1,3 @@
-# ruff: noqa: F811
 """Land-time "merge main" starts from the story's own head and never pushes
 otherwise (bank PR #208); a merged PR without the approved files parks.
 
@@ -13,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
+from local_merge_helpers import BRANCH, SID, commit_file, git
 from sqlalchemy import create_engine
 from sqlmodel import Session, select
 
@@ -24,17 +24,7 @@ from app.models import Project, Story, StoryEvent, StoryStatus
 from app.routers import stories as stories_router
 from app.schemas import ConfirmLandedBody
 from tests.test_land_conflict_round import FakeGateway, NoCliRegistry
-from tests.test_local_merge_main import (  # noqa: F401
-    BRANCH,
-    SID,
-    _poll,
-    _SiteForge,
-    commit_file,
-    git,
-    merge_commits,
-    site,
-    world,
-)
+from tests.test_local_merge_main import _poll, _SiteForge
 
 A = "a" * 32
 B = "b" * 32

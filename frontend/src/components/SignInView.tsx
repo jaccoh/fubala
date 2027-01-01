@@ -30,8 +30,8 @@ export async function performSignIn(token: string): Promise<SignInOutcome> {
 
 /**
  * Sign-in gate shown when the API says 401: the browser has no session
- * cookie and is not on loopback. The operator pastes the API token once and
- * the backend mints the cookie; the page then reloads into the normal shell.
+ * cookie. The operator pastes the API or human token once and the backend
+ * mints the cookie; the page then reloads into the normal shell.
  */
 export function SignInView({ onCancel }: { onCancel?: () => void }) {
   const [token, setToken] = useState("");

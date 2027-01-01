@@ -37,7 +37,7 @@ Kind = Literal["owner_rule", "decision", "fact", "lesson", "open_point"]
 Scope = Literal["general", "project", "epic"]
 NonBlank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 FactText = Annotated[
-    str, StringConstraints(strip_whitespace=True, max_length=400, pattern=r"\w")
+    str, StringConstraints(strip_whitespace=True, max_length=memory.TEXT_LIMIT, pattern=r"\w")
 ]
 Phrasing = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)
@@ -165,8 +165,9 @@ class AcceptRulesIn(BaseModel):
 def _privileged_project(conn, role: str, by: str, project: str) -> str:
     """The project's id; 403 unless a human or its coordinator asks."""
     with Session(bind=conn) as db:
-        project_id = _resolve_project_ref(db, project)
-    if not memory._is_privileged(conn, role, by, "project", project_id, None):
+        found, _ = _scope(db, project, None)
+        project_id = found[0]
+    if not memory.is_privileged(conn, role, by, "project", project_id, None):
         raise HTTPException(403, "needs a human or the project's coordinator")
     return project_id
 
@@ -231,11 +232,11 @@ def remember_fact(payload: FactIn, request: Request, response: Response) -> dict
             if payload.scope == "project":
                 if not (payload.project or "").strip():
                     raise HTTPException(422, "project scope needs a project")
-                project_id = _resolve_project_ref(db, payload.project)
+                project_id = _scope(db, payload.project, None)[0][0]
             elif payload.scope == "epic":
-                if not payload.epic or db.get(Epic, payload.epic) is None:
+                if not (payload.epic or "").strip():
                     raise HTTPException(422, "epic scope needs an existing epic")
-                epic_id = payload.epic
+                epic_id = _scope(db, None, payload.epic)[1][0]
         doc = payload.model_dump(
             mode="json",
             include={
@@ -302,7 +303,10 @@ def search_memory(payload: SearchIn, request: Request) -> dict:
             filters.append(columns.scope == payload.scope)
         if payload.project:
             with Session(bind=conn) as db:
-                project_id = _resolve_project_ref(db, payload.project)
+                found, _ = _scope(db, payload.project, None)
+            if not found:
+                raise HTTPException(422, "Unknown or ambiguous project")
+            project_id = found[0]
             filters.append(columns.project_id == project_id)
             text_filters.append(memory.TEXT_PROJECT == project_id)
         if payload.epic:
@@ -337,6 +341,7 @@ def get_start_pack(
 ) -> dict:
     budget = budget or memory_pack.DEFAULT_BUDGETS[role]
     project, epic, story = ((v or "").strip() for v in (project, epic, story))
+    project_sent = bool(project)
     notices, story_text = [], ""
     found_project = found_epic = None
     coordinator = ""
@@ -345,27 +350,25 @@ def get_start_pack(
     with memory.transaction(engine) as conn:
         with Session(bind=conn) as db:
 
-            def get(model, ref: str):
-                return None if "\x00" in ref else db.get(model, ref)
-
             if story:
-                if row := get(Story, story):
-                    project = project or row.project_id or ""
+                if row := None if "\x00" in story else db.get(Story, story):
+                    project = project or (row.project_id or "").strip()
                     epic = epic or row.epic_id or ""
                     story_text = f"{row.title} {row.description} {row.acceptance}"
                 else:
                     notices.append("Unknown story")
             if project:
                 try:
-                    row = db.get(Project, _resolve_project_ref(db, project))
-                    found_project = (row.id, row.name)
-                    coordinator = (row.coordinator or "").strip()
+                    found_project, _ = _scope(db, project, None)
+                    coordinator = (db.get(Project, found_project[0]).coordinator or "").strip()
                 except HTTPException:
+                    if project_sent:
+                        raise
                     notices.append("Unknown or ambiguous project")
             if epic:
-                if row := get(Epic, epic):
-                    found_epic = (row.id, row.title)
-                else:
+                try:
+                    _, found_epic = _scope(db, None, epic)
+                except HTTPException:
                     notices.append("Unknown epic")
             enabled = db.exec(
                 select(Project).where(Project.enabled).order_by(Project.name, Project.id)
@@ -404,14 +407,20 @@ def _open_end_items(db: Session, coordinator: str, project_id: str) -> list[dict
 def _scope(
     db: Session, project: str | None, epic: str | None
 ) -> tuple[tuple[str, str] | None, tuple[str, str] | None]:
-    """(id, name) of `project` and `epic` for export and changes; blank is absent."""
+    """(id, name) of `project` and `epic`; blank is absent. The one lookup of this
+    file: its 422 never holds the value sent."""
     project, epic = (project or "").strip(), (epic or "").strip()
     found_project = found_epic = None
     if project:
         try:
             row = db.get(Project, _resolve_project_ref(db, project))
-        except HTTPException:
-            raise HTTPException(422, "Unknown or ambiguous project") from None
+        except HTTPException as e:
+            # without the quoted value; if it is not there, say nothing of the detail
+            quoted = f' "{project}"'
+            detail = "Unknown or ambiguous project"
+            if quoted in e.detail:
+                detail = e.detail.replace(quoted, "", 1)
+            raise HTTPException(422, detail) from None
         found_project = (row.id, row.name)
     if epic:
         row = None if "\x00" in epic else db.get(Epic, epic)

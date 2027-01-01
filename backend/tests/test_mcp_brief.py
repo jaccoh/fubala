@@ -1,6 +1,6 @@
 """MCP tools for the project brief (over the HTTP /mcp endpoint)."""
 
-from test_mcp_http import app_client, call, call_raw  # noqa: F401
+from test_mcp_http import call, call_raw
 
 
 def _project(client, name, root, enabled=True) -> dict:
@@ -12,7 +12,7 @@ def _project(client, name, root, enabled=True) -> dict:
     return project
 
 
-def test_brief_tools_round_trip(app_client, tmp_path):  # noqa: F811
+def test_brief_tools_round_trip(app_client, tmp_path):
     project = _project(app_client, "alpha", tmp_path)
     empty = call_raw(app_client, "get_project_brief", {"project": "alpha"})
     assert empty["version"] == 0 and "template" in empty
@@ -37,7 +37,7 @@ def test_brief_tools_round_trip(app_client, tmp_path):  # noqa: F811
     assert old["body"] == "## Owner rules\n- one\n"
 
 
-def test_update_project_brief_refuses_stale_base(app_client, tmp_path):  # noqa: F811
+def test_update_project_brief_refuses_stale_base(app_client, tmp_path):
     _project(app_client, "alpha", tmp_path)
     call(
         app_client,
@@ -60,7 +60,7 @@ def test_update_project_brief_refuses_stale_base(app_client, tmp_path):  # noqa:
     assert raw["current"]["version"] == 1
 
 
-def test_workspace_brief_lists_enabled_projects_only(app_client, tmp_path):  # noqa: F811
+def test_workspace_brief_lists_enabled_projects_only(app_client, tmp_path):
     on = _project(app_client, "alpha", tmp_path / "a")
     _project(app_client, "bravo", tmp_path / "b")
     off = _project(app_client, "charlie", tmp_path / "c", enabled=False)

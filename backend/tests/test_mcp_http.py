@@ -3,15 +3,12 @@
 import json
 import logging
 
-import pytest
-from fastapi.testclient import TestClient
 from headless_helpers import wait_for_status
 from test_stories import (
     create_story,
 )
 
 from app.brief import approx_tokens
-from app.main import create_app
 from app.mcp_tools import INSTRUCTIONS_PATH, INSTRUCTIONS_TOKEN_BUDGET, ROUTE_TOOLS
 
 HEADERS = {"Accept": "application/json, text/event-stream"}
@@ -48,14 +45,6 @@ def call_raw(client, name, arguments, bearer=None):
     return json.loads(call(client, name, {**arguments, "raw": True}, bearer))
 
 
-@pytest.fixture
-def app_client(tmp_path, monkeypatch, gateway):
-    monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "mcp.db"))
-    with TestClient(create_app(gateway=gateway)) as c:
-        c.patch("/api/v1/settings", json={"story_poll_interval": 0.05, "default_model": "echo/dev"})
-        yield c
-
-
 def parked_story(client, **body) -> dict:
     """A story waiting at the spec gate, with the runner stopped so it stays."""
     story = create_story(client, **body)
@@ -71,6 +60,23 @@ def test_tools_list_returns_every_routed_tool(app_client):
     names = {t["name"] for t in body_of(res)["result"]["tools"]}
     assert set(ROUTE_TOOLS.values()) <= names
     assert "story_action" in names
+
+
+def test_search_memory_asks_for_more_phrasings(app_client):
+    tools = body_of(rpc(app_client, "tools/list"))["result"]["tools"]
+    (tool,) = [t for t in tools if t["name"] == "search_memory"]
+    text = " ".join(tool["description"].split())
+    for part in (
+        "4 to 6 phrasings of 3 to 8 words",
+        "the question in everyday Dutch",
+        "the same in English",
+        "technical English terms",
+        "one or two likely English story titles",
+        "Put synonyms in separate phrasings",
+        "because the best single phrasing counts and its matched words add up",
+        "1 to 6 phrasings of at most 200 characters",
+    ):
+        assert part in text, part
 
 
 def test_mcp_path_has_no_redirect(app_client):

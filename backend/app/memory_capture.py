@@ -16,6 +16,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Connection, Engine
 
 from . import memory
+from .event_data import parse_event_data, read_event_data
 from .guardrails import secret_pattern_name
 from .memory_models import memory_captures, memory_facts
 from .models import (
@@ -35,7 +36,6 @@ INTERVAL = 30.0  # seconds between sweeps
 PAGE = 500
 SETTLE = timedelta(minutes=15)
 POSITION_KEY = "memory_capture"  # its own AppSetting row
-TEXT_LIMIT = 400
 LANDING_PAGE = 100  # landing candidates per transaction of the start step
 # the prefixes of the notes runner.py writes when it parks a rejected story
 CODE_PARK = re.compile(r"code review rejected \d+ times in a row: ")
@@ -118,17 +118,10 @@ def _utc(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
-def _json(raw: str | None):
-    try:
-        return json.loads(raw or "{}")
-    except (ValueError, RecursionError):
-        return None
-
-
 def _clean(value: str) -> str:
-    """Storable in Postgres and at most TEXT_LIMIT characters."""
-    value = re.sub("[\x00\ud800-\udfff]", "\ufffd", value).strip()
-    return value if len(value) <= TEXT_LIMIT else value[: TEXT_LIMIT - 3] + "..."
+    """Storable in Postgres and at most memory.TEXT_LIMIT characters."""
+    value = memory.UNSTORABLE.sub("\ufffd", value).strip()
+    return value if len(value) <= memory.TEXT_LIMIT else value[: memory.TEXT_LIMIT - 3] + "..."
 
 
 def _previous(conn: Connection, row) -> tuple[str, dict] | None:
@@ -141,13 +134,15 @@ def _previous(conn: Connection, row) -> tuple[str, dict] | None:
     ).first()
     if found is None:
         return None
-    data = _json(found.data)
-    return found.kind, data if isinstance(data, dict) else {}
+    return found.kind, read_event_data(found.data)
 
 
 def _spec_reason(history: str | None, at: datetime) -> str:
     """The reason of the last rejected spec_history row at or before `at`."""
-    rows = _json(history)
+    try:
+        rows = json.loads(history or "[]")
+    except (ValueError, RecursionError):
+        rows = []
     for entry in reversed(rows if isinstance(rows, list) else []):
         try:
             if entry["verdict"] == "rejected" and _utc(
@@ -179,8 +174,7 @@ def _discard(conn: Connection, row):
         .order_by(events.c.id.desc())
     )
     for event in earlier:
-        data = _json(event.data)
-        if isinstance(data, dict) and data.get("discarded"):
+        if read_event_data(event.data).get("discarded"):
             query = query.where(records.c.created_at > event.created_at)
             break
     return conn.execute(query.order_by(records.c.id.desc()).limit(1)).first()
@@ -198,8 +192,7 @@ def _asked_again(conn: Connection, row, words: str) -> bool:
         )
     )
     return any(
-        isinstance(data := _json(raw), dict)
-        and data.get("ask") == "set"
+        (data := read_event_data(raw)).get("ask") == "set"
         and data.get("asked_words") == words
         for raw in later
     )
@@ -293,8 +286,8 @@ def _asked_before(conn: Connection, source: dict, quote: str) -> bool:
 
 def _capture(conn: Connection, source: str, row, owner: str, secrets: list[str]) -> None:
     """Handle one event not yet in the ledger."""
-    data = _json(row.data)
-    if not isinstance(data, dict):
+    data = parse_event_data(row.data)
+    if data is None:
         return
     previous = None
     if source == "story" and row.kind in ("note", "ai_review"):
@@ -437,9 +430,8 @@ def sweep(engine: Engine) -> None:
 
 def accept_landings(engine: Engine) -> int:
     """Make one page of untouched landing candidates current; returns how many."""
-    columns = [col for col in memory_facts.c if col.name != "tsv"]
     query = (
-        select(*columns)
+        select(*memory.FACT_COLUMNS)
         .where(memory_facts.c.state == "candidate", memory.IS_LANDING, ~memory.PROCESSED)
         .order_by(memory_facts.c.id)
         .limit(LANDING_PAGE)
@@ -448,7 +440,7 @@ def accept_landings(engine: Engine) -> int:
     with memory.transaction(engine) as conn:
         facts = [dict(row) for row in conn.execute(query).mappings()]
         for fact in facts:
-            memory._save(
+            memory.save_fact(
                 conn,
                 "accept",
                 fact,

@@ -1622,6 +1622,79 @@ def test_realign_pushed_worktree_states(tmp_path):
     )
 
 
+def _stale_worktree(tmp_path):
+    """(repo, pushed_sha, wt): a pushed story whose worktree sits on main."""
+    repo, _bare, pushed = _pushed_story_branch(tmp_path)
+    return repo, pushed, _reset_worktree_to_main(repo, "story1")
+
+
+def _wip_refs(repo: str) -> list[str]:
+    return _git_out(
+        repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/fubala-wip/"
+    ).split()
+
+
+def _commit_in(wt: Path, path: str) -> str:
+    (wt / path).write_text("LOCAL = 1\n")
+    _git_out(str(wt), "add", "-A")
+    _git_out(str(wt), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "local")
+    return _git_out(str(wt), "rev-parse", "HEAD")
+
+
+def test_realign_pushed_worktree_saves_a_local_commit(tmp_path):
+    repo, pushed, wt = _stale_worktree(tmp_path)
+    local = _commit_in(wt, "local.py")
+    assert workspaces.realign_pushed_worktree(repo, "story1", pushed, None)[0] is True
+    assert _wip_refs(repo) == [f"fubala-wip/story1-{local[:12]}"]
+    assert _git_out(repo, "rev-parse", _wip_refs(repo)[0]) == local
+    assert _is_ancestor(str(wt), pushed, "HEAD")
+
+
+def test_realign_pushed_worktree_saves_unsaved_files(tmp_path):
+    repo, pushed, wt = _stale_worktree(tmp_path)
+    (wt / "new.py").write_text("NEW = 1\n")
+    (wt / "README.md").write_text("# edited\n")
+    assert workspaces.realign_pushed_worktree(repo, "story1", pushed, None)[0] is True
+    [wip] = _wip_refs(repo)
+    assert _git_out(repo, "show", f"{wip}:new.py") == "NEW = 1"
+    assert _git_out(repo, "show", f"{wip}:README.md") == "# edited"
+
+
+def test_realign_pushed_worktree_clean_at_target_tip_saves_nothing(tmp_path):
+    repo, _bare, pushed = _pushed_story_branch(tmp_path)
+    _advance_origin_main(repo)
+    _reset_worktree_to_main(repo, "story1")
+    assert workspaces.realign_pushed_worktree(repo, "story1", pushed, None)[0] is True
+    assert _wip_refs(repo) == []
+
+
+def test_realign_pushed_worktree_saves_the_branch_of_a_detached_head(tmp_path):
+    repo, pushed, wt = _stale_worktree(tmp_path)
+    local = _commit_in(wt, "local.py")
+    _git_out(str(wt), "checkout", "-q", "--detach", "main")
+    assert workspaces.realign_pushed_worktree(repo, "story1", pushed, None)[0] is True
+    [wip] = _wip_refs(repo)
+    assert _git_out(repo, "rev-parse", wip) == local
+
+
+def test_realign_pushed_worktree_failed_save_changes_nothing(tmp_path):
+    repo, pushed, wt = _stale_worktree(tmp_path)
+    local = _commit_in(wt, "local.py")
+    (wt / "new.py").write_text("NEW = 1\n")
+    (wt / "README.md").write_text("# edited\n")
+    status = _git_out(str(wt), "status", "--porcelain")
+    # a branch named fubala-wip: git cannot create fubala-wip/...
+    _git_out(repo, "branch", "fubala-wip", "main")
+    with pytest.raises(workspaces.WorkspaceError):
+        workspaces.realign_pushed_worktree(repo, "story1", pushed, None)
+    assert _git_out(str(wt), "rev-parse", "HEAD") == local
+    assert _git_out(repo, "rev-parse", "fubala/story1") == local
+    assert _git_out(str(wt), "status", "--porcelain") == status
+    assert (wt / "local.py").read_text() == "LOCAL = 1\n"
+    assert (wt / "new.py").read_text() == "NEW = 1\n"
+    assert (wt / "README.md").read_text() == "# edited\n"
+
+
 def _gate_with_stale_worktree(client, repo, server, token_file):
     pid = _push_project(client, repo, server, token_file)
     sid = client.post(

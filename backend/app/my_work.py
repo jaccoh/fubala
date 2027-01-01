@@ -13,9 +13,10 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, time, timedelta
 
 from sqlalchemy import select as sa_select
+from sqlalchemy.orm import load_only
 from sqlmodel import Session, col, select
 
-from . import finish, memory_batch, memory_contradictions
+from . import finish, memory, memory_batch, memory_contradictions
 from . import refs as story_refs
 from .coordinator_lines import coordinator_lines
 from .live import newest_build, project_repos
@@ -79,6 +80,46 @@ _FINISHED = ("live", "dropped")
 # least advanced first
 _ASK_RANK = {"building": 0, "merged": 1, "off": 2, "shadow": 3, "live": 4}
 _UNCONFIRMED = "delivered, not confirmed in use"
+# every short column this module and its helpers read; long texts are loaded
+# by id with _load_texts
+_COLUMNS = (
+    Story.id,
+    Story.title,
+    Story.status,
+    Story.kind,
+    Story.project_id,
+    Story.epic_id,
+    Story.priority,
+    Story.depends_on,
+    Story.refs,
+    Story.created_at,
+    Story.updated_at,
+    Story.landed_sha,
+    Story.merged_sha,
+    Story.live_at,
+    Story.live_when,
+    Story.live_when_state,
+    Story.live_when_since,
+    Story.live_when_by,
+    Story.no_code_reason,
+    Story.fail_kind,
+    Story.wait_until,
+    Story.wait_reason,
+    Story.waiting_on,
+    Story.waiting_question,
+    Story.waiting_since,
+    Story.asked_by,
+    Story.asked_at,
+    Story.asked_words,
+    Story.done_when,
+    Story.fulfilled_at,
+    Story.ask_dropped_at,
+    Story.ask_dropped_reason,
+    Story.consumer_story_id,
+    Story.parent_story_id,
+    Story.assignee,
+    Story.due,
+)
 
 
 class UnknownNameError(LookupError):
@@ -91,6 +132,21 @@ class UnknownNameError(LookupError):
 def _chunks(ids: list[str]):
     for i in range(0, len(ids), _CHUNK):
         yield ids[i : i + _CHUNK]
+
+
+def my_work_options():
+    """Loader option: reading any other column raises instead of querying."""
+    return load_only(*_COLUMNS, raiseload=True)
+
+
+def _load_texts(db: Session, stories: list[Story], *columns) -> None:
+    """Fill the named columns of `stories`, which are already in the session."""
+    for part in _chunks([s.id for s in stories]):
+        db.exec(
+            select(Story)
+            .where(col(Story.id).in_(part))
+            .options(load_only(Story.id, *columns, raiseload=True))
+        ).all()
 
 
 def _status_rows(db: Session, ids: list[str]) -> list[tuple[str, dict, datetime]]:
@@ -329,7 +385,7 @@ def unfinished_owner_ask(db: Session, ask: Story | Epic) -> str | None:
     """The state of an owner ask that is not live (so cannot be fulfilled), else None."""
     if not _is_owner_ask({"asked_by": ask.asked_by}, _owner_name(db)):
         return None
-    stories = list(db.exec(select(Story)).all())
+    stories = list(db.exec(select(Story).options(my_work_options())).all())
     state = AskStates(db, stories, [ask]).of(ask).state
     return None if state == "live" else state
 
@@ -539,9 +595,11 @@ def _train_items(
     member_ids = {b.id: json.loads(b.story_ids or "[]") for b in red}
     all_members = sorted({m for ids in member_ids.values() for m in ids})
     member_status = {
-        s.id: s.status
+        story_id: status
         for part in _chunks(all_members)
-        for s in db.exec(select(Story).where(col(Story.id).in_(part))).all()
+        for story_id, status in db.exec(
+            select(Story.id, Story.status).where(col(Story.id).in_(part))
+        ).all()
     }
     latest: dict[str, StoryEvent] = {}
     for part in _chunks(all_members):
@@ -633,9 +691,10 @@ def _review_cycle_stuck_items(
             continue
         project_stories = [s for s in mine if s.project_id == cycle.project_id]
         tree = cycle_members(project_stories, root.id)
-        for s in project_stories:
-            if s.id == root.id or s.id not in tree:
-                continue
+        members = [s for s in project_stories if s.id != root.id and s.id in tree]
+        stopped = (StoryStatus.FAILED, StoryStatus.HUMAN_REVIEW)
+        _load_texts(db, [s for s in members if s.status in stopped], Story.error)
+        for s in members:
             land_failed = s.status == StoryStatus.HUMAN_REVIEW and (s.error or "").startswith(
                 "land failed:"
             )
@@ -772,64 +831,72 @@ def _doubtful_fact_items(
 ) -> list[dict]:
     """One item per project for the doubtful facts and the owner rules whose
     source changed; general facts (and epic facts without a linked project)
-    form one item without a project."""
+    form one item without a project. A memory error leaves the items out."""
     if db.get_bind().dialect.name != "postgresql":
         return []
-    c = memory_facts.c
-    query = (
-        sa_select(c.id, c.scope, c.project_id, c.epic_id, c.kind, c.state, c.doc, c.updated_at)
-        .where(c.state.in_(("current", "doubtful")))
-        .order_by(c.updated_at, c.id)
-    )
-    partners = memory_contradictions.partners(db.connection())
-
-    def only_contradicted(f) -> bool:
-        causes = f.doc.get("doubt_causes") or []
-        mine = all(c.startswith(memory_contradictions.CAUSE) for c in causes)
-        return bool(causes) and mine and f.id in partners
-
-    facts = [
-        f
-        for f in db.connection().execute(query)
-        if (f.state == "doubtful" and not only_contradicted(f))
-        or (f.kind == "owner_rule" and f.doc.get("source_note"))
-    ]
-    if not facts:
-        return []
-    links: dict[str, list[str]] = {}
-    for link in db.exec(select(EpicProject)).all():
-        links.setdefault(link.epic_id, []).append(link.project_id)
-    sees_general = any(p.enabled and p.id in my_projects for p in projects)
-    grouped: dict[str | None, list] = {}
-    for f in facts:
-        if f.scope == "project":
-            targets = [f.project_id]
-        else:
-            targets = links.get(f.epic_id) or [None]
-        for pid in targets:
-            if pid in my_projects or (pid is None and sees_general):
-                grouped.setdefault(pid, []).append(f)
-
-    out = []
-    for pid, found in grouped.items():
-        lines = [
-            f"{f.id} {f.doc.get('doubt_reason') or f.doc.get('source_note') or ''}"
-            for f in found[:DOUBTFUL_DETAIL_MAX]
-        ]
-        out.append(
-            build_item(
-                "doubtful_facts",
-                found[0].updated_at,
-                "Confirm, replace or retire",
-                story_id=None,
-                epic_id=None,
-                project_id=pid,
-                title=f"Memory facts to settle: {len(found)}",
-                link="",
-                detail="\n".join(" ".join(line.split()) for line in lines),
-            )
+    try:
+        c = memory_facts.c
+        query = (
+            sa_select(c.id, c.scope, c.project_id, c.epic_id, c.kind, c.state, c.doc, c.updated_at)
+            .where(c.state.in_(memory.ACCEPTED_STATES))
+            .order_by(c.updated_at, c.id)
         )
-    return out
+        # a savepoint: a failed query must not spoil the rest of the session
+        with db.begin_nested():
+            partners = memory_contradictions.partners(db.connection())
+            rows = db.connection().execute(query).all()
+            epic_links = db.exec(select(EpicProject)).all()
+
+        def only_contradicted(f) -> bool:
+            causes = f.doc.get("doubt_causes") or []
+            mine = all(c.startswith(memory_contradictions.CAUSE) for c in causes)
+            return bool(causes) and mine and f.id in partners
+
+        facts = [
+            f
+            for f in rows
+            if (f.state == "doubtful" and not only_contradicted(f))
+            or (f.kind == "owner_rule" and f.doc.get("source_note"))
+        ]
+        if not facts:
+            return []
+        links: dict[str, list[str]] = {}
+        for link in epic_links:
+            links.setdefault(link.epic_id, []).append(link.project_id)
+        sees_general = any(p.enabled and p.id in my_projects for p in projects)
+        grouped: dict[str | None, list] = {}
+        for f in facts:
+            if f.scope == "project":
+                targets = [f.project_id]
+            else:
+                targets = links.get(f.epic_id) or [None]
+            for pid in targets:
+                if pid in my_projects or (pid is None and sees_general):
+                    grouped.setdefault(pid, []).append(f)
+
+        out = []
+        for pid, found in grouped.items():
+            lines = [
+                f"{f.id} {f.doc.get('doubt_reason') or f.doc.get('source_note') or ''}"
+                for f in found[:DOUBTFUL_DETAIL_MAX]
+            ]
+            out.append(
+                build_item(
+                    "doubtful_facts",
+                    found[0].updated_at,
+                    "Confirm, replace or retire",
+                    story_id=None,
+                    epic_id=None,
+                    project_id=pid,
+                    title=f"Memory facts to settle: {len(found)}",
+                    link="",
+                    detail="\n".join(" ".join(line.split()) for line in lines),
+                )
+            )
+        return out
+    except Exception:  # noqa: BLE001 - my_work never breaks on the memory
+        log.exception("doubtful facts left out of my_work")
+        return []
 
 
 def _memory_items(
@@ -896,13 +963,12 @@ def _memory_items(
 
 def _contradiction_fact(fact: dict) -> dict:
     source = fact["doc"].get("source") or {}
-    said = " ".join(str(source[k]) for k in ("type", "id") if source.get(k))
     row = {
         "id": fact["id"],
         "kind": fact["kind"],
         "text": fact["doc"]["text"],
         "story_id": source.get("id") if source.get("type") == "story" else None,
-        "source": said,
+        "source": memory.source_label(source, dated=False),
         "date": source.get("date"),
     }
     if fact["kind"] == "owner_rule":
@@ -978,7 +1044,7 @@ def build_my_work(db: Session, as_name: str, now: datetime) -> dict:
     project_names = {p.id: p.name for p in projects}
     my_projects = {p.id for p in projects if (p.coordinator or "").strip() == as_name}
 
-    stories = list(db.exec(select(Story)).all())
+    stories = list(db.exec(select(Story).options(my_work_options())).all())
     mine = [s for s in stories if s.project_id in my_projects]
 
     gates = [s for s in mine if s.status == StoryStatus.HUMAN_REVIEW] if is_coord else []
@@ -1036,6 +1102,10 @@ def build_my_work(db: Session, as_name: str, now: datetime) -> dict:
     events = _status_events(db, [s.id for s in gates + fails + ready])
     dep_events = _status_events(db, all_deps)
     approved = _approved_ids(db, [s.id for s in gates])
+
+    _load_texts(db, gates + fails, Story.error)
+    code_specs = [s for s in gates if s.kind == StoryKind.CODE and s.id not in approved]
+    _load_texts(db, code_specs, Story.spec)
 
     targets = epic_targets(db)
 

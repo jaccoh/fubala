@@ -83,10 +83,10 @@ def _flatten(messages: list[dict]) -> tuple[str | None, str]:
     return system or None, text
 
 
-async def _spawn(
-    argv: list[str], *, env: dict[str, str], cwd: str, stdin: bytes, timeout: float
-) -> tuple[int, bytes, bytes]:
-    """Run the CLI in its own session; kill the whole group on timeout.
+async def _start_cli(
+    argv: list[str], *, env: dict[str, str], cwd: str, stdin: bytes, limit: int = 64 * 1024
+) -> asyncio.subprocess.Process:
+    """Start the CLI in its own session; `limit` is the pipes' stream buffer.
 
     stdin is an unnamed temp file, complete before the child starts: the CLI
     waits only 3s for it, and a pipe written from a lagging event loop is late."""
@@ -101,7 +101,16 @@ async def _spawn(
             env=env,
             cwd=cwd,
             start_new_session=True,
+            limit=limit,
         )
+    return proc
+
+
+async def _spawn(
+    argv: list[str], *, env: dict[str, str], cwd: str, stdin: bytes, timeout: float
+) -> tuple[int, bytes, bytes]:
+    """Run the CLI in its own session; kill the whole group on timeout."""
+    proc = await _start_cli(argv, env=env, cwd=cwd, stdin=stdin)
     try:
         out, err = await asyncio.wait_for(proc.communicate(), timeout)
     except TimeoutError:
@@ -121,19 +130,9 @@ async def _spawn_streaming(
     """Like _spawn, but reads stdout line by line into a usage tally and kills
     the group once it passes `ceiling` (TokenCeilingHit). The returned stdout
     is every line read."""
-    with tempfile.TemporaryFile() as prompt_file:
-        prompt_file.write(stdin)
-        prompt_file.seek(0)
-        proc = await asyncio.create_subprocess_exec(
-            *argv,
-            stdin=prompt_file,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
-            cwd=cwd,
-            start_new_session=True,
-            limit=64 * 1024 * 1024,
-        )
+    proc = await _start_cli(
+        argv, env=env, cwd=cwd, stdin=stdin, limit=64 * 1024 * 1024
+    )
     tally = hx.UsageTally()
     lines: list[bytes] = []
     assert proc.stdout and proc.stderr

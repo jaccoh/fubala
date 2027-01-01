@@ -2,7 +2,7 @@
 
 from fastapi.testclient import TestClient
 from sqlmodel import Session, select
-from test_mcp_http import app_client, call, call_raw  # noqa: F401
+from test_mcp_http import call, call_raw
 
 from app.db import init_db
 from app.main import create_app
@@ -33,7 +33,7 @@ def _ids(c, headers=None):
     return [e["id"] for e in c.get(URL, headers=headers).json()["epics"]]
 
 
-def test_order_maintenance_first_closed_last(app_client):  # noqa: F811
+def test_order_maintenance_first_closed_last(app_client):
     c = app_client
     _seed(c.app.state.engine)
     d = c.get(URL).json()
@@ -43,7 +43,7 @@ def test_order_maintenance_first_closed_last(app_client):  # noqa: F811
     assert c.get("/api/v1/projects/nope/epics").status_code == 404
 
 
-def test_counts_every_status_and_project_scope(app_client):  # noqa: F811
+def test_counts_every_status_and_project_scope(app_client):
     c = app_client
     c.portal.call(c.app.state.story_runner.stop)  # no pickup may move a seeded status
     _seed(c.app.state.engine)
@@ -60,7 +60,7 @@ def test_every_status_is_bucketed():
     assert set(StoryStatus.ALL) <= set(EPIC_COUNT_BUCKET)
 
 
-def test_rank_moves_and_isolates_other_project(app_client):  # noqa: F811
+def test_rank_moves_and_isolates_other_project(app_client):
     c = app_client
     _seed(c.app.state.engine)
     r = c.put(f"{URL}/e3/rank", json={"rank": 1})
@@ -74,7 +74,7 @@ def test_rank_moves_and_isolates_other_project(app_client):  # noqa: F811
     assert c.put(f"{URL}/e3/rank", json={"rank": 0}).status_code == 422
 
 
-def test_rank_errors(app_client):  # noqa: F811
+def test_rank_errors(app_client):
     c = app_client
     _seed(c.app.state.engine)
     assert c.put(f"{URL}/m/rank", json={"rank": 1}).status_code == 409
@@ -99,7 +99,7 @@ def test_agent_gets_403(tmp_path, monkeypatch):
         assert c.put(f"{URL}/e1/rank", json={"rank": 2}, headers=human).status_code == 200
 
 
-def test_mcp_tools(app_client):  # noqa: F811
+def test_mcp_tools(app_client):
     c = app_client
     _seed(c.app.state.engine)
     text = call(c, "list_project_epics", {"project_id": "pa"})
@@ -123,7 +123,7 @@ def _add_stories(engine, *specs):
         db.commit()
 
 
-def test_ready_to_close_and_next_planned(app_client):  # noqa: F811
+def test_ready_to_close_and_next_planned(app_client):
     c = app_client
     _seed(c.app.state.engine)
     _set_limit(c.app.state.engine, 1)
@@ -138,7 +138,7 @@ def test_ready_to_close_and_next_planned(app_client):  # noqa: F811
         assert db.get(Epic, "e1").state == "active" and db.get(Epic, "e2").state == "planned"
 
 
-def test_zero_stories_not_ready_and_limit_reached_no_next(app_client):  # noqa: F811
+def test_zero_stories_not_ready_and_limit_reached_no_next(app_client):
     c = app_client
     _seed(c.app.state.engine)
     _set_limit(c.app.state.engine, 1)
@@ -150,7 +150,7 @@ def test_zero_stories_not_ready_and_limit_reached_no_next(app_client):  # noqa: 
     assert d["epics"][1]["ready_to_close"] is False and d["next_planned"] is None
 
 
-def test_other_linked_project_open_story_blocks_ready(app_client):  # noqa: F811
+def test_other_linked_project_open_story_blocks_ready(app_client):
     c = app_client
     _seed(c.app.state.engine)
     _add_stories(c.app.state.engine, ("e1", "pa", "done"), ("e1", "pb", "queued"))
@@ -158,7 +158,7 @@ def test_other_linked_project_open_story_blocks_ready(app_client):  # noqa: F811
     assert e1["ready_to_close"] is False
 
 
-def test_mcp_ready_marker_and_offer(app_client):  # noqa: F811
+def test_mcp_ready_marker_and_offer(app_client):
     c = app_client
     _seed(c.app.state.engine)
     _add_stories(c.app.state.engine, ("e1", "pa", "done"))

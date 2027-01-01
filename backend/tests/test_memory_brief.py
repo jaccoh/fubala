@@ -330,14 +330,14 @@ def test_the_grant_raises_the_cap_in_its_own_week(client, monkeypatch):
     client.patch("/api/v1/settings", json={"memory_weekly_token_cap": 10})
     engine = client.app.state.engine
     assert client.get(f"{BASE}/batch").json()["extra"] == 5000
-    plan = memory_batch.prepare(engine, "m", 10)
+    plan = memory_batch.prepare(engine, 10)
     assert plan.remaining == 5010
     with pytest.raises(memory_batch.CapReached):
-        memory_batch.prepare(engine, "m", 0)
+        memory_batch.prepare(engine, 0)
     at[0] += timedelta(weeks=1)
     assert client.get(f"{BASE}/batch").json()["extra"] == 0
     with pytest.raises(memory_batch.CapReached):
-        memory_batch.prepare(engine, "m", 10)
+        memory_batch.prepare(engine, 10)
 
 
 def test_mcp_tools(client):

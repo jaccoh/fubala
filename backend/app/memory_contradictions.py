@@ -20,7 +20,7 @@ CAUSE = "contradiction:"
 
 def is_rule(fact: dict) -> bool:
     """An owner rule that binds: candidates do not."""
-    return fact["kind"] == "owner_rule" and fact["state"] in ("current", "doubtful")
+    return fact["kind"] == "owner_rule" and fact["state"] in memory.ACCEPTED_STATES
 
 
 def quote_date(fact: dict) -> date | None:
@@ -97,7 +97,7 @@ def _apply_rules(conn: Connection, pair_id: str, a: dict, b: dict, by: str, role
             "doubt_reason": " ".join(filter(None, (earlier, said))),
         }
         other.update(
-            memory._save(
+            memory.save_fact(
                 conn, "doubt", other, by, role, state="doubtful", doc=doc, reason=said
             )
         )
@@ -122,7 +122,7 @@ def report(conn: Connection, fact: dict, other: dict, by: str, role: str) -> boo
     if pair_id is None:
         return False
     after = {**fact, "updated_at": datetime.now(UTC)}
-    memory._log(conn, "contradict", fact, after, by, role, f"contradicts {other['id']}")
+    memory.log_change(conn, "contradict", fact, after, by, role, f"contradicts {other['id']}")
     _apply_rules(conn, pair_id, fact, other, by, role)
     return True
 
@@ -130,7 +130,7 @@ def report(conn: Connection, fact: dict, other: dict, by: str, role: str) -> boo
 def reapply(conn: Connection, fact: dict, by: str, role: str) -> None:
     """A candidate became an owner rule: its pairs mean something new."""
     for pair in unsettled(conn, fact["id"]):
-        other = memory._locked(conn, _other(pair, fact["id"]))
+        other = memory.lock_fact(conn, _other(pair, fact["id"]))
         _apply_rules(conn, pair["id"], fact, other, by, role)
 
 
@@ -139,7 +139,7 @@ def guard(conn: Connection, fact: dict) -> None:
     if is_rule(fact):
         return
     for pair in unsettled(conn, fact["id"]):
-        other = memory._locked(conn, _other(pair, fact["id"]))
+        other = memory.lock_fact(conn, _other(pair, fact["id"]))
         if is_rule(other):
             raise HTTPException(
                 409,
@@ -152,7 +152,7 @@ def _release(conn: Connection, pair: dict, by: str, role: str) -> None:
     """Take this pair's doubt off the facts that survive it."""
     cause = CAUSE + pair["id"]
     for fact_id in (pair["first_id"], pair["second_id"]):
-        fact = memory._locked(conn, fact_id)
+        fact = memory.lock_fact(conn, fact_id)
         if fact is None or fact["state"] != "doubtful":
             continue
         causes = fact["doc"].get("doubt_causes") or []
@@ -163,10 +163,10 @@ def _release(conn: Connection, pair: dict, by: str, role: str) -> None:
             said = _said(_other(pair, fact_id))
             reason = " ".join((fact["doc"].get("doubt_reason") or "").replace(said, "").split())
             doc = {"doubt_causes": left, "doubt_reason": reason}
-            memory._save(conn, "settle", fact, by, role, doc=doc)
+            memory.save_fact(conn, "settle", fact, by, role, doc=doc)
         else:
             doc = {"doubt_causes": [], "doubt_reason": None}
-            memory._save(conn, "confirm", fact, by, role, state="current", doc=doc)
+            memory.save_fact(conn, "confirm", fact, by, role, state="current", doc=doc)
 
 
 def on_gone(conn: Connection, fact: dict, by: str, role: str, reason: str | None) -> None:
@@ -194,10 +194,10 @@ def settle(
     if pair is None:
         raise HTTPException(404, "contradiction not found")
     # facts before the pair, the order every other writer takes them in
-    facts = {i: memory._locked(conn, i) for i in (pair["first_id"], pair["second_id"])}
+    facts = {i: memory.lock_fact(conn, i) for i in (pair["first_id"], pair["second_id"])}
     pair = dict(conn.execute(query.with_for_update()).mappings().one())
     for fact in facts.values():
-        if not memory._is_privileged(
+        if not memory.is_privileged(
             conn, role, by, fact["scope"], fact["project_id"], fact["epic_id"]
         ):
             raise HTTPException(403, "settling needs a human or a coordinator of both scopes")
@@ -221,7 +221,7 @@ def settle(
         _close(conn, pair_id, action, reason, by)
         for fact in facts.values():
             after = {**fact, "updated_at": datetime.now(UTC)}
-            memory._log(conn, "keep_both", fact, after, by, role, reason, owner)
+            memory.log_change(conn, "keep_both", fact, after, by, role, reason, owner)
         _release(conn, pair, by, role)
         return _view(conn, pair_id)
 
@@ -248,15 +248,15 @@ def settle(
         state = "replaced"
     else:
         doc, state = None, "retired"
-    memory._save(
+    memory.save_fact(
         conn, action, lost, by, role, state=state, doc=doc, reason=reason, owner=owner
     )
     _release(conn, pair, by, role)
     if accepted:
-        won = memory._save(
+        won = memory.save_fact(
             conn,
             "accept",
-            memory._locked(conn, won["id"]),
+            memory.lock_fact(conn, won["id"]),
             by,
             role,
             state="current",
@@ -271,6 +271,6 @@ def _view(conn: Connection, pair_id: str) -> dict:
     query = select(memory_contradictions).where(memory_contradictions.c.id == pair_id)
     pair = dict(conn.execute(query).mappings().one())
     facts = [
-        memory.present(memory._locked(conn, i)) for i in (pair["first_id"], pair["second_id"])
+        memory.present(memory.lock_fact(conn, i)) for i in (pair["first_id"], pair["second_id"])
     ]
     return {**{k: pair[k] for k in ("id", "state", "outcome", "reason", "by")}, "facts": facts}

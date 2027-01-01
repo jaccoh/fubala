@@ -26,8 +26,9 @@ SQLITE_BUSY_TIMEOUT_S = 30
 #     anyio threadpool tokens (sync endpoints, the auth middleware)   40
 #   + asyncio default executor max_workers, min(32, cpu + 4)          32
 #   + runner gitea pool (_gitea_pool)                                   2
+#   + runner memory pool (_memory_pool)                                 1
 #   + loop-side runner code (one session, one nested settings read)     2
-#   = 76 = POOL_SIZE + POOL_MAX_OVERFLOW
+#   = 77 = POOL_SIZE + POOL_MAX_OVERFLOW
 # The /health readiness thread (single-flight) is not counted: it runs on its
 # own NullPool engine (make_ready_engine), never on a shared-pool slot.
 # Slots already cap the work and SQLite connections are cheap, so the pool is

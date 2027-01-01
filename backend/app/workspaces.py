@@ -1500,8 +1500,10 @@ def realign_pushed_worktree(
 ) -> tuple[bool, str | None, str, str]:
     """Realign an EXISTING worktree whose HEAD lacks the story's `pushed_sha`
     (an old reject reset it to main) onto the remote story branch, then merge
-    the target in like `resume_pushed_worktree`. Whatever the stale worktree
-    held is dropped; the old HEAD is returned for the audit note.
+    the target in like `resume_pushed_worktree`. Own work (commits and unsaved
+    files) is saved under fubala-wip/ before the reset; a clean worktree
+    already on the target saves nothing. A failed save raises and leaves the
+    worktree as it is. The old HEAD is returned for the audit note.
 
     Returns (realigned, base_to_pin, status, old_head); (False, None, "", "")
     when the worktree is missing, there is no pushed sha, or HEAD already
@@ -1532,6 +1534,16 @@ def realign_pushed_worktree(
             f"pushed_sha {pushed_sha} unreachable: remote branch {branch} gone ({e})"
         ) from None
     assert_descends_from_pushed(wt, tracking, pushed_sha)
+    root = str(repo)
+    target = target_ref or "HEAD"
+    branch_head = find_sha(root, f"refs/heads/{branch}")
+    # None (git cannot tell) must save, never skip
+    if not (
+        not unsaved_paths(wt)
+        and is_ancestor(root, old_head, target) is True
+        and (not branch_head or is_ancestor(root, branch_head, target) is True)
+    ):
+        _save_branch(repo, story_id, tracking, wt)
     _git(wt, "checkout", "-f", "-B", branch, tracking)
     _git(wt, "reset", "--hard", tracking)
     tip, status, target_sha = _merge_target_into_pushed(wt, project_root, story_id, target_ref)

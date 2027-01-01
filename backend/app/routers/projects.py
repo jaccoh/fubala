@@ -14,6 +14,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import load_only
 from sqlmodel import Session, col, select
 
 from .. import brief as brief_module
@@ -533,9 +534,9 @@ def _post_merge_out(db: Session, project_id: str) -> dict | None:
 
 
 def _project_out(db: Session, project: Project) -> dict:
-    story_count = len(
-        db.exec(select(Story).where(Story.project_id == project.id)).all()
-    )
+    story_count = db.exec(
+        select(func.count()).select_from(Story).where(Story.project_id == project.id)
+    ).one()
     return {
         "id": project.id,
         "name": project.name,
@@ -1763,6 +1764,26 @@ def _stale_scope(db: Session, project_id: str) -> HTTPException:
     )
 
 
+# every story column the digest reads
+_DIGEST_COLUMNS = (
+    Story.id,
+    Story.title,
+    Story.status,
+    Story.created_at,
+    Story.epic_id,
+    Story.tier,
+    Story.tier_reason,
+    Story.tier_decided_by,
+    Story.filed_by,
+    Story.created_by,
+    Story.proposal_grows,
+    Story.proposal_why,
+    Story.proposal_unlocks,
+    Story.scope_verdict,
+    Story.scope_verdict_at,
+)
+
+
 def _digest_story(s: Story) -> dict:
     return {
         "id": s.id,
@@ -1842,7 +1863,11 @@ def get_project_digest(
             since_dt = since_dt.astimezone(UTC).replace(tzinfo=None)
     with session_scope(request.app.state.engine) as db:
         _get_project(db, project_id)
-        stories = db.exec(select(Story).where(Story.project_id == project_id)).all()
+        stories = db.exec(
+            select(Story)
+            .where(Story.project_id == project_id)
+            .options(load_only(*_DIGEST_COLUMNS, raiseload=True))
+        ).all()
         by_id = {s.id: s for s in stories}
         new = sorted(
             (s for s in stories if s.created_at > since_dt),

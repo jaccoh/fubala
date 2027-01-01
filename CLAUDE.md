@@ -22,9 +22,12 @@ lifecycle), then `FUBALA-QUICKSTART.md`.
 - `frontend/`: Vite and React. `make frontend` runs the dev server on :5173.
 - MCP is served by the backend itself over streamable HTTP at `/mcp`, behind the same Bearer auth
   as `/api/v1`: `claude mcp add --transport http fubala https://fubala.example.com/mcp --header
-  "Authorization: Bearer <token>"`. Every `/api/v1` route has a tool (`app/mcp_tools.py`; a test
-  enforces it, only health, ping, `POST /auth/session`, the token rotate/clear routes and the provider key route are excluded: a token
-  value never enters an LLM context). The stdio process
+  "Authorization: Bearer <token>"`. Every `/api/v1` route has a tool or a written exclusion
+  in `EXCLUDED` (`backend/app/mcp_tools.py`), enforced by a test; `EXCLUDED` is the authoritative
+  list. Excluded: probes (health, health/live, version, ping), browser login
+  (`POST /auth/session`), first-token bootstrap (`POST /auth/bootstrap`), human tokens (issue,
+  list, revoke) and credentials (API token rotate/clear, builds token, provider key, repo
+  credentials set/delete): a token value never enters an LLM context. The stdio process
   `python -m app.mcp` is now a thin proxy to `/mcp` (`FUBALA_MCP_URL`, `FUBALA_API_TOKEN`) and is
   deprecated for one release.
 - Tests: `make test` (backend pytest) and `make test-frontend` (vitest). Lint: `make lint` (ruff).

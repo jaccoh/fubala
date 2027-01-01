@@ -11,6 +11,8 @@ import asyncio
 import json
 import logging
 import os
+import sys
+import tempfile
 import time
 from types import SimpleNamespace
 
@@ -611,3 +613,121 @@ def test_the_stdin_warning_alone_stays_a_hard_error(monkeypatch):
         _run([{"role": "user", "content": "hi"}])
     assert "started without its prompt" not in str(e.value)
     assert runner.classify_provider_error(e.value) == "hard"
+
+
+# ---- the shared CLI start ---------------------------------------------------
+
+
+@pytest.fixture(params=["spawn", "spawn_streaming"])
+def start_case(request, tmp_path, monkeypatch):
+    """One real caller of the CLI start, with every temp file it opens recorded
+    and, after the case, checked to be closed and gone."""
+    temp_dir = tmp_path / "temp"
+    temp_dir.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp_dir))
+    real = tempfile.TemporaryFile
+    files: list = []
+
+    def recording(*args, **kwargs):
+        files.append(real(*args, **kwargs))
+        return files[-1]
+
+    monkeypatch.setattr(tempfile, "TemporaryFile", recording)
+
+    async def call(argv, stdin: bytes):
+        kwargs = dict(env={}, cwd=str(tmp_path), stdin=stdin, timeout=60.0)
+        if request.param == "spawn":
+            return await cc._spawn(argv, **kwargs)
+        return await cc._spawn_streaming(argv, ceiling=10**9, **kwargs)
+
+    def assert_file_gone():
+        assert len(files) == 1
+        assert files[0].closed
+        assert list(temp_dir.iterdir()) == []
+
+    return SimpleNamespace(call=call, assert_file_gone=assert_file_gone)
+
+
+def test_cli_start_delivers_the_prompt_on_stdin_only(start_case, monkeypatch, caplog):
+    real = asyncio.create_subprocess_exec
+    argvs: list = []
+
+    async def recording(*argv, **kw):
+        argvs.append(argv)
+        return await real(*argv, **kw)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", recording)
+    caplog.set_level(logging.DEBUG)
+    # one line, over the default 64 KiB stream limit
+    prompt = b"PROMPT-MARKER" + b"x" * 200_000
+    echo = "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"
+
+    rc, out, _err = asyncio.run(start_case.call([sys.executable, "-c", echo], prompt))
+
+    assert (rc, out) == (0, prompt)
+    assert len(argvs) == 1
+    assert not any("PROMPT-MARKER" in arg for arg in argvs[0])
+    assert "PROMPT-MARKER" not in caplog.text
+    start_case.assert_file_gone()
+
+
+def test_cli_start_failure_removes_the_prompt_file(start_case, tmp_path):
+    with pytest.raises(FileNotFoundError):
+        asyncio.run(start_case.call([str(tmp_path / "no-such-claude")], b"prompt"))
+    start_case.assert_file_gone()
+
+
+def test_cancel_during_the_cli_run_kills_the_child(start_case, tmp_path, monkeypatch):
+    ready = tmp_path / "ready"
+    child = (
+        "import os, sys, time\n"
+        "sys.stdin.buffer.read()\n"
+        "with open(sys.argv[1] + '.part', 'w') as f:\n"
+        "    f.write(str(os.getpid()))\n"
+        "os.replace(sys.argv[1] + '.part', sys.argv[1])\n"
+        "time.sleep(120)\n"
+    )
+    real_kill = cc._kill
+    killed: list[int] = []
+
+    def spy(pid):
+        killed.append(pid)
+        real_kill(pid)
+
+    monkeypatch.setattr(cc, "_kill", spy)
+
+    async def scenario():
+        task = asyncio.create_task(
+            start_case.call([sys.executable, "-c", child, str(ready)], b"prompt")
+        )
+        async with asyncio.timeout(30):
+            while not ready.exists():
+                assert not task.done()
+                await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+
+    assert killed == [int(ready.read_text())]
+    start_case.assert_file_gone()
+
+
+def test_cancel_during_the_cli_start_removes_the_prompt_file(start_case, monkeypatch):
+    async def scenario():
+        starting = asyncio.Event()
+
+        async def blocked(*argv, **kw):
+            starting.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", blocked)
+        task = asyncio.create_task(start_case.call(["claude"], b"prompt"))
+        await asyncio.wait_for(starting.wait(), 30)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+    start_case.assert_file_gone()

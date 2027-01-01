@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session as OrmSession
 from sqlmodel import Session, col
 
 from . import memory
+from .event_data import read_event_data
 from .guardrails import redact_secrets
 from .memory_models import memory_facts
 from .models import (
@@ -76,7 +77,7 @@ def _taken_from_done(obj) -> bool:
 def _discards(obj) -> bool:
     if not isinstance(obj, StoryEvent) or obj.kind != "status":
         return False
-    return bool(_data(obj.data).get("discarded"))
+    return bool(read_event_data(obj.data).get("discarded"))
 
 
 @event.listens_for(OrmSession, "after_flush")
@@ -104,14 +105,6 @@ def _drop_flag(session) -> None:
 
 
 # ---- causes -----------------------------------------------------------------
-
-
-def _data(raw: str | None) -> dict:
-    try:
-        data = json.loads(raw or "{}")
-    except ValueError:
-        return {}
-    return data if isinstance(data, dict) else {}
 
 
 def _shown(value) -> str:
@@ -201,7 +194,7 @@ class _World:
         discards: dict[str, list] = {}  # story id -> times of its discards
         self.newest_status: dict[str, int] = {}  # story id -> event id
         for row in _rows(db, query, StoryEvent.story_id, sorted(found)):
-            data = _data(row.data)
+            data = read_event_data(row.data)
             self.newest_status[row.story_id] = row.id
             if data.get("to") == StoryStatus.SUPERSEDED:
                 self.superseded[row.story_id] = data.get("reason")
@@ -224,14 +217,19 @@ class _World:
         # a deleted row leaves its title only in the records about it
         self.gone: dict[str, tuple[str, str]] = {}  # ref -> (title, reason)
         for ref in gone:
-            record = db.exec(
-                select(DiscardRecord.story_title, DiscardRecord.reason)
-                .where(col(DiscardRecord.story_id).startswith(ref))
-                .order_by(col(DiscardRecord.id).desc())
+            about = col(DiscardRecord.story_id).startswith(ref)
+            newest = col(DiscardRecord.id).desc()
+            title = db.scalar(
+                select(DiscardRecord.story_title).where(about).order_by(newest).limit(1)
+            )
+            # an older discard's reason does not say why the story is gone
+            reason = db.scalar(
+                select(DiscardRecord.reason)
+                .where(about, DiscardRecord.action == "delete")
+                .order_by(newest)
                 .limit(1)
-            ).first()
-            if record:
-                self.gone[ref] = tuple(record)
+            )
+            self.gone[ref] = (title, reason)
 
         self.abandoned: set[str] = set()
         self.epic_titles: dict[str, str] = {}
@@ -244,7 +242,7 @@ class _World:
             for row in rows:
                 if row.kind == "abandoned":
                     self.abandoned.add(row.epic_id)
-                if title := _data(row.data).get("title"):
+                if title := read_event_data(row.data).get("title"):
                     self.epic_titles[ref] = title
 
         self.settings: dict = {}
@@ -371,12 +369,10 @@ class _World:
 
 def _mark(engine: Engine, fact_id: str, causes: dict[str, str]) -> None:
     """One fact, one transaction: the locked row decides what is still new."""
-    query = select(memory_facts).where(memory_facts.c.id == fact_id).with_for_update()
     with memory.transaction(engine) as conn:
-        row = conn.execute(query).mappings().first()
-        if row is None or row["state"] != "current":
+        fact = memory.lock_fact(conn, fact_id)
+        if fact is None or fact["state"] != "current":
             return
-        fact = dict(row)
         doc = fact["doc"]
         owner_rule = fact["kind"] == "owner_rule"
         known = set(doc.get("settled_causes") or [])
@@ -394,7 +390,7 @@ def _mark(engine: Engine, fact_id: str, causes: dict[str, str]) -> None:
         else:
             action, state = "doubt", "doubtful"
             changes = {"doubt_reason": said, "doubt_causes": list(new)}
-        memory._save(
+        memory.save_fact(
             conn, action, fact, "fubala", "system", state=state, doc=changes, reason=said
         )
 
@@ -402,16 +398,20 @@ def _mark(engine: Engine, fact_id: str, causes: dict[str, str]) -> None:
 def sweep(engine: Engine, git: bool) -> None:
     """Judge every current fact; `git` also looks for reverted landings."""
     _changed.clear()  # first: a change during the sweep asks for another one
-    with engine.connect() as conn:
-        query = select(
-            memory_facts.c.id, memory_facts.c.doc, memory.IS_LANDING.label("landing")
-        ).where(memory_facts.c.state == "current")
-        facts = conn.execute(query).all()
-    if not facts:
-        return
-    with Session(engine) as db:
-        world = _World(db, [doc for _, doc, _ in facts], git)
-    world.settings = load_settings(engine)
+    try:
+        with engine.connect() as conn:
+            query = select(
+                memory_facts.c.id, memory_facts.c.doc, memory.IS_LANDING.label("landing")
+            ).where(memory_facts.c.state == "current")
+            facts = conn.execute(query).all()
+        if not facts:
+            return
+        with Session(engine) as db:
+            world = _World(db, [doc for _, doc, _ in facts], git)
+        world.settings = load_settings(engine)
+    except Exception:
+        _changed.set()  # nothing was judged: the next tick tries again
+        raise
     world.read_git()
     for fact_id, doc, landing in facts:
         try:

@@ -13,11 +13,15 @@ prompt travel only in an exec stdin frame, the stream feeds the board as
 in-process, and the round's commits come back as a git bundle that
 fast-forwards the local worktree.
 
-Every problem before a run starts falls back to the in-process path for the
-rest of the run (``PodUnavailable``): the pod is a performance/isolation
-feature, never a new way for a story to fail. A headless run lost after its
-exec started (``PodRunLost``) is an infrastructure failure instead: the
-round is never rerun locally on top of half-known state.
+In ``verify`` mode, ``PodUnavailable`` before a command starts sends it to the
+in-process path for the rest of the run. There is no such fallback in ``pod``
+mode, or in the cluster with ``worker_fallback_parallel`` 0
+(``local_fallback_disabled``): the run waits. A full quota or node cap
+(``QuotaFull``, ``FallbackCapFull``) makes the run wait in either mode. In the
+cluster the code review never falls back to the server
+(``StoryRunner._review_local_forbidden``). A headless run lost after its exec
+started (``PodRunLost``) is an infrastructure failure instead: the round is
+never rerun locally on top of half-known state.
 
 The kubernetes client is imported lazily and only in `KubeApi`; tests inject a
 fake with the same five methods.

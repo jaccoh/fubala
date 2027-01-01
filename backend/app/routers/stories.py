@@ -107,6 +107,7 @@ from ..runner import (
 )
 from ..schemas import (
     ASK_FIELDS,
+    ERROR_START,
     AcceptBody,
     ApproveBody,
     AskFulfil,
@@ -151,8 +152,8 @@ from ..schemas import (
     one_line_or_400,
 )
 from ..settings_store import load_settings
-from ..story_light import ERROR_START, light_options, light_row
-from ..target_branch import epic_targets, story_target_branch
+from ..story_light import light_options, light_row
+from ..target_branch import epic_targets, project_root_or_default, story_target_branch
 from ..verify_counts import parse_summaries
 
 router = APIRouter(prefix="/stories", tags=["stories"])
@@ -256,13 +257,10 @@ def story_project_root(engine, project_id: str | None) -> str | None:
     Pure root resolution only — deliberately no HTTP semantics, so callers
     keep deciding for themselves what "no root" means (the detail view
     tolerates it silently, /diff and approve 404/409 on it)."""
-    root = load_settings(engine).get("project_root")
-    if project_id:
-        with Session(engine) as db:
-            project = db.get(Project, project_id)
-            if project is not None and project.root:
-                root = project.root
-    return root
+    with Session(engine) as db:
+        project = db.get(Project, project_id) if project_id else None
+    # the closed session still has its bind, so only one connection is held at a time
+    return project_root_or_default(db, project)
 
 
 def _execution_rejected(value: str) -> str:
@@ -750,6 +748,28 @@ MERGED_FILTERS = {
 }
 
 
+def _merged_only(stories: list[Story], merged: str | None) -> list[Story]:
+    """The stories the `merged` list filter keeps; all of them without one."""
+    if merged is None:
+        return stories
+    wanted = MERGED_FILTERS[merged]
+    return [s for s in stories if finish.merged_state(s) in wanted]
+
+
+def _annotate_list(
+    db: Session, stories: list[Story], outs: list[StoryOut] | list[StoryLightOut]
+) -> None:
+    """Fill the queue annotations and running tools of a list's built rows."""
+    positions: dict[str, int] = {}
+    busy = 0
+    if any(s.status == StoryStatus.QUEUED for s in stories):
+        positions, busy = _queue_annotations(db)
+    running = _running_tools(db, [s.id for s in stories if s.status == StoryStatus.EXECUTING])
+    for out in outs:
+        _annotate(out, positions, busy)
+        out.running_tools = running.get(out.id, [])
+
+
 @router.get("", response_model=list[StoryOut])
 def list_stories(
     request: Request,
@@ -792,33 +812,18 @@ def list_stories(
         if view == "light":
             # bypasses response_model, like view=compact on the detail route
             return JSONResponse(_light_list(db, query, merged))
-        stories = db.exec(query).all()
-        if merged is not None:
-            wanted = MERGED_FILTERS[merged]
-            stories = [s for s in stories if finish.merged_state(s) in wanted]
-        positions: dict[str, int] = {}
-        busy = 0
-        cycles = None
-        if any(s.status == StoryStatus.QUEUED for s in stories):
-            positions, busy = _queue_annotations(db)
-            cycles = review_freeze.frozen_project_cycles(db)
-        running = _running_tools(
-            db, [s.id for s in stories if s.status == StoryStatus.EXECUTING]
-        )
+        stories = _merged_only(db.exec(query).all(), merged)
         targets = epic_targets(db)
         outs = [
-            _annotate(
-                _story_out(s, _project_executor(db, s), targets.get(s.epic_id)),
-                positions,
-                busy,
-            )
-            for s in stories
+            _story_out(s, _project_executor(db, s), targets.get(s.epic_id)) for s in stories
         ]
-        by_id = {s.id: s for s in stories}
-        for out in outs:
-            out.running_tools = running.get(out.id, [])
-            if cycles is not None and out.status == StoryStatus.QUEUED:
-                out.freeze_reason = review_freeze.freeze_reason(db, by_id[out.id], cycles)
+        _annotate_list(db, stories, outs)
+        if any(s.status == StoryStatus.QUEUED for s in stories):
+            cycles = review_freeze.frozen_project_cycles(db)
+            by_id = {s.id: s for s in stories}
+            for out in outs:
+                if out.status == StoryStatus.QUEUED:
+                    out.freeze_reason = review_freeze.freeze_reason(db, by_id[out.id], cycles)
         return outs
 
 
@@ -828,30 +833,24 @@ def _light_list(db: Session, query, merged: str | None) -> list[dict]:
     rows = db.exec(
         query.options(light_options())
     ).all()
-    if merged is not None:
-        wanted = MERGED_FILTERS[merged]
-        rows = [row for row in rows if finish.merged_state(row[0]) in wanted]
-    positions: dict[str, int] = {}
-    busy = 0
-    if any(s.status == StoryStatus.QUEUED for s, _ in rows):
-        positions, busy = _queue_annotations(db)
-    running = _running_tools(db, [s.id for s, _ in rows if s.status == StoryStatus.EXECUTING])
+    errors = {story.id: error for story, error in rows}
+    stories = _merged_only([story for story, _ in rows], merged)
     executors = dict(db.exec(select(Project.id, Project.executor)).all())
     outs = []
-    for story, error in rows:
+    for story in stories:
         executor = None
         if story.project_id in executors:
             executor = executors[story.project_id] or StoryExecution.INTERNAL
-        out = _annotate(light_row(story, error, executor), positions, busy)
-        out.running_tools = running.get(out.id, [])
-        outs.append(
-            {
-                key: value
-                for key, value in out.model_dump(mode="json").items()
-                if value is not None and not (key == "running_tools" and not value)
-            }
-        )
-    return outs
+        outs.append(light_row(story, errors[story.id], executor))
+    _annotate_list(db, stories, outs)
+    return [
+        {
+            key: value
+            for key, value in out.model_dump(mode="json").items()
+            if value is not None and not (key == "running_tools" and not value)
+        }
+        for out in outs
+    ]
 
 
 # -- registered before /{story_id} so "events" is not captured as an id --

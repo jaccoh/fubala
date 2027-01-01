@@ -15,6 +15,7 @@ import glob
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -72,6 +73,7 @@ from .auth import with_actor_role
 from .brief import epic_scope_prompt_block, scope_prompt_block, spec_prompt_block
 from .config import get_settings
 from .db import session_scope
+from .event_data import read_event_data
 from .events import bus
 from .failfast import WAIT_MAX_DAYS, DeliberateFail, parse_fail, with_fail_rules
 from .guardrails import ToolPolicy, redact_secrets
@@ -118,7 +120,7 @@ from .settings_store import (
     load_settings,
     set_provider_holds,
 )
-from .target_branch import epic_targets, story_target_branch
+from .target_branch import epic_targets, project_root_or_default, story_target_branch
 from .verify_counts import (
     count_mismatch,
     failed_tests,
@@ -352,6 +354,7 @@ MEMORY_SWEEP_CAP = 30.0
 MEMORY_IDLE_WAIT = 30.0
 # how often every fact is compared with its source, git included
 MEMORY_SOURCES_INTERVAL = 3600.0
+MEMORY_CAP_PAUSE = timedelta(hours=1)  # no new batch check after CapReached
 
 # land_state marker for "mergeable was False, first seen at <timestamp>" —
 # a conflict is only declared after TWO consecutive False observations that
@@ -748,19 +751,7 @@ def _ci_pr_note_exists(db: Session, story_id: str) -> bool:
 
     The CI-paths note must be idempotent — exactly one per story no matter how
     many sweeps pass while the coordinator's merge is pending."""
-    events = db.exec(
-        select(StoryEvent).where(
-            StoryEvent.story_id == story_id, StoryEvent.kind == "note"
-        )
-    ).all()
-    for event in events:
-        try:
-            data = json.loads(event.data or "{}")
-        except ValueError:
-            continue
-        if isinstance(data, dict) and data.get("ci_pr_green"):
-            return True
-    return False
+    return any(data.get("ci_pr_green") for data in finish.note_events(db, story_id))
 
 def _land_merge_outcome(
     db: Session,
@@ -874,10 +865,7 @@ def _may_merge(db: Session, story: Story, head_sha: str) -> bool:
     ok, bad = finish.check_commits(db, story, str(head_sha))
     finish.note_commit_check(db, story, ok, bad)
     if ok is False:
-        error = (
-            finish.extra_commits_error(bad) if story.approved_sha else finish.UNAPPROVED
-        )
-        _park_landing(db, story, error)
+        _park_landing(db, story, finish.unapproved_error(story, bad))
     return ok is True
 
 
@@ -933,23 +921,10 @@ def _settle_unproven(db: Session, story: Story, proof: finish.Proof) -> None:
 def _land_waiting_note_exists(db: Session, story_id: str, head_sha: Any) -> bool:
     """Has the land_job=false "mergeable still unknown" note been written for
     this head sha? One per sha, however many polls see mergeable None."""
-    events = db.exec(
-        select(StoryEvent).where(
-            StoryEvent.story_id == story_id, StoryEvent.kind == "note"
-        )
-    ).all()
-    for event in events:
-        try:
-            data = json.loads(event.data or "{}")
-        except ValueError:
-            continue
-        if (
-            isinstance(data, dict)
-            and data.get("land_waiting_mergeable")
-            and data.get("head_sha") == head_sha
-        ):
-            return True
-    return False
+    return any(
+        data.get("land_waiting_mergeable") and data.get("head_sha") == head_sha
+        for data in finish.note_events(db, story_id)
+    )
 
 
 # Infrastructure failures: the provider/credential layer is broken (missing
@@ -3191,12 +3166,8 @@ def _write_gate_note(db: Session, story: Story, gate: str, checks: list[GateChec
 def _story_project_root_for_diff(db: Session, story: Story) -> str | None:
     """The git root the story's worktree lives in, for the diff the gate
     checks read (same resolution as _run_code_review)."""
-    settings_root = load_settings(db.get_bind()).get("project_root")
-    if story.project_id:
-        project = db.get(Project, story.project_id)
-        if project is not None and project.root:
-            return project.root
-    return settings_root
+    project = db.get(Project, story.project_id) if story.project_id else None
+    return project_root_or_default(db, project)
 
 
 def _evaluate_and_record(
@@ -5958,9 +5929,13 @@ class SlotPool:
                 best = w
         return best, eligible
 
+    def free(self) -> bool:
+        """Whether `try_acquire` would give a slot now; takes nothing."""
+        return not (self.paused or self.waiting() or len(self._holders) >= self.size)
+
     def try_acquire(self, story_id: str) -> bool:
         """A slot only when one is free and nobody waits; never queues."""
-        if self.paused or self.waiting() or len(self._holders) >= self.size:
+        if not self.free():
             return False
         self._holders.append((story_id, None))
         self._changed()
@@ -6104,24 +6079,32 @@ class StoryRunner:
         self._next_review_check: float = 0.0
         # next time.monotonic() the schedules are checked for a due firing
         self._next_schedule_check: float = 0.0
-        # next time.monotonic() the memory search index is brought up to date
-        self._next_memory_index: float = 0.0
-        # next time.monotonic() the full memory source sweep is due (0 = at boot)
-        self._next_memory_sources: float = 0.0
-        # next time.monotonic() events are read for memory candidates
-        self._next_memory_capture: float = 0.0
-        self._memory_landings_done = False  # the one-off step of memory_capture
-        # next time.monotonic() rejections are compared for repeats
-        self._next_memory_repeats: float = 0.0
+        # memory sweep name -> next time.monotonic() it is due (0 = at boot)
+        self._memory_due: dict[str, float] = dict.fromkeys(
+            (
+                "memory",
+                "memory_sources",
+                "memory_landings",
+                "memory_capture",
+                "memory_repeats",
+            ),
+            0.0,
+        )
         # the daily memory batch: its task, the next due check, and the week
         # whose cap was logged
         self._memory_batch_task: asyncio.Task | None = None
         self._next_memory_batch: float = 0.0
         self._memory_cap_logged: datetime | None = None
+        # after CapReached: (week, effective cap, when)
+        self._memory_cap_pause: tuple[datetime, int, datetime] | None = None
         # dedicated threads for the blocking Gitea/git sweeps: a stuck call
         # must never starve the default executor that verify and git use
         self._gitea_pool = ThreadPoolExecutor(
             max_workers=2, thread_name_prefix="fubala-gitea"
+        )
+        # memory sweeps get their own thread, so they never hold up the above
+        self._memory_pool = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="fubala-memory"
         )
         # sweep name -> (future, monotonic start) of its in-flight run
         self._sweeps_inflight: dict[str, tuple[asyncio.Future[Any], float]] = {}
@@ -7133,6 +7116,7 @@ class StoryRunner:
             await asyncio.wait([self._memory_batch_task], timeout=2.0)
         # a sweep stuck in a Gitea call must not hold shutdown
         self._gitea_pool.shutdown(wait=False, cancel_futures=True)
+        self._memory_pool.shutdown(wait=False, cancel_futures=True)
         # in-flight pipelines should not outlive the server either
         for task in [
             *self._tasks.values(),
@@ -7356,9 +7340,7 @@ class StoryRunner:
             if story is None or (story.kind or StoryKind.CODE) != StoryKind.CODE:
                 return
             project = db.get(Project, story.project_id) if story.project_id else None
-            root = (project.root if project else None) or load_settings(self.engine).get(
-                "project_root"
-            )
+            root = project_root_or_default(db, project)
             if not root:
                 return
             repo = (
@@ -7383,7 +7365,7 @@ class StoryRunner:
             ref = f"fubala{'-wip' if on_pr else ''}/{story_id}"
             known = {story.pushed_sha} if story.pushed_sha else set()
             events = [
-                json.loads(row or "{}")
+                read_event_data(row)
                 for row in db.exec(
                     select(StoryEvent.data)
                     .where(StoryEvent.story_id == story_id, StoryEvent.kind == "branch_push")
@@ -7465,17 +7447,17 @@ class StoryRunner:
             ).all()
         newest = {story_id: data for story_id, data in rows}
         for story_id, data in newest.items():
-            if not json.loads(data or "{}").get("ok"):
+            if not read_event_data(data).get("ok"):
                 self._push_round_sync(story_id)
 
     def _index_memory_sync(self) -> None:
         if memory_index.index_batch(self.engine) < memory_index.BATCH:
             memory_index.tidy(self.engine)
-            self._next_memory_index = time.monotonic() + MEMORY_IDLE_WAIT
+            self._memory_due["memory"] = time.monotonic() + MEMORY_IDLE_WAIT
 
     def _accept_landings_sync(self) -> None:
         if memory_capture.accept_landings(self.engine) < memory_capture.LANDING_PAGE:
-            self._memory_landings_done = True
+            self._memory_due["memory_landings"] = math.inf
 
     def _start_memory_batch(self) -> None:
         """Its own task, which the tick never awaits."""
@@ -7501,26 +7483,105 @@ class StoryRunner:
             target = None if unusable else self._claude_code_target(model)
             if target is None or not target[1]:
                 return
-            if not self._model_pool.try_acquire(memory_batch.HOLDER):
+            cap = int(settings["memory_weekly_token_cap"])
+            if self._memory_cap_pause:
+                week, limit, at = self._memory_cap_pause
+                if memory_batch.now() - at < MEMORY_CAP_PAUSE and (week, limit) == (
+                    await asyncio.to_thread(memory_batch.budget, self.engine, cap)
+                ):
+                    return
+                self._memory_cap_pause = None
+            if not self._model_pool.free():  # no prompt is built while the pool is busy
                 self._next_memory_batch = 0.0  # still due: the next tick tries again
                 return
             try:
-                cap = int(settings["memory_weekly_token_cap"])
-                await memory_batch.run(self.engine, target, model, cap)
+                plan = await asyncio.to_thread(memory_batch.prepare, self.engine, cap)
             except memory_batch.CapReached as e:
+                self._memory_cap_pause = (e.week, e.cap, memory_batch.now())
                 if self._memory_cap_logged != e.week:
                     self._memory_cap_logged = e.week
                     log.warning("memory batch stopped: %s", e)
+                return
+            if plan is None:
+                return
+            if not self._model_pool.try_acquire(memory_batch.HOLDER):
+                self._next_memory_batch = 0.0
+                return
+            try:
+                await memory_batch.run(self.engine, target, model, plan)
             finally:
                 self._model_pool.release(memory_batch.HOLDER)
         except Exception:  # noqa: BLE001 - the batch must never hurt the scheduler
             log.exception("memory batch failed")
 
+    async def _memory_sweeps(self) -> None:
+        """Start the due memory sweeps one by one, on Postgres only. None is
+        started while an earlier one is still running."""
+        if self.engine.dialect.name != "postgresql":
+            return
+        # (name, fn(due by time), interval, early condition); an interval of
+        # None means the sweep sets its own due time
+        sweeps = (
+            # search index: one batch per tick until it has caught up
+            ("memory", lambda _due: self._index_memory_sync(), None, None),
+            # all facts hourly; without git right after a change
+            (
+                "memory_sources",
+                lambda due: memory_sources.sweep(self.engine, git=due),
+                MEMORY_SOURCES_INTERVAL,
+                memory_sources.pending,
+            ),
+            # landings captured as candidates become current, one page per tick
+            ("memory_landings", lambda _due: self._accept_landings_sync(), None, None),
+            # candidates from the recorded events
+            (
+                "memory_capture",
+                lambda _due: memory_capture.sweep(self.engine),
+                memory_capture.INTERVAL,
+                None,
+            ),
+            # repeated rejections become a proposed lesson
+            (
+                "memory_repeats",
+                lambda _due: memory_repeats.sweep(self.engine),
+                memory_repeats.INTERVAL,
+                None,
+            ),
+        )
+        for name, fn, interval, early in sweeps:
+            try:
+                now = time.monotonic()
+                due = now >= self._memory_due[name]
+                if not (due or (early is not None and early())):
+                    continue
+                running = [
+                    other
+                    for other in self._memory_due
+                    if other in self._sweeps_inflight
+                    and not self._sweeps_inflight[other][0].done()
+                ]
+                if running:
+                    log.warning("%s sweep still running; memory sweeps wait", running[0])
+                    return
+                # an early run leaves the time-based one where it is
+                if due and interval is not None:
+                    self._memory_due[name] = now + interval
+                await self._sweep_off_loop(
+                    name, functools.partial(fn, due), MEMORY_SWEEP_CAP, self._memory_pool
+                )
+            except Exception:  # noqa: BLE001 - one sweep must not stop the others
+                log.exception("%s sweep failed", name)
+
     async def _sweep_off_loop(
-        self, name: str, fn: Callable[[], None], cap: float
+        self,
+        name: str,
+        fn: Callable[[], None],
+        cap: float,
+        pool: ThreadPoolExecutor | None = None,
     ) -> None:
-        """Run a blocking sweep (sync urllib / git) on the dedicated pool under
-        a wall-clock cap, so a hanging Gitea can never block the event loop.
+        """Run a blocking sweep on a dedicated pool (`pool`, default the Gitea
+        pool) under a wall-clock cap, so a hanging call (sync urllib / git /
+        database) can never block the event loop.
 
         While the previous run of the same sweep is still alive (a thread
         stuck in DNS cannot be killed) the new one is skipped. On the cap the
@@ -7534,7 +7595,7 @@ class StoryRunner:
             )
             return
         loop = asyncio.get_running_loop()
-        fut = loop.run_in_executor(self._gitea_pool, fn)
+        fut = loop.run_in_executor(pool or self._gitea_pool, fn)
         self._sweeps_inflight[name] = (fut, time.monotonic())
 
         def _retrieve(f: asyncio.Future[Any]) -> None:
@@ -7919,72 +7980,10 @@ class StoryRunner:
         except Exception:  # noqa: BLE001 - the check must never kill the tick
             log.exception("schedule firing check failed")
 
-        # Memory search index: one batch per tick until it has caught up.
         try:
-            if (
-                self.engine.dialect.name == "postgresql"
-                and time.monotonic() >= self._next_memory_index
-            ):
-                await self._sweep_off_loop(
-                    "memory", self._index_memory_sync, MEMORY_SWEEP_CAP
-                )
-        except Exception:  # noqa: BLE001 - the index must never kill the tick
-            log.exception("memory index sweep failed")
-
-        # Memory sources: all facts hourly; without git right after a change.
-        try:
-            prev = self._sweeps_inflight.get("memory_sources")
-            if self.engine.dialect.name == "postgresql" and (prev is None or prev[0].done()):
-                full = time.monotonic() >= self._next_memory_sources
-                if full:
-                    self._next_memory_sources = time.monotonic() + MEMORY_SOURCES_INTERVAL
-                if full or memory_sources.pending():
-                    await self._sweep_off_loop(
-                        "memory_sources",
-                        lambda: memory_sources.sweep(self.engine, git=full),
-                        MEMORY_SWEEP_CAP,
-                    )
-        except Exception:  # noqa: BLE001 - the sweep must never kill the tick
-            log.exception("memory source sweep failed")
-
-        # Landings captured as candidates become current, one page per tick.
-        try:
-            if self.engine.dialect.name == "postgresql" and not self._memory_landings_done:
-                await self._sweep_off_loop(
-                    "memory_landings", self._accept_landings_sync, MEMORY_SWEEP_CAP
-                )
-        except Exception:  # noqa: BLE001 - the step must never kill the tick
-            log.exception("memory landing step failed")
-
-        # Memory candidates from the recorded events.
-        try:
-            if (
-                self.engine.dialect.name == "postgresql"
-                and time.monotonic() >= self._next_memory_capture
-            ):
-                self._next_memory_capture = time.monotonic() + memory_capture.INTERVAL
-                await self._sweep_off_loop(
-                    "memory_capture",
-                    lambda: memory_capture.sweep(self.engine),
-                    MEMORY_SWEEP_CAP,
-                )
-        except Exception:  # noqa: BLE001 - the capture must never kill the tick
-            log.exception("memory capture sweep failed")
-
-        # Repeated rejections become a proposed lesson.
-        try:
-            if (
-                self.engine.dialect.name == "postgresql"
-                and time.monotonic() >= self._next_memory_repeats
-            ):
-                self._next_memory_repeats = time.monotonic() + memory_repeats.INTERVAL
-                await self._sweep_off_loop(
-                    "memory_repeats",
-                    lambda: memory_repeats.sweep(self.engine),
-                    MEMORY_SWEEP_CAP,
-                )
-        except Exception:  # noqa: BLE001 - the sweep must never kill the tick
-            log.exception("memory repeat sweep failed")
+            await self._memory_sweeps()
+        except Exception:  # noqa: BLE001 - the sweeps must never kill the tick
+            log.exception("memory sweeps failed")
 
         self._start_memory_batch()
 
@@ -8314,14 +8313,9 @@ class StoryRunner:
                 continue
             self._start_wait_noted[story.id] = since
             # after a restart the memory is empty: ask the events
-            notes = db.exec(
-                select(StoryEvent.data).where(
-                    StoryEvent.story_id == story.id, StoryEvent.kind == "note"
-                )
-            ).all()
             if any(
                 data.get("kind") == "start_wait_long" and data.get("since") == since
-                for data in map(json.loads, notes)
+                for data in finish.note_events(db, story.id)
             ):
                 continue
             record_event(
@@ -10953,8 +10947,6 @@ class StoryRunner:
         CLI's ANTHROPIC_SMALL_FAST_MODEL. Canonical form when found, else
         None (the headless module then falls back to `<model>-flash`)."""
         try:
-            from .registry import TIERS  # noqa: F401  (tier names, unused)
-
             with Session(self.engine) as db:
                 rows = db.exec(
                     select(ProviderModel).where(
@@ -13904,12 +13896,7 @@ class StoryRunner:
                 .order_by(StoryEvent.id.desc())
             ).all()
         for row in rows:
-            try:
-                data = json.loads(row.data)
-            except ValueError:
-                data = None
-            if not isinstance(data, dict):
-                data = {}
+            data = read_event_data(row.data)
             if row.kind == "note":
                 if data.get("kind") == "resumed_after_restart":
                     return True
@@ -13958,12 +13945,7 @@ class StoryRunner:
         out: list[tuple[StoryEvent, dict[str, Any]]] = []
         put_back = False
         for row in rows:
-            try:
-                data = json.loads(row.data)
-            except ValueError:
-                data = None
-            if not isinstance(data, dict):
-                data = {}
+            data = read_event_data(row.data)
             if row.kind == "status":
                 move = (data.get("from"), data.get("to"))
                 if move == (StoryStatus.EXECUTING, StoryStatus.QUEUED) and data.get(

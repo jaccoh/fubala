@@ -2,13 +2,14 @@
 
 import json
 import logging
+import math
 import threading
 import time
 from contextlib import contextmanager
 from datetime import timedelta
 
 import pytest
-from conftest import MINIMAL_SPEC, FakeGateway
+from conftest import MINIMAL_SPEC, FakeGateway, park_scheduler
 from fastapi.testclient import TestClient
 from headless_helpers import wait_for_condition, wait_for_status
 from sqlalchemy import insert, select, text, update
@@ -22,7 +23,7 @@ from test_story_gates import (
 from app import memory_capture
 from app.main import create_app
 from app.memory_models import memory_captures, memory_facts, memory_log, memory_runs
-from app.models import DiscardRecord, Epic, Project, Story, utcnow
+from app.models import DiscardRecord, Epic, Project, Story, StoryEvent, utcnow
 from app.providers import Delta, Usage
 from app.runner import record_event
 
@@ -124,8 +125,7 @@ def test_rejects_at_the_spec_and_code_gate(tmp_path, monkeypatch):
         ).json()["id"]
         client.post(f"/api/v1/stories/{sid}/queue")
         wait_for_status(client, sid, ("human_review",))
-        client.patch("/api/v1/settings", json={"story_poll_interval": 30})
-        time.sleep(0.3)
+        park_scheduler(client)
         client.post(
             f"/api/v1/stories/{sid}/reject", json={"reason": "stream the rows", "by": "owner"}
         )
@@ -142,8 +142,7 @@ def test_rejects_at_the_spec_and_code_gate(tmp_path, monkeypatch):
                 return story
 
         wait_for_condition(reviewed, "the AI review after the spec approval")
-        client.patch("/api/v1/settings", json={"story_poll_interval": 30})
-        time.sleep(0.3)
+        park_scheduler(client)
         res = client.post(
             f"/api/v1/stories/{sid}/reject", json={"reason": "paginate the export", "by": "owner"}
         )
@@ -282,6 +281,13 @@ def test_landings(client):
     fact = _facts(client)[0]
     assert fact["doc"]["valid_from"] == utcnow().date().isoformat()
     assert (fact["scope"], fact["project_id"], fact["epic_id"]) == ("project", "pa", None)
+
+
+def test_a_malformed_landing_row_gives_no_fact(client):
+    with Session(client.app.state.engine) as db:
+        db.add(StoryEvent(story_id="s1", kind="land_reconciled", data="{broken"))
+        db.commit()
+    assert _captured(client) == []
 
 
 def test_story_asks_both_kinds(client):
@@ -544,9 +550,9 @@ def test_a_landing_is_current_at_once(client):
 def _start_step(client):
     """The start step as a fresh process runs it, one page per tick."""
     runner = client.app.state.story_runner
-    runner._memory_landings_done = False
+    runner._memory_due["memory_landings"] = 0.0
     deadline = time.monotonic() + 30
-    while not runner._memory_landings_done:
+    while runner._memory_due["memory_landings"] != math.inf:
         assert time.monotonic() < deadline
         client.portal.call(runner._drain_wake.set)
         time.sleep(0.05)

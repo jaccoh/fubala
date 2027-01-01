@@ -4,7 +4,7 @@ import json
 
 from fastapi.testclient import TestClient
 from sqlmodel import Session, select
-from test_mcp_http import app_client, call, call_raw  # noqa: F401
+from test_mcp_http import call, call_raw
 
 from app.db import init_db
 from app.main import create_app
@@ -28,7 +28,7 @@ def _act(c, epic_id, headers=None):
     return c.post(f"/api/v1/epics/{epic_id}/activate", headers=headers)
 
 
-def test_cap_refuses_and_names_project_limit_epics(app_client):  # noqa: F811
+def test_cap_refuses_and_names_project_limit_epics(app_client):
     c = app_client
     _seed(
         c.app.state.engine,
@@ -47,7 +47,7 @@ def test_cap_refuses_and_names_project_limit_epics(app_client):  # noqa: F811
     assert _act(c, "e1").json()["state"] == "active"  # already active: no cap check
 
 
-def test_maintenance_never_counts(app_client):  # noqa: F811
+def test_maintenance_never_counts(app_client):
     c = app_client
     _seed(
         c.app.state.engine,
@@ -63,7 +63,7 @@ def test_maintenance_never_counts(app_client):  # noqa: F811
         assert c.post(f"/api/v1/epics/m/{route}").status_code == 409
 
 
-def test_over_limit_after_migration_then_closing(app_client):  # noqa: F811
+def test_over_limit_after_migration_then_closing(app_client):
     c = app_client
     _seed(
         c.app.state.engine,
@@ -78,7 +78,7 @@ def test_over_limit_after_migration_then_closing(app_client):  # noqa: F811
     assert _act(c, "e9").status_code == 200
 
 
-def test_one_full_project_refuses(app_client):  # noqa: F811
+def test_one_full_project_refuses(app_client):
     c = app_client
     _seed(
         c.app.state.engine,
@@ -93,7 +93,7 @@ def test_one_full_project_refuses(app_client):  # noqa: F811
     assert "beta" not in r.json()["detail"]
 
 
-def test_patch_close_and_reopen_keep_state(app_client):  # noqa: F811
+def test_patch_close_and_reopen_keep_state(app_client):
     c = app_client
     _seed(c.app.state.engine, {"pa": ("alpha", 2)}, [("e1", "First", "active", ["pa"], {})])
     assert c.patch("/api/v1/epics/e1", json={"status": "open"}).json()["state"] == "active"
@@ -123,7 +123,7 @@ def test_agent_gets_403_human_200(tmp_path, monkeypatch):
             assert c.post(f"/api/v1/epics/e1/{route}", headers=human).status_code == 200
 
 
-def test_mcp_tools_return_refusal_text(app_client):  # noqa: F811
+def test_mcp_tools_return_refusal_text(app_client):
     c = app_client
     _seed(
         c.app.state.engine,

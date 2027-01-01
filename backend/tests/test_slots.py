@@ -231,6 +231,21 @@ def test_try_acquire_only_takes_a_free_slot_nobody_waits_for():
     asyncio.run(scenario())
 
 
+def test_try_acquire_gives_no_slot_while_a_capped_story_waits():
+    async def scenario() -> None:
+        pool = SlotPool("model", 2)
+        await pool.acquire("a", project_id="p", max_slots=1)
+        waiter = asyncio.create_task(pool.acquire("b", project_id="p", max_slots=1))
+        await asyncio.sleep(0)
+        assert pool.holders() == ["a"] and pool.waiting() == ["b"]
+        assert not pool.free() and not pool.try_acquire("batch")
+        pool.release("a")
+        await asyncio.wait_for(waiter, WAIT)
+        assert pool.try_acquire("batch")
+
+    asyncio.run(scenario())
+
+
 def test_shrinking_never_interrupts_a_holder_and_only_blocks_new_grants():
     async def scenario() -> None:
         sig = Signal()

@@ -13,6 +13,7 @@ from sqlalchemy.engine import Connection, Engine
 
 from . import memory, memory_contradictions
 from .memory_models import memory_captures, memory_facts, memory_log
+from .memory_models import memory_contradictions as pair_table
 from .models import Story
 
 log = logging.getLogger(__name__)
@@ -29,24 +30,31 @@ MOMENTS = (
     "deliberate_fail",
 )
 BY = "memory-repeats"
-ACCEPTED = ("current", "doubtful")
 _CONTRADICTS = re.compile(r"contradicts (m-[0-9a-f]+)")
 
 
 def _open_logged(engine: Engine) -> None:
-    """Pairs for the `contradict` log rows written before pairs existed."""
+    """Pairs for old `contradict` log rows: only live facts without a recorded pair."""
     entry = memory_log.c
     with memory.transaction(engine) as conn:
         rows = conn.execute(
             select(entry.fact_id, entry.reason).where(entry.action == "contradict")
         ).all()
+        query = select(pair_table.c.first_id, pair_table.c.second_id)
+        paired = {tuple(row) for row in conn.execute(query)}
+        query = select(memory_facts.c.id).where(memory_facts.c.state.in_(memory.LIVE_STATES))
+        live = set(conn.scalars(query))
     for fact_id, reason in rows:
         if not (found := _CONTRADICTS.fullmatch(reason or "")):
             continue
+        pair = tuple(sorted((fact_id, found[1])))
+        if pair in paired or not live.issuperset(pair):
+            continue
         with memory.transaction(engine) as conn:
-            facts = [memory._locked(conn, i) for i in (fact_id, found[1])]
+            facts = [memory.lock_fact(conn, i) for i in (fact_id, found[1])]
             if all(f and f["state"] in memory.LIVE_STATES for f in facts):
                 memory_contradictions.report(conn, *facts, BY, "system")
+        paired.add(pair)
 
 
 def _at(value: str) -> datetime:
@@ -55,12 +63,12 @@ def _at(value: str) -> datetime:
 
 def _texts(fact: dict, originals: dict[str, str]) -> list[set[str]]:
     texts = (fact["doc"]["text"], originals.get(fact["id"]))
-    return [set(memory._words(t)) for t in texts if t]
+    return [set(memory.split_words(t)) for t in texts if t]
 
 
 def _overlap(a: list[set[str]], b: list[set[str]]) -> bool:
     return any(
-        x | y and len(x & y) / len(x | y) >= memory.SIMILAR_OVERLAP for x in a for y in b
+        (x | y) and memory.word_overlap(x, y) >= memory.SIMILAR_OVERLAP for x in a for y in b
     )
 
 
@@ -78,8 +86,7 @@ def _end(facts: dict[str, dict], fact_id: str) -> str:
 
 def _load(conn: Connection) -> tuple[list[dict], dict[str, dict], dict[str, str], dict]:
     """(events of the window, every fact, original texts, acceptance times)."""
-    columns = [col for col in memory_facts.c if col.name != "tsv"]
-    facts = {row["id"]: dict(row) for row in conn.execute(select(*columns)).mappings()}
+    facts = {row["id"]: dict(row) for row in conn.execute(select(*memory.FACT_COLUMNS)).mappings()}
     entry = memory_log.c
     originals, accepted, unmerged = {}, {}, set()
     query = select(entry.fact_id, entry.action, entry.before, entry.after, entry.at).order_by(
@@ -178,7 +185,7 @@ def _sort(
     events: list[dict], lessons: list[dict], places: dict
 ) -> tuple[dict[str, list[dict]], list[dict]]:
     """({lesson id: its events}, the events no lesson takes)."""
-    accepted = [x for x in lessons if x["state"] in ACCEPTED]
+    accepted = [x for x in lessons if x["state"] in memory.ACCEPTED_STATES]
     declined = [x for x in lessons if x["state"] == "retired" and "proposed_for" in x["doc"]]
     pending = [x for x in lessons if x["state"] == "candidate" and "proposed_for" in x["doc"]]
     taken: dict[str, list[dict]] = {}
@@ -245,7 +252,7 @@ def _take(conn: Connection, lesson: dict, events: list[dict], places: dict, acce
     pending = lesson["state"] == "candidate"
     merged = []
     for event in events:
-        fact = memory._locked(conn, event["fact_id"])
+        fact = memory.lock_fact(conn, event["fact_id"])
         merge = (
             fact["id"] != lesson["id"]
             and fact["state"] == "candidate"
@@ -286,15 +293,15 @@ def _take(conn: Connection, lesson: dict, events: list[dict], places: dict, acce
     if changes:
         if merged:
             changes["confirmed_at"] = datetime.now(UTC).isoformat()
-        memory._save(conn, "renew", lesson, BY, "system", doc=changes)
+        memory.save_fact(conn, "renew", lesson, BY, "system", doc=changes)
     for fact in merged:
         replaced_by = {"replaced_by": lesson["id"]}
-        memory._save(conn, "merge", fact, BY, "system", state="replaced", doc=replaced_by)
+        memory.save_fact(conn, "merge", fact, BY, "system", state="replaced", doc=replaced_by)
 
 
 def _propose(conn: Connection, central: dict, group: list[dict], places: dict) -> None:
     now = datetime.now(UTC)
-    origin = memory._locked(conn, central["fact_id"])
+    origin = memory.lock_fact(conn, central["fact_id"])
     stories = list(dict.fromkeys(e["story"] for e in group))
     fact = {
         "id": f"m-{secrets.token_hex(6)}",
@@ -317,7 +324,7 @@ def _propose(conn: Connection, central: dict, group: list[dict], places: dict) -
     }
     conn.execute(insert(memory_facts).values(fact))
     # not `create`, so the batch leaves it to the coordinator
-    memory._log(conn, "propose_lesson", None, fact, BY, "system")
+    memory.log_change(conn, "propose_lesson", None, fact, BY, "system")
     _take(conn, fact, group, places, None)
 
 
@@ -330,7 +337,7 @@ def sweep(engine: Engine) -> None:
     taken, rest = _sort(events, _lessons(facts, events, originals), places)
     for lesson_id, found in taken.items():
         with memory.transaction(engine) as conn:
-            lesson = memory._locked(conn, lesson_id)
+            lesson = memory.lock_fact(conn, lesson_id)
             # decided since the read: the next sweep sorts it again
             if lesson["state"] == facts[lesson_id]["state"]:
                 _take(conn, lesson, found, places, accepted.get(lesson_id))

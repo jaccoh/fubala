@@ -12,15 +12,16 @@ import pytest
 from conftest import FakeGateway
 from fastapi.testclient import TestClient
 from mcp.client import Client
-from sqlalchemy import insert, select, update
+from sqlalchemy import event, insert, select, update
 from sqlmodel import Session
 from test_memory import _landing
 
 from app import headless, memory, memory_batch, memory_capture, memory_contradictions
 from app.main import create_app
 from app.mcp_tools import build_mcp_server
-from app.memory_models import memory_facts, memory_log, memory_runs
+from app.memory_models import memory_budgets, memory_facts, memory_log, memory_runs
 from app.models import Epic, EpicProject, Project, Story
+from app.my_work import build_my_work
 from app.providers import Usage, claude_code
 from app.runner import StoryRunner, record_event
 
@@ -192,7 +193,7 @@ def _my_work(client, name="Kim"):
 
 def _contradict(client, first, second):
     with memory.transaction(client.app.state.engine) as conn:
-        facts = [memory._locked(conn, i) for i in (first, second)]
+        facts = [memory.lock_fact(conn, i) for i in (first, second)]
         assert memory_contradictions.report(conn, *facts, "Kim", "human")
 
 
@@ -460,7 +461,7 @@ def test_an_error_halfway_through_apply_changes_nothing(client, cli, monkeypatch
     _decision(client, "First decision about exports")
     _decision(client, "Second decision about invoices")
     before = _rows(client, memory_facts), len(_rows(client, memory_log))
-    real, calls = memory._save, []
+    real, calls = memory.save_fact, []
 
     def broken(*args, **kwargs):
         calls.append(1)
@@ -468,7 +469,7 @@ def test_an_error_halfway_through_apply_changes_nothing(client, cli, monkeypatch
             raise RuntimeError("boom")
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(memory, "_save", broken)
+    monkeypatch.setattr(memory, "save_fact", broken)
     run = _run(client)
     assert (run["state"], run["error"]) == ("failed", "apply failed: RuntimeError")
     assert (run["tokens_in"], run["tokens_out"], run["estimated"]) == (1000, 200, False)
@@ -691,6 +692,56 @@ def test_my_work_survives_a_memory_error(client, monkeypatch):
     assert _my_work(client) == []
 
 
+def test_my_work_survives_a_failing_doubtful_facts_query(client, caplog):
+    _settings(client, memory_model="")
+    _post(client, "Invoices are kept for seven years", by="agent")
+    doubtful = _post(client, "Exports are written as CSV")
+    engine = client.app.state.engine
+    with engine.begin() as conn:
+        conn.execute(
+            update(memory_facts).where(memory_facts.c.id == doubtful).values(state="doubtful")
+        )
+
+    def kinds():
+        res = client.get("/api/v1/my_work", params={"as": "Kim"})
+        assert res.status_code == 200, res.text
+        return {i["kind"] for i in res.json()["items"]}
+
+    assert {"doubtful_facts", "memory_candidates"} <= kinds()
+    fired = []
+
+    def fail(conn, cursor, statement, parameters, context, executemany):
+        if "ORDER BY memory_facts.updated_at, memory_facts.id" in statement:
+            fired.append(statement)
+            return "SELECT * FROM no_such_table", {}
+        return statement, parameters
+
+    event.listen(engine, "before_cursor_execute", fail, retval=True)
+    try:
+        found = kinds()
+        assert fired
+        assert "memory_candidates" in found and "doubtful_facts" not in found
+        assert "doubtful facts left out of my_work" in caplog.text
+        with Session(engine) as db:
+            build_my_work(db, "Kim", datetime.now(UTC))
+            assert db.execute(select(Story.__table__.c.id)).scalars().all() == ["s1"]
+    finally:
+        event.remove(engine, "before_cursor_execute", fail)
+
+
+def test_status_builds_no_prompt_and_searches_nothing(client, monkeypatch):
+    _decision(client)
+
+    def fail(*args, **kwargs):
+        raise AssertionError("status must stay cheap")
+
+    monkeypatch.setattr(memory_batch, "_build", fail)
+    monkeypatch.setattr(memory, "search", fail)
+    res = client.get(f"{BASE}/batch")
+    assert res.status_code == 200, res.text
+    assert (res.json()["state"], res.json()["waiting"]) == ("on", 1)
+
+
 def test_lessons_first_newest_first_and_at_most_forty(client, cli):
     old = datetime(2026, 1, 1, tzinfo=UTC)
     rows = [
@@ -744,3 +795,91 @@ def test_no_landing_reaches_the_batch(client, cli):
     assert [c["id"] for c in _sent(cli.calls[-1][0])] == [decision]
     for hidden in (candidate, current, "Landed:"):
         assert hidden not in prompt
+
+
+def test_a_decision_retired_after_the_build_stays_retired(client, cli, monkeypatch):
+    fact_id = _decision(client)
+    real = memory_batch._build
+
+    def build(conn):
+        built = real(conn)
+        assert _state(client, fact_id, "retire").status_code == 200
+        return built
+
+    monkeypatch.setattr(memory_batch, "_build", build)
+    assert _run(client)["counts"] == {"refused": 0, "skipped": 1}
+    assert _get(client, fact_id)["state"] == "retired"
+
+
+def test_apply_skips_a_fact_that_is_no_candidate_any_more(client):
+    fact_id = _decision(client)
+    engine = client.app.state.engine
+    plan = memory_batch.prepare(engine, 400_000)
+    plan.run_id = memory_batch._record(engine, MODEL, plan)
+    assert _state(client, fact_id, "retire").status_code == 200
+    (plan.sent[fact_id],) = _rows(client, memory_facts)  # read after the change
+    memory_batch.apply(engine, plan, {fact_id: _item(plan.candidates[0])}, [])
+    (run,) = _rows(client, memory_runs)
+    assert run["counts"] == {"refused": 0, "skipped": 1}
+    assert _get(client, fact_id)["state"] == "retired"
+
+
+@pytest.mark.parametrize("ends", ["hour", "cap", "grant", "week"])
+def test_a_reached_cap_is_not_checked_again_until(client, cli, clock, monkeypatch, ends):
+    _decision(client)
+    _settings(client, memory_weekly_token_cap=10)  # nothing used, the estimate is over it
+    pool = client.app.state.story_runner._model_pool
+    real, held = memory_batch._build, []
+
+    def build(conn):
+        held.append(pool.holders())
+        return real(conn)
+
+    monkeypatch.setattr(memory_batch, "_build", build)
+    _run(client)
+    clock[0] += timedelta(minutes=59)
+    _run(client)
+    assert held == [[]]  # one check, without a slot
+    if ends == "hour":
+        clock[0] += timedelta(minutes=1)
+    elif ends == "cap":
+        _settings(client, memory_weekly_token_cap=11)
+    elif ends == "grant":
+        with client.app.state.engine.begin() as conn:
+            grant = {"project_id": "pa", "version": 1, "tokens": 5, "at": clock[0]}
+            conn.execute(insert(memory_budgets).values(**grant, by="Kim", role="human"))
+    else:
+        # a new week within the hour
+        clock[0] = MONDAY + timedelta(days=7)
+        runner = client.app.state.story_runner
+        week, limit, _ = runner._memory_cap_pause
+        runner._memory_cap_pause = (week, limit, clock[0])
+    _run(client)
+    assert held == [[], []] and cli.calls == []
+
+
+def test_a_slot_lost_during_the_build_leaves_no_run(client, cli, monkeypatch):
+    _decision(client)
+    runner = client.app.state.story_runner
+    monkeypatch.setattr(runner._model_pool, "try_acquire", lambda story_id: False)
+    assert _run(client) is None and cli.calls == []
+    assert runner._next_memory_batch == 0.0
+
+
+def test_selectable_candidates_are_never_offered_to_each_other(client):
+    ids = {_decision(client, f"Deploys go through a pull request {n}") for n in ("a", "b")}
+    with client.app.state.engine.connect() as conn:
+        messages, _, offered, _ = memory_batch._build(conn)
+    assert offered == {i: set() for i in ids}
+    assert [c["similar"] for c in _sent(messages)] == [[], []]
+
+
+def test_restore_leaves_a_target_replaced_before_the_shortening(client, cli):
+    first = _post(client, "Exports are built in memory", by="agent")
+    second = _post(
+        client, "Exports are built as a stream", by="agent", relation=f"replaces:{first}"
+    )
+    _run(client)
+    assert _get(client, second)["shortened_by"] == "model"
+    _restore(client, second)
+    assert _get(client, first)["state"] == f"replaced by {second}"

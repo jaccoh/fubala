@@ -2,18 +2,20 @@
 
 import json
 
+import pytest
 from headless_helpers import wait_for_status
 from sqlmodel import Session, select
 from test_deliverable_guard import (
     VALID_SPEC,
     ScriptedGateway,
     _app_with,
-    _close_clients,  # noqa: F401 - autouse: stops the app _app_with started
     _usage,
 )
 
 from app.models import Project, ProjectScopeVersion, Story, StoryEvent
 from app.runner import _tier_claim_block
+
+pytestmark = pytest.mark.usefixtures("_close_clients")
 
 
 def _setup(tmp_path, monkeypatch, name, spec_text, coordinator=None):

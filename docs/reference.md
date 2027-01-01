@@ -138,8 +138,11 @@ memory route answers 501 `Memory needs Postgres; this Fubala runs on SQLite.`
   section current comes before doubtful, then facts tagged `pinned`, then
   matches with the story's words, then the last confirmed. Owner rules and open
   ends without room show in a short form with their id; `Left out` counts what
-  is not shown in full. A budget below the mandatory text is a 422
+  is not shown in full; when it gives a `search_memory` call per scope, one more
+  line there says to search with up to 6 phrasings. A budget below the mandatory text is a 422
   `budget too small: minimum <n> tokens`.
+  An unknown or ambiguous `project` is a 422 that lists projects; an unknown
+  `epic` or `story` is a notice in the pack.
   For `role` coordinator a project's pack also takes the facts of the other
   epics linked to the project (an epic linked to two projects shows in both).
   Each such line carries `[epic <first 8 of the id> <title>]`. Active epics go
@@ -197,7 +200,9 @@ memory route answers 501 `Memory needs Postgres; this Fubala runs on SQLite.`
   is left out when `offset` is above 0). A fact that leaves the list between
   two parts can shift the next part by one; a new download fixes that. An
   unknown project or epic is a 422.
-- **Search.** Pass Dutch and English phrasings. Checked facts, candidates,
+- **Search.** Send 4 to 6 phrasings of 3 to 8 words: the question in everyday
+  Dutch and in English, technical English terms and likely English story titles,
+  with synonyms in separate phrasings. Checked facts, candidates,
   landings and texts share one order, highest score first. A row's score is the
   sum, over the distinct words of one phrasing that it matches in one language
   configuration, of `rarity * (length_norm + title)`; it keeps its highest over
@@ -207,7 +212,8 @@ memory route answers 501 `Memory needs Postgres; this Fubala runs on SQLite.`
   `1 / (1 + ln(1 + L / 200))` with `L` the number of distinct terms stored for
   the row. `title` is 1 when the word is in the title, else 0; a fact of at most
   40 words has its text as its title (`words`, `why`, tags and the quote do not
-  count), a longer one has none. Notes are found by their body only. A current
+  count), a longer one has none. A title match therefore ranks above a body
+  match only at equal coverage. Notes are found by their body only. A current
   fact that is not a landing has its score multiplied by 1.1. At equal scores
   current facts come first, then doubtful ones, then candidates, current and
   doubtful landings and texts. Replaced and retired facts are last, only in
@@ -260,7 +266,12 @@ memory route answers 501 `Memory needs Postgres; this Fubala runs on SQLite.`
   - **Cap.** Weeks start Monday 00:00 UTC. A run starts only when the tokens
     used plus the estimate of its prompt are below the cap, and is killed when
     it passes what is left. A run without reported usage counts its estimate
-    (`estimated`).
+    (`estimated`). When the cap is reached, the batch does not check again for
+    one hour; a new week, another cap setting or a new grant ends that pause at
+    once (a restart does too). The check takes no model slot. `GET
+    /memory/batch` builds no prompt: it shows "cap reached" only when the tokens
+    used (input and output of this week's runs, an estimate until a run reports
+    its usage) reach the cap plus what was granted.
   - **Input.** At most 40 candidates, lessons first and newest first, then the
     oldest, each with up to 5 similar facts. Not taken: owner rules, facts
     already processed or restored, candidates 3 runs refused, and landings,
@@ -348,7 +359,7 @@ memory route answers 501 `Memory needs Postgres; this Fubala runs on SQLite.`
   questions a live Fubala answers from the start pack or the first five search
   results. It only reads. Run it from `backend/`, with the token in
   `FUBALA_API_TOKEN` (sent as Bearer when set, never printed):
-  `uv run python tools/memory_quality.py QUESTIONS.json --url https://fubala.example.com [--min N]`.
+  `uv run python tools/memory_quality.py QUESTIONS.json --url https://fubala.example.com [--min N] [--phrasings FILE]`.
   The real questions file stays outside the repo.
   - **File.** A non-empty JSON list of objects: `nl` and `en` (the question, at
     most 200 characters each), `project`, `stories` (right story ids or
@@ -365,6 +376,19 @@ memory route answers 501 `Memory needs Postgres; this Fubala runs on SQLite.`
     texts, so keep it out of the repo.
   - **Exit codes.** 0 OK, 1 below `--min`, 2 bad file, unknown project or
     failed call. A 503 on search counts as not found by search (`error 503`).
+  - **Phrasings.** `--phrasings FILE` scores other phrasings next to the old
+    ones. The file is a JSON list with one entry per question, in the same
+    order, each a list of 1 to 6 non-blank strings of at most 200 characters.
+    Example for one question:
+    `[["hoe exporteren we facturen", "how do we export invoices", "invoice CSV export endpoint", "Export invoices"]]`
+    After all other calls, the tool makes one extra search per question with
+    only these phrasings. The old report comes first, then
+    `New phrasings: <n> of <total> found` (in the pack, or in the first five of
+    the new search), per question the new search rank (or `not found`, or
+    `error 503`) and its time, and the question numbers `Gained` and `Lost`.
+    With the flag, `--min` applies to the new score only. A bad file or wrong
+    length exits 2 before any call, and any failed extra search but a 503 exits
+    2 without a report. The phrasings file stays outside the repo.
   - **Header.** Every call sends `X-Fubala-Uncounted: 1`, for leaving these
     calls out of use counts. Nothing counts use yet, so it has no effect today.
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 from fastapi.testclient import TestClient
-from test_mcp_http import app_client, call, call_raw  # noqa: F401
+from test_mcp_http import call, call_raw
 
 from app.db import init_db
 from app.main import create_app
@@ -99,7 +99,7 @@ def test_agent_refused_human_allowed(env, tmp_path):
     assert r.json()["scope"]["version"] == 1
 
 
-def test_mcp_scope_read_and_refusal(app_client, tmp_path):  # noqa: F811
+def test_mcp_scope_read_and_refusal(app_client, tmp_path):
     p = app_client.post("/api/v1/projects", json={"name": "alpha", "root": str(tmp_path)}).json()
     assert call_raw(app_client, "get_project_scope", {"project": "alpha"})["version"] == 0
     assert "scope: not set" in call(app_client, "get_project", {"project": p["id"]})

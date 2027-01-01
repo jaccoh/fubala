@@ -18,12 +18,15 @@ from test_story_list_light import count_statements
 
 from app import memwatch
 from app.events import bus
-from app.models import Project, Story, StoryStatus, utcnow
+from app.models import Project, Story, StoryEvent, StoryStatus, utcnow
 from app.runner import story_payload
-from app.schemas import StoryLightOut, StoryOut
-from app.story_light import HEAVY_KEYS
+from app.schemas import HEAVY_KEYS, StoryLightOut, StoryOut
 
 LONG = "lange review tekst " * 500
+# statements per list call on _mixed_board, measured before the views shared helpers
+MAX_FULL_STATEMENTS = 15
+MAX_LIGHT_STATEMENTS = 12
+MAX_LIGHT_WAITING_STATEMENTS = 6
 
 
 def _stop_scheduler(client) -> None:
@@ -138,6 +141,50 @@ def test_light_statement_count_does_not_grow(client):
 
     assert len(res.json()) == 48
     assert len(many) == len(few)
+
+
+@pytest.mark.parametrize(
+    "query, limit",
+    [
+        ("view=full", MAX_FULL_STATEMENTS),
+        ("view=light", MAX_LIGHT_STATEMENTS),
+        ("view=light&status=waiting", MAX_LIGHT_WAITING_STATEMENTS),
+    ],
+)
+def test_list_statement_count_stays_at_the_baseline(client, query, limit):
+    _stop_scheduler(client)
+    _mixed_board(client)
+    client.get(f"/api/v1/stories?{query}")
+
+    with count_statements(client.app.state.engine) as statements:
+        res = client.get(f"/api/v1/stories?{query}")
+
+    assert res.status_code == 200
+    assert len(statements) <= limit
+
+
+def test_queue_position_and_running_tools_match_the_full_list(client):
+    _stop_scheduler(client)
+    _mixed_board(client)
+    _add(
+        client,
+        *(
+            StoryEvent(story_id="running", kind=kind, data=json.dumps({"call_id": call_id}))
+            for kind, call_id in (
+                ("tool_started", "closed"),
+                ("tool_started", "open"),
+                ("tool_finished", "closed"),
+            )
+        ),
+    )
+
+    full = {r["id"]: r for r in client.get("/api/v1/stories").json()}
+    light = {r["id"]: r for r in client.get("/api/v1/stories?view=light").json()}
+
+    assert full["q-old"]["queue_position"] == light["q-old"]["queue_position"] == 1
+    assert light["q-old"]["waiting_behind"] == full["q-old"]["waiting_behind"]
+    assert light["running"]["running_tools"] == full["running"]["running_tools"]
+    assert [t["call_id"] for t in light["running"]["running_tools"]] == ["open"]
 
 
 @pytest.mark.parametrize("query", ["", "status=waiting", "project=proj", "merged=yes"])

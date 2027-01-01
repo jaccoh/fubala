@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import re
 from pathlib import Path
 
 import httpx
@@ -143,7 +144,7 @@ def test_search_503_counts_as_not_found(tmp_path, capsys):
         ((500, 200), "", "question 1: pack failed with status 500"),
         ((503, 200), "", "question 1: pack failed with status 503"),
         ((200, 401), "", "question 1: search failed with status 401"),
-        ((200, 200), "Unknown or ambiguous project", "unknown or ambiguous project"),
+        ((422, 200), "", "question 1: pack failed with status 422"),
     ],
 )
 def test_failed_call_and_unknown_project(tmp_path, capsys, status, pack, message):
@@ -274,3 +275,128 @@ def test_on_postgres_empty_then_seeded(client, tmp_path, capsys):
 
     pack = client.get("/api/v1/memory/pack", params={"project": "webshop"}).json()["pack"]
     assert memory_quality.full_lines(pack) == [(fact_id, "c-42")]
+
+
+def test_on_postgres_unknown_project(client, tmp_path, capsys):
+    path = _file(tmp_path, [_question(project="zz-unknown")])
+    assert memory_quality.main([path, "--url", "http://testserver"], client) == 2
+    captured = capsys.readouterr()
+    assert captured.err == "question 1: pack failed with status 422\n" and captured.out == ""
+
+
+def _phrasings_file(tmp_path, content):
+    path = tmp_path / "phrasings.json"
+    path.write_text(content if isinstance(content, str) else json.dumps(content), encoding="utf-8")
+    return str(path)
+
+
+def _compare(tmp_path, *args, new_status=200, seen=None, more_hits=()):
+    """Question 1 is found only by the new phrasings, 2 only by the old ones and
+    3 only in the pack."""
+    questions = [
+        _question(nl="een", stories=[], facts=["m-one"]),
+        _question(nl="twee", stories=[], facts=["m-two"]),
+        _question(nl="drie", stories=[], facts=["m-three"]),
+    ]
+    phrasings = [["new one", "extra one"], ["new two"], ["new three"]]
+    hits = {"new one": "m-one", "twee": "m-two", **dict(more_hits)}
+
+    def handler(request):
+        if seen is not None:
+            seen.append(request)
+        if request.url.path.endswith("/pack"):
+            pack = "- m-three Text (source: chat c-1; confirmed 1d ago)"
+            return httpx.Response(200, json={"pack": pack, "tokens": 77})
+        sent = json.loads(request.content)["phrasings"]
+        status = new_status if sent[0].startswith("new ") else 200
+        found = [_fact(hits[p]) for p in sent if p in hits]
+        return httpx.Response(status, json={"hits": found})
+
+    argv = [_file(tmp_path, questions), "--url", "http://fubala", *args]
+    if "--phrasings" in argv:
+        argv.insert(argv.index("--phrasings") + 1, _phrasings_file(tmp_path, phrasings))
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        return memory_quality.main(argv, client=client)
+
+
+def _untimed(text):
+    return re.sub(r"\d+ ms", "N ms", text)
+
+
+def test_phrasings_report_gained_and_lost(tmp_path, capsys):
+    old_calls, seen = [], []
+    assert _compare(tmp_path, seen=old_calls) == 0
+    old = _untimed(capsys.readouterr().out)
+    assert _compare(tmp_path, "--phrasings", seen=seen) == 0
+    out = _untimed(capsys.readouterr().out)
+    assert old.startswith("2 of 3 found\n") and out.startswith(old)
+    assert out[len(old) :].splitlines() == [
+        "New phrasings: 2 of 3 found",
+        "1: new search rank 1, N ms",
+        "2: new search not found, N ms",
+        "3: new search not found, N ms",
+        "Gained: 1",
+        "Lost: 2",
+    ]
+    assert len(seen) == len(old_calls) + 3
+    assert [(r.url, r.content) for r in seen[:6]] == [(r.url, r.content) for r in old_calls]
+    assert [json.loads(r.content) for r in seen[6:]] == [
+        {"phrasings": ["new one", "extra one"], "limit": 40},
+        {"phrasings": ["new two"], "limit": 40},
+        {"phrasings": ["new three"], "limit": 40},
+    ]
+    assert all(r.headers["X-Fubala-Uncounted"] == "1" for r in seen)
+
+
+def test_phrasings_min_uses_the_new_score(tmp_path):
+    # old 2 of 3; new 3 of 3 with the second hit, and 1 of 3 when the new searches answer 503
+    better = {"new two": "m-two"}
+    assert _compare(tmp_path, "--min", "3", more_hits=better) == 1
+    assert _compare(tmp_path, "--min", "3", "--phrasings", more_hits=better) == 0
+    assert _compare(tmp_path, "--min", "2", new_status=503) == 0
+    assert _compare(tmp_path, "--min", "2", "--phrasings", new_status=503) == 1
+
+
+def test_phrasings_503_counts_as_not_found(tmp_path, capsys):
+    assert _compare(tmp_path, "--phrasings", new_status=503) == 0
+    out = _untimed(capsys.readouterr().out)
+    assert "New phrasings: 1 of 3 found\n1: new search error 503, N ms\n" in out
+    assert out.endswith("Gained: none\nLost: 2\n")
+
+
+def test_phrasings_failed_search_prints_no_report(tmp_path, capsys):
+    assert _compare(tmp_path, "--phrasings", new_status=500) == 2
+    captured = capsys.readouterr()
+    assert captured.err == "question 1: search failed with status 500\n"
+    assert captured.out == ""
+
+
+@pytest.mark.parametrize(
+    "content, message",
+    [
+        ("secret not json", "JSONDecodeError"),
+        ({"secret": 1}, "one entry per question"),
+        ([["secret"]], "one entry per question"),
+        ([["secret"], ["secret"], ["secret"]], "one entry per question"),
+        ([["secret"], "secret"], "question 2:"),
+        ([[], ["secret"]], "question 1:"),
+        ([["secret"] * 7, ["secret"]], "question 1:"),
+        ([["secret"], [" "]], "question 2:"),
+        ([["secret"], [1]], "question 2:"),
+        ([["secret"], ["secret" * 40]], "question 2:"),
+    ],
+)
+def test_bad_phrasings_file_makes_no_call(tmp_path, capsys, content, message):
+    seen = []
+    path = _phrasings_file(tmp_path, content)
+    assert _run(tmp_path, [_question(), _question()], "--phrasings", path, seen=seen) == 2
+    captured = capsys.readouterr()
+    assert captured.err.startswith("bad phrasings file:") and message in captured.err
+    assert "secret" not in captured.err and captured.out == "" and seen == []
+
+
+def test_missing_phrasings_file_makes_no_call(tmp_path, capsys):
+    seen = []
+    path = str(tmp_path / "absent.json")
+    assert _run(tmp_path, [_question()], "--phrasings", path, seen=seen) == 2
+    assert capsys.readouterr().err == "bad phrasings file: FileNotFoundError\n" and seen == []

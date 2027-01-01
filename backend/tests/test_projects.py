@@ -1,7 +1,13 @@
 """Projects and the permission guardrail with live operator decisions."""
 
+import re
 
 import pytest
+from sqlmodel import Session
+
+from app.models import Project, Story
+from app.schemas import HEAVY_KEYS
+from tests.test_story_list_light import count_statements
 
 
 @pytest.fixture
@@ -348,3 +354,27 @@ def test_mcp_update_project_documents_land_job():
 
     assert "land_job" in mcp_tools.update_project.__doc__
     assert "Gitea only" in mcp_tools.update_project.__doc__
+
+
+def test_project_list_reads_no_heavy_story_column(client):
+    # scheduler hard-off: its polling would add statements
+    client.portal.call(client.app.state.story_runner.stop)
+    long = dict.fromkeys(
+        ("description", "acceptance", "spec", "spec_history", "verify_result", "ai_review"),
+        "x" * 500,
+    )
+    with Session(client.app.state.engine) as db:
+        for pid, count in (("one", 1), ("three", 3)):
+            db.add(Project(id=pid, name=pid, root=f"/nonexistent/{pid}"))
+            for i in range(count):
+                db.add(Story(title=f"{pid} {i}", project_id=pid, **long))
+        db.commit()
+    heavy = re.compile(rf"stories\.({'|'.join(HEAVY_KEYS)})\b")
+
+    with count_statements(client.app.state.engine) as statements:
+        res = client.get("/api/v1/projects")
+
+    assert res.status_code == 200
+    assert {p["id"]: p["story_count"] for p in res.json()} == {"one": 1, "three": 3}
+    assert any("stories." in s for s in statements)
+    assert [s for s in statements if heavy.search(s)] == []

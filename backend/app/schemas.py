@@ -374,6 +374,19 @@ class StoryUpdate(BaseModel):
     _change_type_must_be_known = field_validator("change_type")(_check_change_type)
 
 
+# left out of the light list and of SSE story events
+HEAVY_KEYS = (
+    "description",
+    "acceptance",
+    "spec",
+    "spec_history",
+    "verify_result",
+    "ai_review",
+    "coder_note",
+)
+ERROR_START = 300
+
+
 class StoryLightOut(BaseModel):
     """One row of GET /stories?view=light: no long texts. Null fields and an
     empty `running_tools` are left out of the response."""

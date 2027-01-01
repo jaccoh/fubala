@@ -11,11 +11,10 @@ import asyncio
 import json
 from typing import Any
 
+from .schemas import ERROR_START, HEAVY_KEYS
+
 
 def _light_story_event(data: dict[str, Any]) -> dict[str, Any]:
-    # imported late: story_light imports the runner, which imports this module
-    from .story_light import ERROR_START, HEAVY_KEYS
-
     story = data.get("story")
     if not isinstance(story, dict):
         return data
@@ -35,7 +34,7 @@ class EventBus:
         """Fan out to subscribers. Safe from any thread: off a queue's loop
         thread the put is forwarded with call_soon_threadsafe.
 
-        `story` events go out without the long texts (story_light); the
+        `story` events go out without the long texts (schemas.HEAVY_KEYS); the
         caller's dicts stay as they are."""
         if kind == "story":
             data = _light_story_event(data)

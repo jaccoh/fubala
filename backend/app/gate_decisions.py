@@ -9,6 +9,7 @@ from typing import Any
 
 from sqlmodel import Session, select
 
+from .event_data import read_event_data
 from .models import StoryEvent, StoryStatus
 from .schemas import as_utc_iso
 
@@ -51,14 +52,6 @@ def record(
     db.add(StoryEvent(story_id=story_id, kind=KIND, data=json.dumps(data)))
 
 
-def _data(event: StoryEvent) -> dict[str, Any]:
-    try:
-        data = json.loads(event.data or "{}")
-    except ValueError:
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
 def review_skipped(db: Session, story_id: str) -> bool:
     """No code review verdict since the story last went to executing."""
     events = db.exec(
@@ -67,7 +60,7 @@ def review_skipped(db: Session, story_id: str) -> bool:
         .order_by(StoryEvent.id.desc())
     ).all()
     for event in events:
-        data = _data(event)
+        data = read_event_data(event.data)
         if event.kind == "ai_review" and data.get("verdict") in ("approved", "rejected"):
             return False
         if event.kind == "status" and data.get("to") == StoryStatus.EXECUTING:
@@ -127,7 +120,7 @@ def decisions(events: Iterable[StoryEvent]) -> list[dict[str, Any]]:
     recorded = False
     override: dict[str, Any] | None = None  # an old override awaiting its approval
     for event in events:
-        data = _data(event)
+        data = read_event_data(event.data)
         if event.kind == KIND:
             recorded = True
         else:

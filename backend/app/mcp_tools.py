@@ -3378,8 +3378,12 @@ async def search_memory(
     sources: str | None = None,
     raw: bool = False,
 ) -> str:
-    """Search the shared memory (Postgres only). Pass 1 to 6 phrasings of at
-    most 200 characters, both in Dutch and in English. Filters only narrow:
+    """Search the shared memory (Postgres only). Send 4 to 6 phrasings of 3 to
+    8 words: the question in everyday Dutch, the same in English, technical
+    English terms, and one or two likely English story titles. Put synonyms in
+    separate phrasings, because the best single phrasing counts and its matched
+    words add up. The hard limits stay 1 to 6 phrasings of at most 200
+    characters. Filters only narrow:
     scope, project, epic, kinds, since (updated since, ISO time). limit:
     default 10, at most 50. Facts and stories, specs, notes and current briefs
     (with their story's live status) come in one order, highest score first:

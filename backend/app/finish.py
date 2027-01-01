@@ -8,12 +8,12 @@ build a `Proof`. A proof is True, False or None (unknown: nothing changes).
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 
 from sqlmodel import Session, select
 
 from . import forge_errors, workspaces
+from .event_data import parse_event_data
 from .models import (
     Project,
     ProjectDelivery,
@@ -23,8 +23,7 @@ from .models import (
     StoryKind,
     StoryStatus,
 )
-from .settings_store import load_settings
-from .target_branch import story_target_branch
+from .target_branch import configured_target, project_root_or_default, story_target_branch
 
 FINAL = (StoryStatus.DONE, StoryStatus.FAILED, StoryStatus.SUPERSEDED)
 NO_CHANGES = "land failed: the story branch has no changes"
@@ -65,6 +64,10 @@ class Proof:
 
 def extra_commits_error(shas) -> str:
     return f"land failed: commits after the approval: {', '.join(shas)}; approve again"
+
+
+def unapproved_error(story: Story, bad) -> str:
+    return extra_commits_error(bad) if story.approved_sha else UNAPPROVED
 
 
 # ---- the guard -------------------------------------------------------------
@@ -124,16 +127,14 @@ def unmerged_work(db: Session, story: Story) -> bool | None:
     if (story.kind or StoryKind.CODE) != StoryKind.CODE or not story.base_ref:
         return False
     project = db.get(Project, story.project_id) if story.project_id else None
-    root = (project.root if project else None) or load_settings(db.get_bind()).get(
-        "project_root"
-    )
+    root = project_root_or_default(db, project)
     if not root:
         return None
     try:
         branch = f"fubala/{story.id}"
         heads = [
-            workspaces.resolve_sha(root, f"refs/heads/{branch}"),
-            workspaces.resolve_sha(root, workspaces.tracking(branch)),
+            workspaces.find_sha(root, f"refs/heads/{branch}"),
+            workspaces.find_sha(root, workspaces.tracking(branch)),
             story.pushed_sha,
         ]
         wt = workspaces.worktree_path(root, story.id)
@@ -146,14 +147,12 @@ def unmerged_work(db: Session, story: Story) -> bool | None:
         heads = {head for head in heads if head}
         if not heads:
             return False
-        target = story_target_branch(db, story)
-        if not target and project is not None and project.delivery == ProjectDelivery.PUSH:
-            target = project.pr_base_branch
+        target = configured_target(db, story, project)
         target = target or workspaces.current_branch(root)
         if not target:
             return None
         side = workspaces.tracking(target)
-        if not workspaces.resolve_sha(root, side):
+        if not workspaces.find_sha(root, side):
             side = f"refs/heads/{target}"
         unknown = False
         for head in heads:
@@ -221,9 +220,7 @@ def _load_context(db: Session, story: Story) -> _Ctx:
     from .forge import forge_for
 
     project = db.get(Project, story.project_id) if story.project_id else None
-    root = (project.root if project else None) or load_settings(db.get_bind()).get(
-        "project_root"
-    )
+    root = project_root_or_default(db, project)
     if not root:
         raise workspaces.RemoteError("no project root configured")
     repo = None
@@ -236,9 +233,7 @@ def _load_context(db: Session, story: Story) -> _Ctx:
         if project.pr_token_file:
             token = forge_errors.read_token(project.pr_token_file)
             env = forge_for(project).push_env(project.pr_api_base or "", token) or None
-    target = story_target_branch(db, story)
-    if not target and push:
-        target = project.pr_base_branch
+    target = configured_target(db, story, project)
     return _Ctx(
         story.id,
         root,
@@ -256,7 +251,7 @@ def _proof_context(db: Session, story: Story) -> _Ctx:
     """`_load_context` with the story's notes: all a proof needs from the
     database. No git."""
     ctx = _load_context(db, story)
-    ctx.notes = _notes(db, story.id)
+    ctx.notes = note_events(db, story.id)
     return ctx
 
 
@@ -274,19 +269,17 @@ def _resolve_target(ctx: _Ctx) -> None:
         raise workspaces.RemoteError("cannot tell the target branch")
 
 
-def _notes(db: Session, story_id: str) -> list[dict]:
+def note_events(db: Session, story_id: str) -> list[dict]:
+    """The story's note events; malformed and non-dict rows are skipped."""
     rows = db.exec(
         select(StoryEvent.data).where(
             StoryEvent.story_id == story_id, StoryEvent.kind == "note"
-        )
+        ).order_by(StoryEvent.id)
     ).all()
     out = []
     for row in rows:
-        try:
-            data = json.loads(row or "{}")
-        except ValueError:
-            continue
-        if isinstance(data, dict):
+        data = parse_event_data(row)
+        if data is not None:
             out.append(data)
     return out
 
@@ -330,29 +323,32 @@ def _unknown(cause: str = _UNCOMPARABLE) -> Proof:
 _UNREADABLE = "the remote cannot be read"
 
 
-def note_unknown(db: Session, story: Story, proof: Proof) -> None:
-    """One note per approval with why a landing proof is unknown; commits."""
-    from .guardrails import redact_secrets
+def _note_once(db: Session, story: Story, flag: str, fields: dict) -> None:
+    """Record a `flag` note unless this approval has one; commits."""
     from .runner import record_event
 
     approved = story.approved_sha
     if any(
-        data.get("proof_unknown") is True and data.get("approved_sha") == approved
-        for data in _notes(db, story.id)
+        data.get(flag) is True and data.get("approved_sha") == approved
+        for data in note_events(db, story.id)
     ):
         return
     record_event(
-        db,
-        story.id,
-        "note",
-        {
-            "proof_unknown": True,
-            "approved_sha": approved,
-            "cause": redact_secrets(proof.why),
-            "feedback": False,
-        },
+        db, story.id, "note", {flag: True, "approved_sha": approved, **fields}
     )
     db.commit()
+
+
+def note_unknown(db: Session, story: Story, proof: Proof) -> None:
+    """One note per approval with why a landing proof is unknown; commits."""
+    from .guardrails import redact_secrets
+
+    _note_once(
+        db,
+        story,
+        "proof_unknown",
+        {"cause": redact_secrets(proof.why), "feedback": False},
+    )
 
 
 def _old_tips(ctx: _Ctx) -> list[str]:
@@ -492,8 +488,6 @@ def check_commits(db: Session, story: Story, head: str) -> tuple[bool | None, li
                     f"the target branch {ctx.target} does not exist on the remote"
                 ]
             return None, result[1] or [_UNCOMPARABLE]
-    elif result[0] is None:
-        return None, result[1] or [_UNCOMPARABLE]
     return result
 
 
@@ -535,7 +529,6 @@ def note_commit_check(
     """Count the unknown answers of `check_commits` in a row; the third writes
     one note per approval and commits. A known answer resets the count."""
     from .guardrails import redact_secrets
-    from .runner import record_event
 
     if ok is not None:
         if _waits.pop(story.id, (None, 0, ""))[1] >= WAIT_NOTE_AFTER:
@@ -548,23 +541,12 @@ def note_commit_check(
     _waits[story.id] = (approved, count, cause)
     if count != WAIT_NOTE_AFTER:
         return
-    if not any(
-        data.get("commit_check_unknown") is True and data.get("approved_sha") == approved
-        for data in _notes(db, story.id)
-    ):
-        record_event(
-            db,
-            story.id,
-            "note",
-            {
-                "commit_check_unknown": True,
-                "approved_sha": approved,
-                "cause": cause,
-                "reason": _wait_text(cause),
-                "feedback": False,
-            },
-        )
-        db.commit()
+    _note_once(
+        db,
+        story,
+        "commit_check_unknown",
+        {"cause": cause, "reason": _wait_text(cause), "feedback": False},
+    )
     _publish(db, story)
 
 
@@ -789,12 +771,6 @@ def prove_member(
         return _unknown(str(e))
 
 
-def prove_confirm(db: Session, story: Story, merge_sha: str) -> Proof:
-    """A named commit on the remote target is the one that landed the approved
-    work: the proof of a merged PR whose head is the approved commit."""
-    return confirm_proof(_load_proof(db, story), merge_sha)
-
-
 def confirm_context(db: Session, story: Story) -> _Ctx | Proof:
     """What `confirm_proof` needs, readable after the session closes."""
     ctx = _load_proof(db, story)
@@ -804,7 +780,9 @@ def confirm_context(db: Session, story: Story) -> _Ctx | Proof:
 
 
 def confirm_proof(ctx: _Ctx | Proof, merge_sha: str) -> Proof:
-    """`prove_confirm` without a session: git only."""
+    """A named commit on the remote target is the one that landed the approved
+    work: the proof of a merged PR whose head is the approved commit. Git only,
+    needs no session."""
     if isinstance(ctx, Proof):
         return ctx
     approved = ctx.approved_sha
@@ -885,12 +863,6 @@ def store_audit_proof(db: Session, story_id: str, proof: Proof) -> bool:
 # ---- no code ----------------------------------------------------------------
 
 
-def unlanded_work(db: Session, story: Story) -> str | None:
-    """Why the story may not be closed as "no code"; None when nothing would
-    be left behind."""
-    return unlanded(story.id, no_code_context(db, story))
-
-
 def no_code_context(db: Session, story: Story) -> _Ctx | str:
     """What `unlanded` needs, readable after the session closes; a string is
     why it cannot be loaded."""
@@ -904,7 +876,8 @@ def no_code_context(db: Session, story: Story) -> _Ctx | str:
 
 
 def unlanded(story_id: str, ctx: _Ctx | str) -> str | None:
-    """`unlanded_work` without a session: git only."""
+    """Why the story may not be closed as "no code"; None when nothing would
+    be left behind. Git only."""
     from .headless import _safe
     from .runner import data_dir_for_artifacts
 
@@ -934,7 +907,7 @@ def unlanded(story_id: str, ctx: _Ctx | str) -> str | None:
             target, name = f"refs/heads/{ctx.target}", ctx.target
             if not workspaces.resolve_sha(ctx.root, target):
                 return f"the target branch {name} is missing"
-        heads = [workspaces.resolve_sha(ctx.root, ref) for ref in refs]
+        heads = [workspaces.find_sha(ctx.root, ref) for ref in refs]
         wt = workspaces.worktree_path(ctx.root, story_id)
         if wt.exists():
             heads.append(workspaces.worktree_head(wt))

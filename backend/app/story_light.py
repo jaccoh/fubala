@@ -13,18 +13,6 @@ from .models import Story, StoryKind, StoryPriority, effective_execution
 from .runner import slot_state
 from .schemas import StoryLightOut, as_utc_iso
 
-# left out of the light list and of SSE story events
-HEAVY_KEYS = (
-    "description",
-    "acceptance",
-    "spec",
-    "spec_history",
-    "verify_result",
-    "ai_review",
-    "coder_note",
-)
-ERROR_START = 300
-
 # every column light_row reads (finish and live included); `error` is selected
 # apart, cut in SQL
 LIGHT_COLUMNS = (

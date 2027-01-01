@@ -21,6 +21,7 @@ from app.models import (
     Repo,
     RepoCredKind,
     Story,
+    StoryEvent,
     StoryKind,
     StoryStatus,
     TrainBatch,
@@ -568,21 +569,36 @@ def test_train_member_through_a_squash(pr, guard_world):
     assert (proof.ok, proof.sha) == (True, squash), proof
 
 
+def prove_named(db, story, sha: str) -> finish.Proof:
+    return finish.confirm_proof(finish.confirm_context(db, story), sha)
+
+
 def test_confirm_needs_a_remote_commit_with_the_approved_work(pr, guard_world):
     db, story, _ = pr
     root, _ = guard_world
     local_only = commit_file(root, "local.txt")
-    assert finish.prove_confirm(db, story, local_only).ok is False
+    assert prove_named(db, story, local_only).ok is False
     git(root, "reset", "-q", "--hard", "HEAD~1")
     unrelated = commit_file(root, "other.txt")
     publish(root)
-    assert finish.prove_confirm(db, story, unrelated).ok is False
+    assert prove_named(db, story, unrelated).ok is False
     merge = land(root, "fubala/s1")
-    assert finish.prove_confirm(db, story, merge[:10]).sha == merge
+    assert prove_named(db, story, merge[:10]).sha == merge
 
 
 def notes(db, story, key: str) -> list:
-    return [n.get("cause", n[key]) for n in finish._notes(db, story.id) if key in n]
+    return [n.get("cause", n[key]) for n in finish.note_events(db, story.id) if key in n]
+
+
+def test_note_events_skips_unreadable_rows(guard_client):
+    deep = '{"a":' * 100_000 + "1" + "}" * 100_000
+    with Session(guard_client.app.state.engine) as db:
+        db.add(Story(id="s1", title="s"))
+        db.commit()
+        for data in ('{"n": 1}', "{broken", "[]", deep, "{}", '{"n": 2}'):
+            db.add(StoryEvent(story_id="s1", kind="note", data=data))
+        db.commit()
+        assert finish.note_events(db, "s1") == [{"n": 1}, {}, {"n": 2}]
 
 
 # ---- work that came in after the approval ------------------------------------
@@ -1037,7 +1053,7 @@ def test_confirm_refuses_an_unrelated_commit_after_the_work_landed(pr, guard_wor
     land(root, "fubala/s1")
     unrelated = commit_file(root, "other.txt")
     publish(root)
-    assert finish.prove_confirm(db, story, unrelated).ok is False
+    assert prove_named(db, story, unrelated).ok is False
 
 
 @pytest.mark.parametrize("how", [land, squash])
@@ -1045,7 +1061,7 @@ def test_confirm_refuses_later_commits(pr, guard_world, how):
     db, story, _ = pr
     root, _ = guard_world
     extra_commit(root)
-    proof = finish.prove_confirm(db, story, how(root, "fubala/s1"))
+    proof = prove_named(db, story, how(root, "fubala/s1"))
     assert proof.ok is False and "approve again" in proof.error, proof
 
 
@@ -1053,7 +1069,7 @@ def test_confirm_accepts_an_exact_squash(pr, guard_world):
     db, story, _ = pr
     root, _ = guard_world
     merge = squash(root, "fubala/s1")
-    proof = finish.prove_confirm(db, story, merge)
+    proof = prove_named(db, story, merge)
     assert (proof.ok, proof.sha) == (True, merge), proof
 
 
@@ -1248,6 +1264,21 @@ def test_the_third_unknown_check_writes_one_note_and_shows(quiet, pr, guard_worl
     assert finish.land_wait(story) is None
 
 
+def test_one_unknown_note_per_approval(quiet, pr):
+    db, story, _ = pr
+    finish.note_unknown(db, story, finish.Proof(None, why="x"))
+    finish.note_unknown(db, story, finish.Proof(None, why="y"))
+    assert notes(db, story, "proof_unknown") == ["x"]
+    story.approved_sha = "f" * 40
+    db.add(story)
+    db.commit()
+    finish.note_unknown(db, story, finish.Proof(None, why="z"))
+    assert notes(db, story, "proof_unknown") == ["x", "z"]
+    for _ in range(3):
+        finish.note_commit_check(db, story, None, ["w"])
+    assert notes(db, story, "commit_check_unknown") == ["w"]
+
+
 def test_train_counts_a_dead_remote(quiet, guard_client, guard_world):
     root, bare = guard_world
     pid, sid, bid = train_member(guard_client, root, extra=False)
@@ -1276,7 +1307,7 @@ def test_a_deleted_target_branch_is_named(quiet, guard_client, pr, guard_world, 
     db.add(story)
     db.commit()
     git(bare, "update-ref", "-d", "refs/heads/proto/x")
-    assert finish.unlanded_work(db, story) == (
+    assert finish.unlanded(story.id, finish.no_code_context(db, story)) == (
         "the target branch origin/proto/x does not exist"
     )
     monkeypatch.setattr(train, "LAND_MISSING_MIN_DWELL", 0.0)
@@ -1300,6 +1331,20 @@ def break_ancestry(monkeypatch, old: str, new: str) -> list:
 
     def fake(root, *args, **kwargs):
         if args in calls:
+            hits.append(args)
+            raise workspaces.WorkspaceError("git failed: timed out")
+        return real(root, *args, **kwargs)
+
+    monkeypatch.setattr(workspaces, "_git", fake)
+    return hits
+
+
+def break_read(monkeypatch, ref: str) -> list:
+    """Reading `ref` fails, in both call forms; returns the hits."""
+    real, hits = workspaces._git, []
+
+    def fake(root, *args, **kwargs):
+        if args[0] in ("rev-parse", "for-each-ref") and args[-1] in (ref, f"{ref}^{{commit}}"):
             hits.append(args)
             raise workspaces.WorkspaceError("git failed: timed out")
         return real(root, *args, **kwargs)
@@ -1435,3 +1480,83 @@ def test_check_approval_cannot_check_on_a_git_error(pr, guard_world, monkeypatch
         finish.check_approval(db, story, head)
     assert type(refused.value) is workspaces.RemoteError
     assert hits
+
+
+# ---- a failed git read is never "nothing unmerged" --------------------------
+
+
+LOCAL_HEAD = "refs/heads/fubala/s1"
+TRACKING_HEAD = "refs/remotes/origin/fubala/s1"
+
+
+def unlanded_s1(db, story) -> str | None:
+    return finish.unlanded(story.id, finish.no_code_context(db, story))
+
+
+@pytest.mark.parametrize("ref", [LOCAL_HEAD, TRACKING_HEAD])
+def test_unmerged_work_is_unknown_on_a_failed_head_read(
+    quiet, pr, guard_world, monkeypatch, ref
+):
+    root, _ = guard_world
+    db, story, _ = pr
+    story.pushed_sha = None
+    other = TRACKING_HEAD if ref == LOCAL_HEAD else LOCAL_HEAD
+    git(root, "update-ref", other, story.base_ref)
+    assert finish.unmerged_work(db, story) is True
+    hits = break_read(monkeypatch, ref)
+    assert finish.unmerged_work(db, story) is None
+    assert hits
+
+
+def test_unmerged_work_is_unknown_on_a_failed_target_read(
+    quiet, pr, guard_world, monkeypatch
+):
+    root, _ = guard_world
+    db, story, _ = pr
+    story.pushed_sha = None
+    git(root, "merge", "-q", "--no-ff", "fubala/s1", "-m", "local only")
+    assert finish.unmerged_work(db, story) is True
+    hits = break_read(monkeypatch, "refs/remotes/origin/main")
+    assert finish.unmerged_work(db, story) is None
+    assert hits
+
+
+@pytest.mark.parametrize("ref", [LOCAL_HEAD, TRACKING_HEAD])
+def test_unlanded_gives_a_reason_on_a_failed_head_read(
+    quiet, pr, guard_world, monkeypatch, ref
+):
+    root, _ = guard_world
+    db, story, _ = pr
+    story.pushed_sha = None
+    if ref == LOCAL_HEAD:
+        git(root, "push", "-q", "-f", "origin", f"{story.base_ref}:{LOCAL_HEAD}")
+    else:
+        git(root, "update-ref", LOCAL_HEAD, story.base_ref)
+    assert "not on origin/main" in unlanded_s1(db, story)
+    hits = break_read(monkeypatch, ref)
+    assert "git failed: timed out" in (unlanded_s1(db, story) or "")
+    assert hits
+
+
+@pytest.mark.parametrize("based", [True, False])
+def test_a_really_missing_branch_keeps_its_answer(quiet, pr, guard_world, based):
+    root, _ = guard_world
+    db, story, _ = pr
+    story.pushed_sha = None
+    if not based:
+        story.base_ref = None
+    git(root, "push", "-q", "origin", "--delete", "fubala/s1")
+    git(root, "branch", "-q", "-D", "fubala/s1")
+    assert git(root, "for-each-ref", LOCAL_HEAD, TRACKING_HEAD) == ""
+    assert finish.unmerged_work(db, story) is False
+    assert unlanded_s1(db, story) == ("the story branch is missing" if based else None)
+
+
+def test_an_absent_tracking_target_uses_the_local_one(quiet, pr, guard_world):
+    root, _ = guard_world
+    db, story, _ = pr
+    story.pushed_sha = None
+    git(root, "update-ref", "-d", "refs/remotes/origin/main")
+    assert finish.unmerged_work(db, story) is True
+    git(root, "merge", "-q", "--no-ff", "fubala/s1", "-m", "local only")
+    assert finish.unmerged_work(db, story) is False

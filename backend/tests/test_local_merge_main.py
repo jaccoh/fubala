@@ -5,48 +5,9 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from local_merge_helpers import BRANCH, HEAD, SID, commit_file, git
 
 from app import forge, runner, workspaces
-
-SID = "s1"
-BRANCH = f"fubala/{SID}"
-
-
-def git(cwd, *args):
-    return subprocess.run(
-        ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
-        cwd=cwd,
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-
-
-def commit_file(clone, name, text, push_ref):
-    (clone / name).write_text(text)
-    git(clone, "add", "-A")
-    git(clone, "commit", "-qm", f"edit {name}")
-    git(clone, "push", "-q", "origin", f"HEAD:refs/heads/{push_ref}")
-
-
-@pytest.fixture
-def world(tmp_path, monkeypatch):
-    for k, v in (("NAME", "t"), ("EMAIL", "t@t")):
-        monkeypatch.setenv(f"GIT_AUTHOR_{k}", v)
-        monkeypatch.setenv(f"GIT_COMMITTER_{k}", v)
-    bare = tmp_path / "remote.git"
-    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(bare))
-    root = tmp_path / "project"
-    git(tmp_path, "clone", "-q", str(bare), str(root))
-    git(root, "checkout", "-q", "-b", "main")
-    commit_file(root, "a.txt", "a\n", "main")
-    git(root, "branch", "-q", "--set-upstream-to=origin/main")
-    other = tmp_path / "other"
-    git(tmp_path, "clone", "-q", str(bare), str(other))
-    git(other, "checkout", "-q", "-b", BRANCH)
-    commit_file(other, "story.txt", "story\n", BRANCH)
-    git(other, "checkout", "-q", "main")
-    return SimpleNamespace(root=root, bare=bare, other=other)
 
 
 def merge_commits(w):
@@ -207,9 +168,6 @@ def test_no_worktree_keeps_the_unsupported_path(world, land):
 
 # ---- the three land sites ---------------------------------------------------
 
-HEAD = "a" * 40
-
-
 class _SiteForge(NoUpdateForge):
     def __init__(self, status):
         self.status = status
@@ -235,38 +193,6 @@ class _SiteForge(NoUpdateForge):
 
     def find_latest_workflow_run(self, *a, **k):
         return None
-
-
-@pytest.fixture
-def site(world, tmp_path, monkeypatch):
-    from sqlmodel import Session, SQLModel, create_engine
-
-    from app.models import Project, ProjectDelivery, Story, StoryStatus
-
-    token = tmp_path / "token"
-    token.write_text("tok\n")
-    engine = create_engine(f"sqlite:///{tmp_path / 's.db'}")
-    SQLModel.metadata.create_all(engine)
-    monkeypatch.setattr(runner, "LAND_GREEN_UNMERGED_MIN_DWELL", 0.0)
-    monkeypatch.setattr(runner, "_land_behind", lambda *a, **k: (True, "b" * 40))
-    monkeypatch.setattr(runner, "_land_race_detected", lambda *a, **k: (True, "b" * 40))
-    with Session(engine) as db:
-        project = Project(
-            name="p", root=str(world.root), delivery=ProjectDelivery.PUSH,
-            pr_api_base="http://x", pr_repo="o/r", pr_base_branch="main",
-            pr_token_file=str(token),
-        )
-        db.add(project)
-        db.commit()
-        story = Story(
-            id=SID, title="t", status=StoryStatus.LANDING, project_id=project.id,
-            pr_index=3, pr_url="https://x/3",
-            pushed_sha=git(world.bare, "rev-parse", BRANCH),
-            approved_sha=HEAD,  # the head _SiteForge reports
-        )
-        db.add(story)
-        db.commit()
-        yield db, story
 
 
 def _poll(db, story, fg, monkeypatch, times):

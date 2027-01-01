@@ -358,8 +358,6 @@ def _bounce_code_member(
 
 
 def _record_note(db: Session, story_id: str, data: dict[str, Any]) -> None:
-    from .models import StoryEvent
-
     db.add(StoryEvent(story_id=story_id, kind="note", data=json.dumps(data)))
 
 
@@ -393,17 +391,8 @@ def train_max(project: Project) -> int:
     return int(project.train_max or DEFAULT_MAX)
 
 
-def train_ready(project: Project | None) -> bool:
-    """Can this project run a train? Push delivery + the full pr_* wiring —
-    the batch PR is an ordinary PR, so everything the story PR needed is
-    still needed."""
-    if project is None:
-        return False
-    try:
-        if not forge_for(project).supports_train:
-            return False
-    except ForgeUnsupported:
-        return False
+def _pr_wiring_complete(project: Project) -> bool:
+    """Push delivery (unset = merge) and all four pr_* fields set."""
     if (project.delivery or ProjectDelivery.MERGE) != ProjectDelivery.PUSH:
         return False
     return all(
@@ -416,22 +405,29 @@ def train_ready(project: Project | None) -> bool:
     )
 
 
+def train_ready(project: Project | None) -> bool:
+    """Can this project run a train? Push delivery + the full pr_* wiring —
+    the batch PR is an ordinary PR, so everything the story PR needed is
+    still needed."""
+    if project is None:
+        return False
+    try:
+        if not forge_for(project).supports_train:
+            return False
+    except ForgeUnsupported:
+        return False
+    return _pr_wiring_complete(project)
+
+
 def landing_tested(project: Project | None) -> bool:
     """Does the landing test the merged result before it reaches the target?
     True for push delivery with the full pr_* wiring (the PR's CI, on any
     forge); with the merge train on, the train must be able to run."""
-    if project is None or (project.delivery or ProjectDelivery.MERGE) != ProjectDelivery.PUSH:
+    if project is None or not _pr_wiring_complete(project):
         return False
     if train_enabled(project):
         return train_ready(project)
-    return all(
-        (
-            project.pr_api_base,
-            project.pr_repo,
-            project.pr_base_branch,
-            project.pr_token_file,
-        )
-    )
+    return True
 
 
 # ---- join (called from _approve_push) --------------------------------------
@@ -746,8 +742,9 @@ def _flush(db: Session, project: Project, batch: TrainBatch, red_runs: int = 0) 
                 finish.note_commit_check(db, story, None, ["the remote cannot be read"])
         return  # nothing changed: the next tick retries
     # check every member before anything changes: an unknown verdict makes the
-    # whole flush wait. A missing branch cannot be merged, so it goes on below.
-    # each member ref is resolved once: the sha checked is the sha merged
+    # whole flush wait, and so does a git failure while resolving a ref. A
+    # missing branch cannot be merged, so it goes on below.
+    # each member ref is resolved once: only the sha checked is merged
     checks: dict[str, tuple[bool | None, list[str]]] = {}
     pins: dict[str, str] = {}
     waiting = False
@@ -756,9 +753,16 @@ def _flush(db: Session, project: Project, batch: TrainBatch, red_runs: int = 0) 
         if story is None or story.status != StoryStatus.LANDING:
             continue
         ref = workspaces.tracking(f"fubala/{sid}")
-        pin = workspaces.resolve_sha(project_root, ref)
-        pins[sid] = pin or ref  # a missing branch fails the merge below
-        checks[sid] = finish.check_commits(db, story, pins[sid])
+        try:
+            pin = workspaces.find_sha(project_root, ref)
+        except workspaces.WorkspaceError as e:
+            cause = f"git cannot resolve the story branch: {e}"
+            finish.note_commit_check(db, story, None, [cause])
+            log.warning("batch %s: cannot check the commits of story %s", batch.id, sid)
+            waiting = True
+            continue
+        pins[sid] = pin  # "": the branch is missing, which fails the merge below
+        checks[sid] = finish.check_commits(db, story, pin or ref)
         if checks[sid][0] is None and not pin:
             continue
         finish.note_commit_check(db, story, *checks[sid])
@@ -774,9 +778,11 @@ def _flush(db: Session, project: Project, batch: TrainBatch, red_runs: int = 0) 
     # (crash recovery, update-branch conflict) must re-stamp it consistently
     # even though the re-flush rewrites head_sha.
     try:
-        base_sha = _git(repo, "rev-parse", base_ref).strip()
-    except workspaces.WorkspaceError:
-        base_sha = ""
+        base_sha = workspaces.find_sha(project_root, base_ref)
+    except workspaces.WorkspaceError as e:
+        log.warning("batch %s: cannot resolve the base: %s", batch.id, e)
+        return  # nothing changed: the next tick retries
+    # "" means the base is absent: the worktree add below fails the batch
     conflicted: list[str] = []
     landed: list[str] = []
     head_sha = ""
@@ -803,11 +809,7 @@ def _flush(db: Session, project: Project, batch: TrainBatch, red_runs: int = 0) 
                 continue
             ok, bad = checks[sid]
             if ok is False:
-                error = (
-                    finish.extra_commits_error(bad)
-                    if story.approved_sha
-                    else finish.UNAPPROVED
-                )
+                error = finish.unapproved_error(story, bad)
                 _bounce(
                     db,
                     story,
@@ -821,6 +823,9 @@ def _flush(db: Session, project: Project, batch: TrainBatch, red_runs: int = 0) 
                 )
                 continue
             try:
+                if not pins[sid]:
+                    # never by name: the ref could appear after the check
+                    raise workspaces.WorkspaceError("the story branch is missing")
                 _git(wt, "merge", "--no-ff", pins[sid], "-m", f"train {batch.id}: story {sid}")
                 landed.append(sid)
             except workspaces.WorkspaceError:

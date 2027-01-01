@@ -42,7 +42,6 @@ MAX_STARTS = 3  # failed or interrupted runs per day
 RETRY_AFTER = timedelta(hours=1)
 MAX_CANDIDATES = 40
 MAX_REFUSALS = 3  # a candidate this many runs refused is left to the coordinator
-TEXT_LIMIT = 400
 FULL_TEXT_LIMIT = 2000  # of a long candidate's uncut text in the prompt
 EARLIER_WEEKS = 8
 SHOWN_RUNS = 20
@@ -89,9 +88,10 @@ def week_start(at: datetime) -> datetime:
 
 
 class CapReached(Exception):
-    def __init__(self, week: datetime) -> None:
+    def __init__(self, week: datetime, cap: int) -> None:
         super().__init__(f"weekly token cap reached in the week of {week.date()}")
         self.week = week
+        self.cap = cap  # with what was granted that week
 
 
 class Refused(Exception):
@@ -100,12 +100,12 @@ class Refused(Exception):
 
 @dataclass
 class Plan:
-    run_id: int
     messages: list[dict]
     candidates: list[dict]
     offered: dict[str, set[str]]  # candidate id -> ids of its similar facts
     sent: dict[str, dict]  # every fact in the prompt, as it was then
     remaining: int  # tokens left this week
+    run_id: int = 0  # set when the run is recorded
 
 
 # -- selection ---------------------------------------------------------------
@@ -129,8 +129,7 @@ def _selectable(conn: Connection) -> list:
 
 
 def _facts(conn: Connection, *where, order=(), limit: int | None = None) -> list[dict]:
-    columns = [col for col in memory_facts.c if col.name != "tsv"]
-    query = select(*columns).where(*where).order_by(*order).limit(limit)
+    query = select(*memory.FACT_COLUMNS).where(*where).order_by(*order).limit(limit)
     return [dict(row) for row in conn.execute(query).mappings()]
 
 
@@ -179,27 +178,42 @@ def _similar(conn: Connection, fact: dict, selectable: list) -> list[dict]:
     elif fact["scope"] == "epic":
         scopes.append(and_(c.scope == "epic", c.epic_id == fact["epic_id"]))
     states = or_(
-        c.state.in_(("current", "doubtful")),
+        c.state.in_(memory.ACCEPTED_STATES),
         and_(c.state == "candidate", not_(and_(*selectable))),
     )
     doc = fact["doc"]
     phrasings = [p for p in (doc["text"], doc.get("words")) if p]
     filters = [or_(*scopes), states, ~memory.IS_LANDING]
     hits = memory.search(conn, phrasings, filters, None, memory.MAX_SIMILAR)
-    keys = ("id", "kind", "scope", "state", "text", "why")
-    return [{key: hit.get(key) for key in keys} for hit in hits]
+    ids = [hit["id"] for hit in hits]
+    rows = {f["id"]: f for f in _facts(conn, memory_facts.c.id.in_(ids), *filters)}
+    return [rows[i] for i in ids if i in rows]
 
 
-def _build(conn: Connection) -> tuple[list[dict], list[dict], dict[str, set[str]]] | None:
-    """(messages, candidates, offered ids) of the next run, None without candidates."""
+def _entry(fact: dict) -> dict:
+    """A similar fact as the prompt shows it."""
+    doc = fact["doc"]
+    return {
+        **{key: fact[key] for key in ("id", "kind", "scope", "state")},
+        "text": doc.get("text"),
+        "why": doc.get("why"),
+    }
+
+
+def _build(conn: Connection) -> tuple[list[dict], list[dict], dict, dict] | None:
+    """(messages, candidates, offered ids, the facts in the prompt as read) of the
+    next run, None without candidates."""
     selectable = _selectable(conn)
     candidates = _candidates(conn, selectable)
     if not candidates:
         return None
     data, offered = [], {}
+    sent = {f["id"]: f for f in candidates}
     for fact in candidates:
         similar = _similar(conn, fact, selectable)
         offered[fact["id"]] = {s["id"] for s in similar}
+        for row in similar:
+            sent.setdefault(row["id"], row)  # the first read: a later change skips it
         data.append(
             {
                 "id": fact["id"],
@@ -211,7 +225,7 @@ def _build(conn: Connection) -> tuple[list[dict], list[dict], dict[str, set[str]
                     if (full := fact["doc"].get("full_text"))
                     else {}
                 ),
-                "similar": similar,
+                "similar": [_entry(s) for s in similar],
             }
         )
     nonce = secrets.token_hex(12)
@@ -220,7 +234,7 @@ def _build(conn: Connection) -> tuple[list[dict], list[dict], dict[str, set[str]
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": f"<<<DATA {nonce}\n{body}\nDATA {nonce}>>>"},
     ]
-    return messages, candidates, offered
+    return messages, candidates, offered, sent
 
 
 def _estimate(messages: list[dict]) -> int:
@@ -275,32 +289,40 @@ def due(engine: Engine, per_day: int) -> bool:
     return not runs or runs[-1].state == "done" or at - runs[-1].started_at >= RETRY_AFTER
 
 
-def prepare(engine: Engine, model: str, cap: int) -> Plan | None:
-    """Select, build the prompt and record the start. None without candidates."""
-    at = now()
-    week = week_start(at)
+def budget(engine: Engine, cap: int) -> tuple[datetime, int]:
+    """(this week, the cap with what was granted in it)."""
+    week = week_start(now())
+    with memory.transaction(engine) as conn:
+        return week, cap + _extra(conn, week) if cap else 0
+
+
+def prepare(engine: Engine, cap: int) -> Plan | None:
+    """Check the cap and build the prompt; writes nothing. None without candidates."""
+    week = week_start(now())
     with memory.transaction(engine) as conn:
         if cap:  # 0 stops the batch, whatever was granted
             cap += _extra(conn, week)
         used = sum(_used(conn, week))
         if used >= cap and waiting(conn):
-            raise CapReached(week)
+            raise CapReached(week, cap)
         built = _build(conn)
         if built is None:
             return None
-        messages, candidates, offered = built
-        estimate = _estimate(messages)
-        if used + estimate >= cap:
-            raise CapReached(week)
-        ids = set().union(offered, *offered.values())
-        sent = {f["id"]: f for f in _facts(conn, memory_facts.c.id.in_(ids))}
-        run_id = conn.scalar(
+        messages, candidates, offered, sent = built
+        if used + _estimate(messages) >= cap:
+            raise CapReached(week, cap)
+    return Plan(messages, candidates, offered, sent, cap - used)
+
+
+def _record(engine: Engine, model: str, plan: Plan) -> int:
+    with memory.transaction(engine) as conn:
+        return conn.scalar(
             insert(memory_runs)
             .values(
-                started_at=at,
+                started_at=now(),
                 state="running",
                 model=model,
-                tokens_in=estimate,
+                tokens_in=_estimate(plan.messages),
                 tokens_out=0,
                 estimated=True,
                 counts={},
@@ -308,7 +330,6 @@ def prepare(engine: Engine, model: str, cap: int) -> Plan | None:
             )
             .returning(memory_runs.c.id)
         )
-    return Plan(run_id, messages, candidates, offered, sent, cap - used)
 
 
 def _set_run(engine: Engine, run_id: int, **values) -> None:
@@ -331,7 +352,7 @@ def _strings(value):
 def _problem(item: dict, candidate: dict, offered: set[str]) -> str | None:
     """Why this item is refused; never holds a value of the answer."""
     for value in _strings(item):
-        if re.search("[\x00\ud800-\udfff]", value):
+        if memory.UNSTORABLE.search(value):
             return "NUL or surrogate character"
         if name := secret_pattern_name(value):
             return f"secret pattern {name}"
@@ -341,7 +362,7 @@ def _problem(item: dict, candidate: dict, offered: set[str]) -> str | None:
     required = relation in REWRITES
     for key in ("text", "why", "words"):
         value = item.get(key)
-        if value is not None and (not isinstance(value, str) or len(value) > TEXT_LIMIT):
+        if value is not None and (not isinstance(value, str) or len(value) > memory.TEXT_LIMIT):
             return f"bad {key}"
         if required and key != "why" and not (value or "").strip():
             return f"empty {key}"
@@ -404,7 +425,7 @@ def _shorten(conn: Connection, item: dict, fact: dict, target: dict | None) -> l
         and all(target[k] == fact[k] for k in ("scope", "project_id", "epic_id"))
         and not memory_contradictions.unsettled(conn, target["id"])
     )
-    memory._save(
+    memory.save_fact(
         conn,
         "shorten",
         fact,
@@ -423,7 +444,7 @@ def _shorten(conn: Connection, item: dict, fact: dict, target: dict | None) -> l
     done = ["shortened"] + ["current"] * current
     if replaces:
         target.update(
-            memory._save(
+            memory.save_fact(
                 conn,
                 "replace",
                 target,
@@ -439,7 +460,7 @@ def _shorten(conn: Connection, item: dict, fact: dict, target: dict | None) -> l
 
 def _note(conn: Connection, action: str, fact: dict, reason: str) -> None:
     """A log row that changes nothing."""
-    memory._log(conn, action, fact, {**fact, "updated_at": now()}, BY, "agent", reason)
+    memory.log_change(conn, action, fact, {**fact, "updated_at": now()}, BY, "agent", reason)
 
 
 def _apply_item(conn: Connection, item: dict, fact: dict, target: dict | None) -> list[str]:
@@ -448,7 +469,7 @@ def _apply_item(conn: Connection, item: dict, fact: dict, target: dict | None) -
         return _shorten(conn, item, fact, target)
     if relation == "nothing worth keeping":
         reason = (item.get("why") or "").strip() or relation
-        memory._save(conn, "retire", fact, BY, "agent", state="retired", reason=reason)
+        memory.save_fact(conn, "retire", fact, BY, "agent", state="retired", reason=reason)
         return ["retired"]
     if relation == "contradiction":
         if not memory_contradictions.report(conn, fact, target, BY, "agent"):
@@ -461,9 +482,9 @@ def _apply_item(conn: Connection, item: dict, fact: dict, target: dict | None) -
     source = {**fact["doc"]["source"], "candidate": fact["id"]}
     sources = [*(target["doc"].get("sources") or []), source]
     doc = {"confirmed_at": now().isoformat(), "sources": sources}
-    target.update(memory._save(conn, "renew", target, BY, "agent", doc=doc))
+    target.update(memory.save_fact(conn, "renew", target, BY, "agent", doc=doc))
     doc = {"replaced_by": target["id"]}
-    memory._save(conn, "merge", fact, BY, "agent", state="replaced", doc=doc)
+    memory.save_fact(conn, "merge", fact, BY, "agent", state="replaced", doc=doc)
     return ["merged"]
 
 
@@ -493,6 +514,7 @@ def apply(engine: Engine, plan: Plan, accepted: dict[str, dict], refused: list[s
             target = rows.get(target_id)
             stale = fact_id in changed or target_id in changed
             # an earlier item of this run may have replaced the target
+            stale = stale or rows[fact_id]["state"] != "candidate"
             if stale or (target and target["state"] not in memory.LIVE_STATES):
                 counts["skipped"] += 1
                 continue
@@ -526,11 +548,9 @@ def _finish(engine: Engine, plan: Plan, answer: str) -> None:
         _fail(engine, plan.run_id, f"apply failed: {type(e).__name__}")
 
 
-async def run(engine: Engine, target, model: str, cap: int) -> None:
+async def run(engine: Engine, target, model: str, plan: Plan) -> None:
     """One run on `target` (resolved model, key); the caller holds a model slot."""
-    plan = await asyncio.to_thread(prepare, engine, model, cap)
-    if plan is None:
-        return
+    plan.run_id = await asyncio.to_thread(_record, engine, model, plan)
     resolved, key = target
     try:
         answer, usage = await claude_code.run_cli_agent(
@@ -581,7 +601,7 @@ def status(engine: Engine, settings: dict) -> dict:
             state = "off"
         elif running:
             state = "running"
-        elif used >= limit or (count and used + _estimate(_build(conn)[0]) >= limit):
+        elif used >= limit:
             state = f"cap reached, continues {(week + timedelta(weeks=1)).date()}"
         query = select(memory_runs).order_by(r.id.desc()).limit(SHOWN_RUNS)
         runs = [dict(row) for row in conn.execute(query).mappings()]

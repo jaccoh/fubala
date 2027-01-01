@@ -115,8 +115,8 @@ function scheduleDetailRefresh(id: string): void {
 interface FubalaState {
   view: "board" | "settings" | "projects";
   /**
-   * True when init's first API call came back 401: no session cookie and not
-   * loopback. App.tsx renders the sign-in gate instead of the shell (which
+   * True when init's first API call came back 401: there is no valid session
+   * cookie. App.tsx renders the sign-in gate instead of the shell (which
    * also keeps its SSE streams unmounted while signed out).
    */
   authRequired: boolean;
@@ -400,9 +400,9 @@ export const useStore = create<FubalaState>()((set, get) => ({
       ["epics", () => api.listEpics()],
     ];
     const results = await Promise.allSettled(calls.map(([, fn]) => fn()));
-    // A 401 on any load means the silent loopback mint failed too: the
-    // browser is remote and has no session cookie. Show the sign-in gate and
-    // reject so App.tsx skips its normal error log for this expected case.
+    // A 401 on any load means there is no valid session cookie. Show the
+    // sign-in gate and reject so App.tsx skips its normal error log for this
+    // expected case.
     const unauthorized = results.find(
       (r): r is PromiseRejectedResult => r.status === "rejected" && isUnauthorized(r.reason),
     );

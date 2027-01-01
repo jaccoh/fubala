@@ -967,6 +967,23 @@ def test_put_backs_and_a_restart_keep_the_start_clock(tmp_path, monkeypatch):
     assert notes[0]["since"].startswith(since.isoformat()[:19])
 
 
+def test_malformed_note_rows_do_not_stop_the_start_wait_note(tmp_path, monkeypatch):
+    r, _kube, _ = _tick_setup(tmp_path, monkeypatch)
+    _clock(r, "s3", SLOT_WAIT_LIMIT_S + 100)
+    with session_scope(r.engine) as db:
+        for data in ("not json", "", "[]"):
+            db.add(StoryEvent(story_id="s3", kind="note", data=data))
+
+    # the second runner has an empty memory, so it asks the events
+    for runner in (r, StoryRunner(r.engine, r.gateway, registry=r.registry)):
+        with session_scope(r.engine) as db:
+            runner._note_long_start_waits(db, [db.get(Story, "s3")])
+
+    with session_scope(r.engine) as db:
+        rows = db.exec(select(StoryEvent.data).where(StoryEvent.story_id == "s3")).all()
+    assert sum("start_wait_long" in row for row in rows) == 1
+
+
 def test_aged_silent_run_that_ends_before_the_gate_is_recorded_next(tmp_path, monkeypatch):
     r, _kube, _ = _tick_setup(tmp_path, monkeypatch)
     _clock(r, "s3", SLOT_WAIT_LIMIT_S + 1)

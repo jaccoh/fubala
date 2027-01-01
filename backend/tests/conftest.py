@@ -1,3 +1,4 @@
+import asyncio
 import atexit
 import contextlib
 import glob
@@ -6,14 +7,18 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import unquote_to_bytes
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine, make_url
+from sqlalchemy.util import asbool
 
 # The suite opens no database but its own. A run can inherit the server's env
 # (26 Dec: a verify inside the server pod wrote into the live database), so
@@ -54,7 +59,22 @@ def _is_test_database(url) -> bool:
     if backend == "sqlite":
         if url.database in (None, "", ":memory:"):
             return True
-        path = Path(url.database).resolve()
+        name = url.database
+        if name.startswith("file:"):
+            # without uri=true SQLAlchemy opens this as a plain relative path
+            if not asbool(url.query.get("uri", False)):
+                return False
+            # as SQLite: cut query and fragment first, then decode the path once
+            name = name.removeprefix("file:").partition("#")[0].partition("?")[0]
+            if name.startswith("//"):
+                authority, slash, rest = name[2:].partition("/")
+                if authority not in ("", "localhost"):
+                    return False
+                name = slash + rest
+            name = os.fsdecode(unquote_to_bytes(name))
+            if "\0" in name:
+                return False
+        path = Path(name).resolve()
         if path.is_relative_to(_TMP_ROOT):
             return True
         factory = getattr(_pytest_config, "_tmp_path_factory", None)
@@ -98,6 +118,8 @@ def pytest_collection_finish(session):
 
 
 import finish_guard_helpers  # noqa: E402
+import local_merge_helpers  # noqa: E402
+from local_merge_helpers import BRANCH, HEAD, SID  # noqa: E402
 
 from app import retention, settings_store  # noqa: E402
 from app.db import init_db, session_scope  # noqa: E402
@@ -636,6 +658,32 @@ def client(tmp_path, monkeypatch, gateway) -> TestClient:
         yield c
 
 
+def park_scheduler(client, timeout: float = 60.0) -> None:
+    """Set `story_poll_interval` to 30 and wait until the scheduler has parked.
+
+    The signal is the observed interval, not the last-tick stamp: the loop reads
+    the new value only after the previous tick has ended, while a tick that
+    itself runs on the new value ends 30 s later, so waiting for its stamp
+    would defeat the parking.
+
+    Limit: if the observed interval is already 30 this returns at once, although
+    the current sleep may be nearly over."""
+    res = client.patch("/api/v1/settings", json={"story_poll_interval": 30})
+    assert res.status_code == 200, res.text
+    runner = client.app.state.story_runner
+    deadline = time.monotonic() + timeout
+    while True:
+        last_tick, interval = runner.tick_liveness()
+        if interval == 30:
+            return
+        if time.monotonic() >= deadline:
+            pytest.fail(
+                f"the scheduler did not park within {timeout}s: "
+                f"observed interval {interval}, last tick {last_tick}"
+            )
+        time.sleep(0.01)
+
+
 def parse_sse(text: str) -> list[tuple[str, dict]]:
     events: list[tuple[str, dict]] = []
     for block in text.strip().split("\n\n"):
@@ -794,11 +842,6 @@ def stub_proof(monkeypatch):
     monkeypatch.setattr(finish, "prove_pr", proven_pr)
     monkeypatch.setattr(
         finish,
-        "prove_confirm",
-        lambda db, story, sha: finish.Proof(True, sha=sha, branch="main"),
-    )
-    monkeypatch.setattr(
-        finish,
         "confirm_proof",
         lambda ctx, sha: finish.Proof(True, sha=sha, branch="main"),
     )
@@ -838,3 +881,112 @@ def idle_scheduler(monkeypatch):
         pass
 
     monkeypatch.setattr(StoryRunner, "_tick", idle)
+
+
+@pytest.fixture
+def app_client(tmp_path, monkeypatch, gateway):
+    monkeypatch.setenv("FUBALA_DATABASE_PATH", str(tmp_path / "mcp.db"))
+    with TestClient(create_app(gateway=gateway)) as c:
+        c.patch("/api/v1/settings", json={"story_poll_interval": 0.05, "default_model": "echo/dev"})
+        yield c
+
+
+_open_clients: list = []
+
+
+@pytest.fixture
+def _close_clients():
+    # an entered TestClient keeps its scheduler ticking in this xdist worker:
+    # it drained review_trigger's process-global dirty set behind later tests
+    yield
+    while _open_clients:
+        _open_clients.pop().__exit__(None, None, None)
+
+
+@pytest.fixture
+def no_local_cli(monkeypatch):
+    """Any local claude child process fails the test."""
+    from app.providers import claude_code as cc
+
+    calls: list[object] = []
+
+    async def spawn(*a, **kw):
+        calls.append(a)
+        raise AssertionError("claude_code._spawn called")
+
+    async def create_subprocess_exec(*a, **kw):
+        calls.append(a)
+        raise AssertionError("create_subprocess_exec called")
+
+    monkeypatch.setattr(cc, "_spawn", spawn)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create_subprocess_exec)
+    return calls
+
+
+@pytest.fixture
+def spec_pod_env(monkeypatch):
+    from app import pods
+
+    monkeypatch.setenv("POD_NAME", "fubala-0")
+    monkeypatch.setenv("POD_UID", "uid-123")
+    monkeypatch.setenv("NODE_NAME", "stor01")
+    monkeypatch.setenv("FUBALA_WORKER_IMAGE_REPO", "registry.example.com/fubala/fubala-worker")
+    pods._WARNED.clear()
+    pods._FALLBACK_HELD.clear()
+    yield
+    pods.set_kube_factory(None)
+    pods._LIVE.clear()
+    pods._FALLBACK_HELD.clear()
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    for k, v in (("NAME", "t"), ("EMAIL", "t@t")):
+        monkeypatch.setenv(f"GIT_AUTHOR_{k}", v)
+        monkeypatch.setenv(f"GIT_COMMITTER_{k}", v)
+    bare = tmp_path / "remote.git"
+    local_merge_helpers.git(tmp_path, "init", "-q", "--bare", "-b", "main", str(bare))
+    root = tmp_path / "project"
+    local_merge_helpers.git(tmp_path, "clone", "-q", str(bare), str(root))
+    local_merge_helpers.git(root, "checkout", "-q", "-b", "main")
+    local_merge_helpers.commit_file(root, "a.txt", "a\n", "main")
+    local_merge_helpers.git(root, "branch", "-q", "--set-upstream-to=origin/main")
+    other = tmp_path / "other"
+    local_merge_helpers.git(tmp_path, "clone", "-q", str(bare), str(other))
+    local_merge_helpers.git(other, "checkout", "-q", "-b", BRANCH)
+    local_merge_helpers.commit_file(other, "story.txt", "story\n", BRANCH)
+    local_merge_helpers.git(other, "checkout", "-q", "main")
+    return SimpleNamespace(root=root, bare=bare, other=other)
+
+
+@pytest.fixture
+def site(world, tmp_path, monkeypatch):
+    from sqlmodel import Session, SQLModel, create_engine
+
+    from app import runner
+    from app.models import Project, ProjectDelivery, Story, StoryStatus
+
+    token = tmp_path / "token"
+    token.write_text("tok\n")
+    engine = create_engine(f"sqlite:///{tmp_path / 's.db'}")
+    SQLModel.metadata.create_all(engine)
+    monkeypatch.setattr(runner, "LAND_GREEN_UNMERGED_MIN_DWELL", 0.0)
+    monkeypatch.setattr(runner, "_land_behind", lambda *a, **k: (True, "b" * 40))
+    monkeypatch.setattr(runner, "_land_race_detected", lambda *a, **k: (True, "b" * 40))
+    with Session(engine) as db:
+        project = Project(
+            name="p", root=str(world.root), delivery=ProjectDelivery.PUSH,
+            pr_api_base="http://x", pr_repo="o/r", pr_base_branch="main",
+            pr_token_file=str(token),
+        )
+        db.add(project)
+        db.commit()
+        story = Story(
+            id=SID, title="t", status=StoryStatus.LANDING, project_id=project.id,
+            pr_index=3, pr_url="https://x/3",
+            pushed_sha=local_merge_helpers.git(world.bare, "rev-parse", BRANCH),
+            approved_sha=HEAD,  # the head _SiteForge reports
+        )
+        db.add(story)
+        db.commit()
+        yield db, story

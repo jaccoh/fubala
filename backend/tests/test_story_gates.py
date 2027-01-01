@@ -17,13 +17,12 @@ test_delivery_push.py; the coder rounds run through the fake claude CLI
 
 import json
 import subprocess
-import time
 from contextlib import contextmanager
 from pathlib import Path
 
 import legacy_schema
 import pytest
-from conftest import MINIMAL_SPEC
+from conftest import MINIMAL_SPEC, park_scheduler
 from fastapi.testclient import TestClient
 from headless_helpers import (
     use_script_fake,
@@ -281,12 +280,8 @@ def test_reject_permanence_survives_patch(tmp_path, monkeypatch):
         # Park the scheduler BEFORE rejecting: with a 0.05s tick the runner
         # would re-pick the queued story (rejected verdict again -> back to
         # human_review, which is not editable) before the PATCH below could
-        # land. `story_poll_interval` is validated le=60, so write a value
-        # the schema accepts and wait out the tick already sleeping on the
-        # old interval (the loop reads the interval once per iteration).
-        parked = client.patch("/api/v1/settings", json={"story_poll_interval": 30})
-        assert parked.status_code == 200, parked.text
-        time.sleep(0.3)
+        # land.
+        park_scheduler(client)
         client.post(
             f"/api/v1/stories/{sid}/reject",
             json={"reason": "not what I asked for", "by": "owner"},
@@ -623,12 +618,8 @@ def test_failing_no_human_rejection_at_code_gate_parks(tmp_path, monkeypatch):
         assert second["status"] == "human_review", second.get("error")
         # Park the scheduler BEFORE rejecting: with a 0.05s tick the runner
         # would re-pick the queued story before the gate PATCH below could
-        # land (executing is not editable -> 409). `story_poll_interval` is
-        # validated le=60, so write a value the schema accepts and wait out
-        # the tick already sleeping on the old interval.
-        parked = client.patch("/api/v1/settings", json={"story_poll_interval": 30})
-        assert parked.status_code == 200, parked.text
-        time.sleep(0.3)
+        # land (executing is not editable -> 409).
+        park_scheduler(client)
         client.post(f"/api/v1/stories/{sid}/reject", json={"reason": "no", "by": "o"})
         assert detail(client, sid)["human_rejected"] is True
 

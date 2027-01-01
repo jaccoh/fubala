@@ -22,7 +22,6 @@ from .guardrails import SECRET_PATTERNS, redact_secrets, secret_pattern_name
 from .memory_models import memory_budgets, memory_facts
 from .models import ProjectBriefVersion
 
-TEXT_LIMIT = 400
 UNPLACED_CHARS = 120
 REPLACE_OVERLAP = 0.3  # Jaccard word overlap for "seems to replace"
 
@@ -316,7 +315,7 @@ def migrate(
         quote = quotes(item.text, owner_name)
         section = named(item.section)
         doc = {
-            "text": item.text[:TEXT_LIMIT],
+            "text": item.text[: memory.TEXT_LIMIT],
             "why": "",
             "words": "",
             "source": {
@@ -330,7 +329,7 @@ def migrate(
             },
             "valid_from": day,
         }
-        if len(item.text) > TEXT_LIMIT:
+        if len(item.text) > memory.TEXT_LIMIT:
             doc["full_text"] = item.text
         added += memory.capture(
             conn,
@@ -404,13 +403,13 @@ def _listed(conn: Connection, project_id: str, *, lock: bool = False) -> tuple[l
 
 def _replaced_by(rule: dict, older: list[dict]) -> str | None:
     """The older rule with the highest word overlap: a hint, it changes nothing."""
-    words = set(memory._words(_full_text(rule)))
+    words = set(memory.split_words(_full_text(rule)))
     best, best_overlap = None, 0.0
     for other in older:
         if other["doc"]["valid_from"] >= rule["doc"]["valid_from"]:
             continue
-        theirs = set(memory._words(_full_text(other)))
-        overlap = len(words & theirs) / len(words | theirs)
+        theirs = set(memory.split_words(_full_text(other)))
+        overlap = memory.word_overlap(words, theirs)
         if overlap >= REPLACE_OVERLAP and overlap > best_overlap:
             best, best_overlap = other["id"], overlap
     return best
@@ -485,7 +484,7 @@ def accept_owner_rules(
         doc = {"trust": "owner", "confirmed_at": datetime.now(UTC).isoformat()}
         if not rule["doc"]["source"]["quote"]:
             doc["source"] = {**rule["doc"]["source"], "quote": quote, "date": day}
-        memory._save(
+        memory.save_fact(
             conn,
             "accept",
             rule,

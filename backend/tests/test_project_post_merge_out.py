@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from datetime import timedelta
 
-from test_mcp_http import app_client, call, call_raw  # noqa: F401
+from test_mcp_http import call, call_raw
 
 from app.db import session_scope
 from app.models import PostMergeRun, Story, StoryStatus, utcnow
@@ -39,13 +39,13 @@ def _pm(c, pid):
     return next(p for p in c.get("/api/v1/projects").json() if p["id"] == pid)["post_merge"]
 
 
-def test_no_run_is_null(app_client, tmp_path):  # noqa: F811
+def test_no_run_is_null(app_client, tmp_path):
     pid = _project(app_client, "a", tmp_path)
     _story(app_client, pid, "pending")
     assert _pm(app_client, pid) is None
 
 
-def test_red_then_green(app_client, tmp_path):  # noqa: F811
+def test_red_then_green(app_client, tmp_path):
     pid = _project(app_client, "a", tmp_path)
     now = utcnow()
     _run(app_client, pid, "red", exit_code=1, finished_at=now, output_tail="boom", age=60)
@@ -59,14 +59,14 @@ def test_red_then_green(app_client, tmp_path):  # noqa: F811
     assert _pm(app_client, pid)["status"] == "green"
 
 
-def test_running_has_no_finished_at(app_client, tmp_path):  # noqa: F811
+def test_running_has_no_finished_at(app_client, tmp_path):
     pid = _project(app_client, "a", tmp_path)
     _run(app_client, pid, "running")
     pm = _pm(app_client, pid)
     assert pm["status"] == "running" and pm["finished_at"] is None
 
 
-def test_story_counts(app_client, tmp_path):  # noqa: F811
+def test_story_counts(app_client, tmp_path):
     pid = _project(app_client, "a", tmp_path)
     other = _project(app_client, "b", tmp_path)
     _run(app_client, pid, "green")
@@ -77,7 +77,7 @@ def test_story_counts(app_client, tmp_path):  # noqa: F811
     assert (pm["pending_stories"], pm["red_stories"]) == (2, 1)
 
 
-def test_list_has_key_on_every_project(app_client, tmp_path):  # noqa: F811
+def test_list_has_key_on_every_project(app_client, tmp_path):
     pid = _project(app_client, "a", tmp_path)
     _project(app_client, "b", tmp_path)
     _run(app_client, pid, "green")
@@ -85,7 +85,7 @@ def test_list_has_key_on_every_project(app_client, tmp_path):  # noqa: F811
     assert len(projects) == 2 and all("post_merge" in p for p in projects)
 
 
-def test_unredacted_row_comes_back_redacted(app_client, tmp_path):  # noqa: F811
+def test_unredacted_row_comes_back_redacted(app_client, tmp_path):
     pid = _project(app_client, "a", tmp_path)
     token = "ghp_" + "A" * 36
     _run(
