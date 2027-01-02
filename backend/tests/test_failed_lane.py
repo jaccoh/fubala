@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+from conftest import stop_scheduler
 from db_rows import force_row, read_rows
 from fastapi.testclient import TestClient
 from headless_helpers import (
@@ -930,11 +931,9 @@ def test_supersede_running_statuses_are_refused(tmp_path, monkeypatch):
         ).json()
         sid = story["id"]
 
-        # external stories are owned by whoever claimed them: the scheduler
-        # never picks them up, not even as restart orphans, so the row keeps
-        # the status we forced until the endpoint under test sees it (an
-        # internal row with no project override is adopted as an orphan,
-        # flipped to executing, and races the 409 we assert below)
+        # hard-off: external stories are not picked up, but a tick still parks a
+        # `landing` row without a PR in human_review, racing the 409 below
+        stop_scheduler(client)
         _force_story_row(
             db_path, story_id=sid, status="landing", execution="external"
         )

@@ -111,9 +111,11 @@ jobs:
               - |
                 set -e
                 apk add --no-cache git ca-certificates
-                git clone --depth 1 --branch "${{ gitea.ref_name }}" \
-                  "http://gitea.gitea.svc.cluster.local:3000/hoeve/fubala.git" /workspace
-                git -C /workspace checkout ${SHA}
+                git init /workspace
+                git -C /workspace fetch --depth 1 \
+                  "http://gitea.gitea.svc.cluster.local:3000/hoeve/fubala.git" ${SHA} \
+                  || { echo "cannot fetch commit ${SHA}" >&2; exit 1; }
+                git -C /workspace checkout FETCH_HEAD
               volumeMounts:
               - name: workspace
                 mountPath: /workspace

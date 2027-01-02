@@ -140,6 +140,8 @@ DEFAULTS: dict[str, Any] = {
     # review_* cover both the AI review and the code review (one reviewer path).
     "spec_model": "claude-max/claude-opus-5-6",
     "review_model": "",
+    # used by the code review instead of a reviewer that is the coder's model
+    "review_model_alternative": "",
     "spec_effort": "high",
     "code_effort": "medium",
     "review_effort": "medium",

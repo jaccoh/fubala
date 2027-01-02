@@ -28,7 +28,8 @@ on:
 jobs:
   build:
     runs-on: [self-hosted, amd64]
-    timeout-minutes: 60
+    # 75 min CI wait + 35 min Kaniko wait + 20 min margin = 130
+    timeout-minutes: 130
     steps:
       - uses: actions/checkout@v7
         with:
@@ -77,10 +78,14 @@ jobs:
               fi
             fi
           elif [ "${EVENT}" = "push" ]; then
-            REASON="no '${PUSH_CTX}' success within 25 min"
-            for i in $(seq 1 100); do
+            REASON="no '${PUSH_CTX}' success within 75 min"
+            # wall clock, not a poll count: slow curl calls must not stretch the wait
+            DEADLINE=$(( $(date +%s) + 75 * 60 ))
+            i=0
+            while [ "$(date +%s)" -lt "${DEADLINE}" ]; do
+              i=$(( i + 1 ))
               STATE=$(ctx_state "${SHA}" "${PUSH_CTX}")
-              echo "  poll ${i}/100: '${PUSH_CTX}' = '${STATE:-none}'"
+              echo "  poll ${i}: '${PUSH_CTX}' = '${STATE:-none}'"
               if [ "${STATE}" = "success" ]; then
                 SKIP=1; REASON="'${PUSH_CTX}' is success on ${SHA::8}"; break
               fi
@@ -152,9 +157,11 @@ jobs:
               - |
                 set -e
                 apk add --no-cache git ca-certificates
-                git clone --depth 1 --branch "${{ gitea.ref_name }}" \
-                  "http://gitea.gitea.svc.cluster.local:3000/hoeve/fubala.git" /workspace
-                git -C /workspace checkout ${SHA}
+                git init /workspace
+                git -C /workspace fetch --depth 1 \
+                  "http://gitea.gitea.svc.cluster.local:3000/hoeve/fubala.git" ${SHA} \
+                  || { echo "cannot fetch commit ${SHA}" >&2; exit 1; }
+                git -C /workspace checkout FETCH_HEAD
               volumeMounts:
               - name: workspace
                 mountPath: /workspace

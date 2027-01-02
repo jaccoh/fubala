@@ -234,11 +234,12 @@ def test_delivered_prompt_in_child_argv(tmp_path, monkeypatch):
         )
     assert out.outcome == "ok"
     argv = capture.read_text()
-    assert "sh tools/test.sh <paths>" in argv
-    assert "Do not commit" in argv
+    prompt = Path(f"{capture}.prompt").read_text()
+    assert "sh tools/test.sh <paths>" in prompt
+    assert "Do not commit" in prompt
     assert "--max-turns" in argv and "bypassPermissions" in argv
     # the child never sees the pump's tool instructions
-    assert "run_tests tool" not in argv
+    assert "run_tests tool" not in prompt
 
 
 def test_crash_outcome(tmp_path):
@@ -681,7 +682,7 @@ def test_runner_delivers_rules_in_the_real_prompt(tmp_path, monkeypatch, gateway
         while time.monotonic() < deadline and not capture.exists():
             time.sleep(0.1)
         assert capture.exists(), "the fake CLI was never invoked"
-        delivered = capture.read_text()
+        delivered = Path(f"{capture}.prompt").read_text()
         # the CODE REQUEST body
         assert "=== CODE REQUEST ===" in delivered
         assert "## Spec to implement" in delivered
@@ -742,7 +743,7 @@ def test_runner_delivers_current_story_description(tmp_path, monkeypatch, gatewa
         while time.monotonic() < deadline and not capture.exists():
             time.sleep(0.1)
         assert capture.exists(), "the fake CLI was never invoked"
-        delivered = capture.read_text()
+        delivered = Path(f"{capture}.prompt").read_text()
         assert "KPI-TILES-NEW-MARKER" in delivered
         assert row in delivered
         assert "AC-NEW-MARKER" in delivered
@@ -2260,3 +2261,129 @@ def test_mcp_coder_note_text_or_marker():
 
     assert _coder_note_section(None) == "## Coder's note\n" + mcp_tools._NO_CODER_NOTE
     assert mcp_tools._coder_note_block({**base, "status": "in_progress"}) is None
+
+
+# ---- the prompt goes on stdin, never on the command line --------------------
+
+
+def test_prompt_is_in_no_argv_element_first_or_resumed(tmp_path, monkeypatch):
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    capture = tmp_path / "capture.txt"
+    bindir = install_fake_claude(tmp_path, "runtests", env={"FAKE_CLAUDE_CAPTURE": str(capture)})
+    seen: list[list[str]] = []
+    real_popen = hx.procs.popen
+
+    def spy(argv, **kw):
+        seen.append(list(argv))
+        return real_popen(argv, **kw)
+
+    monkeypatch.setattr(hx.procs, "popen", spy)
+    config = make_config()
+    with on_path(bindir):
+        first = hx.run_code_stage(
+            story_id="in1", worktree=wt, prompt="FIRST-PROMPT-MARKER", config=config
+        )
+        hx.run_code_stage(
+            story_id="in1",
+            worktree=wt,
+            prompt="SECOND-PROMPT-MARKER",
+            config=config,
+            resume_session_id=first.session_id,
+            config_dir=first.config_dir,
+        )
+    assert len(seen) == 2
+    assert not any("PROMPT-MARKER" in element for argv in seen for element in argv)
+    # every other element, in order, right after -p
+    rest = [
+        "-p", "--output-format", "stream-json", "--verbose",
+        "--permission-mode", "bypassPermissions",
+        "--disallowedTools", *hx.DISALLOWED_TOOLS,
+        "--max-turns", str(config.max_turns),
+    ]  # fmt: skip
+    assert seen[0] == [hx.CLAUDE_BIN, *rest]
+    assert seen[1] == [hx.CLAUDE_BIN, *rest, "--resume", first.session_id]
+    assert Path(f"{capture}.prompt").read_text() == "SECOND-PROMPT-MARKER"
+
+
+def test_a_300_kb_prompt_reaches_the_cli_complete(tmp_path):
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    capture = tmp_path / "argv.txt"
+    bindir = install_fake_claude(tmp_path, "capture", env={"FAKE_CLAUDE_CAPTURE": str(capture)})
+    prompt = "line \u00e9\u4e2d\r\n" * 30_000
+    assert len(prompt.encode()) >= 300_000
+    with on_path(bindir):
+        out = hx.run_code_stage(story_id="big", worktree=wt, prompt=prompt, config=make_config())
+    assert out.outcome == "ok", out.reason
+    assert Path(f"{capture}.prompt").read_bytes() == prompt.encode()
+
+
+def test_a_failing_prompt_write_is_a_fix_and_starts_no_child(tmp_path, monkeypatch):
+    def full_disk(*_args, **_kw):
+        raise OSError(28, "No space left on device")
+
+    started: list[object] = []
+    monkeypatch.setattr(hx.tempfile, "TemporaryFile", full_disk)
+    monkeypatch.setattr(hx.procs, "popen", lambda *a, **kw: started.append(a))
+    out = hx.run_code_stage(story_id="nospace", worktree=tmp_path, prompt="p", config=make_config())
+    assert out.outcome == "fix"
+    assert "the prompt could not be written" in out.reason
+    assert "No space left on device" in out.reason
+    assert not started
+
+
+HINT = "the run probably ended its own process: "
+
+
+def _signal_exit_reason(exit_code: int, *commands: str, then_read: bool = False) -> str:
+    stream = hx.StreamReader((SECRET_KEY,), lambda _payload: None)
+    blocks = [{"type": "tool_use", "name": "Bash", "input": {"command": c}} for c in commands]
+    if then_read:
+        blocks.append({"type": "tool_use", "name": "Read", "input": {"file_path": "x"}})
+    for block in blocks:
+        stream.feed(json.dumps({"type": "assistant", "message": {"content": [block]}}))
+    out = hx.map_outcome(
+        exit_code=exit_code,
+        stderr="",
+        stream=stream,
+        config=make_config(),
+        duration_ms=1000,
+        transcript_path=None,
+    )
+    assert out.outcome == "fix"
+    return out.reason
+
+
+@pytest.mark.parametrize("exit_code", [143, 137, -15, -9])
+def test_signal_exit_after_a_kill_names_the_command(exit_code):
+    command = "ps -eo pid,args | grep '[b]ench' | awk '{print $1}' | xargs kill"
+    head, _, rest = _signal_exit_reason(exit_code, "ls", command).partition(": ")
+    assert head.startswith(f"headless exit {exit_code}")
+    assert rest.startswith(f"{HINT}{command}; ")
+
+
+def test_the_named_kill_command_is_redacted_then_clipped():
+    command = f"pkill -f {SECRET_KEY} " + "x" * 1000
+    reason = _signal_exit_reason(143, command)
+    assert SECRET_KEY not in reason
+    named = reason.split(HINT)[1].split("; ")[0]
+    assert named.startswith("pkill -f [REDACTED")
+    assert len(named) == hx.CRASH_EXCERPT_CAP and named.endswith("\u2026")
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "commands", "then_read"),
+    [
+        (143, ("ls",), False),
+        (143, ("killall node", "ls"), False),
+        (143, ("pkill node",), True),
+        (143, ("timeout --kill-after=10 5 true",), False),
+        (143, ("cat skill",), False),
+        (1, ("pkill node",), False),
+    ],
+)
+def test_other_exits_keep_the_old_text(exit_code, commands, then_read):
+    reason = _signal_exit_reason(exit_code, *commands, then_read=then_read)
+    assert reason.startswith(f"headless exit {exit_code}: no result event; ")
+    assert HINT not in reason

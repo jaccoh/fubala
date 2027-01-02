@@ -318,6 +318,7 @@ def test_migration_backfills_delivery_for_legacy_rows(tmp_path, monkeypatch):
             assert cur.rowcount == 1
     finally:
         eng.dispose()
+    legacy_schema.forget_migrations()
     # restart: the startup backfill must stamp the NULL row to 'merge'
     with TestClient(create_app(gateway=object())) as client:
         projects = client.get("/api/v1/projects").json()

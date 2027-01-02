@@ -15,7 +15,7 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Connection, Engine
 
-from . import memory
+from . import memory, memory_contradictions
 from .event_data import parse_event_data, read_event_data
 from .guardrails import secret_pattern_name
 from .memory_models import memory_captures, memory_facts
@@ -432,7 +432,13 @@ def accept_landings(engine: Engine) -> int:
     """Make one page of untouched landing candidates current; returns how many."""
     query = (
         select(*memory.FACT_COLUMNS)
-        .where(memory_facts.c.state == "candidate", memory.IS_LANDING, ~memory.PROCESSED)
+        .where(
+            memory_facts.c.state == "candidate",
+            memory.IS_LANDING,
+            ~memory.PROCESSED,
+            # in the query: a page of skipped rows would make the runner repeat forever
+            ~memory_contradictions.IN_UNSETTLED_PAIR,
+        )
         .order_by(memory_facts.c.id)
         .limit(LANDING_PAGE)
         .with_for_update()

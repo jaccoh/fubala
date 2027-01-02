@@ -898,6 +898,22 @@ def test_older_of_two_aged_stories_goes_first(tmp_path, monkeypatch):
     assert r._aged_waiter_ahead("s3") == ("old", False)
 
 
+def test_callers_own_slot_does_not_count_against_its_project_cap(tmp_path, monkeypatch):
+    r = _setup(tmp_path, monkeypatch, FakeKube(node="dev1"))
+    r.registry.seed_if_empty()
+    _add_story(r, "old", StoryPriority.NORMAL)
+    with session_scope(r.engine) as db:
+        db.add(Project(id="p1", name="p", root="/tmp", max_slots=1))
+        db.get(Story, "s3").project_id = "p1"
+        db.get(Story, "old").project_id = "p1"
+    _clock(r, "old", SLOT_WAIT_LIMIT_S + 100)
+    _clock(r, "s3", SLOT_WAIT_LIMIT_S + 10)
+    r._model_pool._holders.append(("s3", "p1"))
+    assert r._aged_waiter_ahead("s3") == ("old", True)
+    assert _gate(r) is False
+    assert _state(r)[1] == ["waiting behind story old, past the start wait limit"]
+
+
 def test_an_aged_urgent_story_goes_before_an_older_aged_normal_one(tmp_path, monkeypatch):
     r = _setup(tmp_path, monkeypatch, FakeKube(node="dev1"))
     r.registry.seed_if_empty()

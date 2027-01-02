@@ -220,6 +220,37 @@ def test_failed_push_is_shown_and_the_sweep_delivers(guard_client, guard_world, 
     assert events(guard_client, sid, "branch_push")[-1]["ok"]
 
 
+def break_get_url(monkeypatch, failures: int = 10**6) -> list[int]:
+    """The next `failures` `remote get-url origin` calls fail; returns the hits."""
+    real, hits = workspaces._git, []
+
+    def fake(root, *args, **kwargs):
+        if args == ("remote", "get-url", "origin") and len(hits) < failures:
+            hits.append(1)
+            raise workspaces.WorkspaceError("git failed: timed out")
+        return real(root, *args, **kwargs)
+
+    monkeypatch.setattr(workspaces, "_git", fake)
+    return hits
+
+
+def test_unreadable_origin_is_a_failed_push_and_the_sweep_delivers(
+    guard_client, guard_world, monkeypatch
+):
+    sid = running(guard_client, guard_world, StoryStatus.HUMAN_REVIEW)
+    hits = break_get_url(monkeypatch, 1)
+    push_round(guard_client, sid)
+    assert hits
+    pushes = events(guard_client, sid, "branch_push")
+    assert [e["ok"] for e in pushes] == [False]
+    assert "git failed: timed out" in pushes[0]["error"]
+    assert remote_ref(guard_world, f"fubala/{sid}") == ""
+    runner_of(guard_client)._retry_round_pushes_sync()
+    assert remote_ref(guard_world, f"fubala/{sid}") == workspaces.worktree_head(
+        wt_of(guard_world, sid)
+    )
+
+
 def test_sweep_passes_a_malformed_push_row(guard_client, guard_world, monkeypatch):
     bad = running(guard_client, guard_world, StoryStatus.HUMAN_REVIEW)
     with session_scope(guard_client.app.state.engine) as db:  # the lowest event id

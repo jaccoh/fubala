@@ -154,3 +154,19 @@ def test_a_timeout_renders_as_not_run():
     assert "**not run** (timeout - budget too small (10s per run)) (rc 124)" in (
         review_evidence.render_section(ledger)
     )
+
+
+def test_render_section_redacts_the_test_output():
+    token = "fubal_" + "a" * 30
+    # the token straddles the tail cut
+    output = f"key {token}\n" + "x" * (review_evidence.OUTPUT_TAIL - 20)
+    section = review_evidence.render_section(
+        _ledger(
+            test_run=TestRun("pytest", 1, [], output),
+            frontend_test_run=TestRun("vitest", 1, [], f"key {token}"),
+        )
+    )
+    assert token[-10:] not in section
+    assert "fubal_" not in section
+    assert section.count("[REDACTED") >= 1
+    assert "key [REDACTED:fubala-token]" in section

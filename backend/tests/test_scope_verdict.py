@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 from sqlmodel import select
 from test_review_session import ReviewGW, _run, _setup
 
-from app import mcp_tools
+from app import mcp_tools, settings_store
 from app.db import session_scope
 from app.main import create_app
 from app.models import Epic, ProjectScopeVersion, Story, StoryEvent, StoryGate, StoryStatus
@@ -141,7 +141,11 @@ def test_missing_scope_line_stores_null_and_records_a_note(tmp_path, monkeypatch
         db.add(story)
     _run(r)
     assert _stored(r) == (None, None, None)
-    assert {"reason": "scope pass produced no verdict", "by": "code-reviewer"} in _events(r)
+    assert {
+        "feedback": False,
+        "reason": "scope pass produced no verdict",
+        "by": "code-reviewer",
+    } in _events(r)
     with session_scope(r.engine) as db:
         assert db.get(Story, "s1").ai_verdict == "approved"
 
@@ -151,7 +155,7 @@ def test_code_gate_check_passes_only_in_scope():
         checks = evaluate_code_gate(
             ai_verdict="approved", verify=None, diff_text="", human_rejected=False,
             protected_globs=None, frozen_globs=None, auto_max_diff_lines=400,
-            scope_verdict=verdict,
+            scope_verdict=verdict, story_kind="code", verify_command="true",
         )  # fmt: skip
         return next(c for c in checks if c.name == "scope_in_scope")
 
@@ -165,6 +169,7 @@ def test_code_gate_check_passes_only_in_scope():
 def test_auto_code_gate_parks_on_a_verdict_other_than_in_scope(tmp_path, monkeypatch, verdict):
     reply = f"SCOPE_VERDICT: {verdict} - 'this repo only'\nVERDICT: APPROVED"
     r = _scoped(tmp_path, monkeypatch, reply, gate=StoryGate.AUTO)
+    settings_store.save_settings(r.engine, {"verify_command": "true"})
     _run(r)
     with session_scope(r.engine) as db:
         assert db.get(Story, "s1").status == StoryStatus.HUMAN_REVIEW

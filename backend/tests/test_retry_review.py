@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import time
 
 import pytest
@@ -18,14 +19,18 @@ from app.models import Project, Story, StoryEvent, StoryGate, StoryStatus
 def _seed(client, tmp_path, *, verify=True, **fields):
     repo = tmp_path / "project"
     repo.mkdir()
-    (repo / "README.md").write_text("# demo\\n")
+    (repo / "README.md").write_text("# demo\n")
     _git(repo, "init", "-q")
     _git(repo, "add", "-A")
     _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
     engine = client.app.state.engine
     settings_store.save_settings(engine, {"project_root": str(repo), "write_tools_enabled": True})
     wt, base, _ = workspaces.create(str(repo), "s1")
-    (wt / "calc.py").write_text("def add(a, b):\\n    return a + b\\n")
+    (wt / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+    # the project's test command: fails when the production line is changed
+    (wt / "check.py").write_text(
+        "import sys\nsys.exit(0 if 'return a + b' in open('calc.py').read() else 1)\n"
+    )
     result = {"command": "true", "passed": True, "attempts": 1,
               "tree": workspaces.worktree_tree(wt)}
     values = dict(
@@ -34,7 +39,8 @@ def _seed(client, tmp_path, *, verify=True, **fields):
         verify_result=json.dumps(result) if verify else None,
     )
     with session_scope(engine) as db:
-        db.add(Project(id="p1", name="demo", root=str(repo)))
+        db.add(Project(id="p1", name="demo", root=str(repo),
+                       test_command=f"{sys.executable} check.py"))
         db.add(Story(id="s1", title="add calc", project_id="p1", **(values | fields)))
     return wt
 
@@ -60,6 +66,7 @@ def test_an_incomplete_review_runs_again(client, tmp_path, verify):
             break
         time.sleep(0.05)
     assert story["status"] == "human_review" and "## Review evidence" in story["ai_review"]
+    assert "Mutation 1: **killed**" in story["ai_review"]
     assert any(c["last"].startswith("=== REVIEW EVIDENCE") for c in gw.calls)
     assert not any("=== CODE REQUEST" in c["last"] for c in gw.calls)
     with session_scope(client.app.state.engine) as db:
@@ -106,6 +113,14 @@ def test_a_changed_tree_is_refused(client, tmp_path, change):
         workspaces.worktree_path(str(tmp_path / "project"), "s1").rename(tmp_path / "gone")
     r = _retry(client)
     assert r.status_code == 409 and "reject the story instead" in r.json()["detail"], r.text
+
+
+def test_a_missing_worktree_without_a_verify_result_is_refused(client, tmp_path):
+    _seed(client, tmp_path, verify=False)
+    workspaces.worktree_path(str(tmp_path / "project"), "s1").rename(tmp_path / "gone")
+    r = _retry(client)
+    assert r.status_code == 409 and "reject the story instead" in r.json()["detail"], r.text
+    assert client.get("/api/v1/stories/s1").json()["status"] == "human_review"
 
 
 def test_run_again_needs_a_reason(client, tmp_path):

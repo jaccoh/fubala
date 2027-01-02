@@ -16,7 +16,7 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import and_, exists, func, insert, not_, or_, select, update
+from sqlalchemy import and_, func, insert, not_, or_, select, update
 from sqlalchemy.engine import Connection, Engine
 
 from . import headless, memory, memory_contradictions
@@ -27,9 +27,6 @@ from .memory_models import (
     memory_captures,
     memory_facts,
     memory_runs,
-)
-from .memory_models import (
-    memory_contradictions as pairs,
 )
 from .providers import claude_code
 
@@ -115,11 +112,8 @@ def _selectable(conn: Connection) -> list:
     """The conditions of a candidate the batch still takes."""
     c = memory_facts.c
     refusals = Counter(i for ids in conn.scalars(select(memory_runs.c.refused)) for i in ids)
-    contradicted = exists().where(
-        pairs.c.state != "settled", or_(pairs.c.first_id == c.id, pairs.c.second_id == c.id)
-    )
     return [
-        ~contradicted,  # the batch never answers a contradiction
+        ~memory_contradictions.IN_UNSETTLED_PAIR,  # the batch never answers a contradiction
         c.state == "candidate",
         c.kind != "owner_rule",
         ~memory.IS_LANDING,

@@ -446,6 +446,43 @@ def test_a_landing_is_doubted_when_its_story_is_taken_back(client, status, merge
     assert _fact(client, plain)["state"] == "current"
 
 
+@pytest.mark.parametrize(
+    ("name", "value", "asked"),
+    [
+        ("status", "human_review", True),
+        ("merged", False, True),
+        ("status", StoryStatus.DONE, False),
+    ],
+)
+def test_an_unread_overwrite_asks_for_a_sweep(client, name, value, asked):
+    with Session(client.app.state.engine) as db:
+        story = db.get(Story, SID)
+        story.status, story.merged = StoryStatus.DONE, True
+        db.commit()  # expires the story: the next write has no old value
+        memory_sources._changed.clear()
+        setattr(story, name, value)
+        db.commit()
+    assert memory_sources.pending() is asked
+
+
+def test_a_new_story_that_is_not_done_asks_for_no_sweep(client):
+    memory_sources._changed.clear()
+    with Session(client.app.state.engine) as db:
+        db.add(Story(title="New", project_id="pa", status="human_review", merged=False))
+        db.commit()
+    assert not memory_sources.pending()
+
+
+def test_a_superseded_landing_is_not_also_reported_as_not_landed(client):
+    fact_id = _landing(client, "Landed: Invoice list", story_id=SID)
+    _supersede(client)
+    _sweep(client)
+    fact = next(f for f in _facts(client) if f["id"] == fact_id)
+    assert fact["state"] == "doubtful"
+    assert fact["doc"]["doubt_causes"] == [f"superseded:{SID}"]
+    assert "is no longer landed" not in fact["doc"]["doubt_reason"]
+
+
 def test_a_story_deleted_without_a_record_keeps_no_older_reason(client):
     with Session(client.app.state.engine) as db:
         db.add(

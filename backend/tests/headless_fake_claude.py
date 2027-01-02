@@ -9,7 +9,8 @@ wrapper (never an ambient env var, so parallel tests cannot cross-talk):
               source file written into cwd (the "work"). Also writes a
               session transcript JSONL under $CLAUDE_CONFIG_DIR/projects/.
   capture     exit 0 immediately, dumping argv to $FAKE_CLAUDE_CAPTURE —
-              used to assert on the prompt/flags the runner delivered.
+              used to assert on the prompt/flags the runner delivered. A
+              prompt read from stdin goes to $FAKE_CLAUDE_CAPTURE.prompt.
   crash       exit 3 with a stderr tail (after emitting some stream lines).
   noresult    exit 0 with stream lines but NO final result event: a failure.
   ratelimit   exit 1 with a 429/rate-limit stderr line.
@@ -109,6 +110,9 @@ wrapper (never an ambient env var, so parallel tests cannot cross-talk):
                                       turn cap).
               Conflict and other rounds write nothing. Missing parent dirs
               are created.
+
+When no prompt follows -p (and --no-session-persistence is absent) the prompt
+is read from stdin, and modes that look for a request marker see it too.
 """
 
 import json
@@ -124,6 +128,20 @@ try:
     max_turns = int(argv[argv.index("--max-turns") + 1])
 except (ValueError, IndexError):
     max_turns = 40
+
+stdin_prompt = None
+if "-p" in argv and "--no-session-persistence" not in argv:
+    after_p = argv[argv.index("-p") + 1 : argv.index("-p") + 2]
+    if not after_p or after_p[0].startswith("--"):
+        stdin_prompt = sys.stdin.buffer.read().decode()
+# what the modes scan for a request marker
+requests = argv if stdin_prompt is None else [*argv, stdin_prompt]
+
+
+def capture_prompt(target: str) -> None:
+    if stdin_prompt is not None:
+        with open(target + ".prompt", "wb") as fh:
+            fh.write(stdin_prompt.encode())
 
 
 def emit(obj) -> None:
@@ -219,6 +237,7 @@ if MODE == "capture":
     target = os.environ.get("FAKE_CLAUDE_CAPTURE", "")
     if target:
         try:
+            capture_prompt(target)
             with open(target, "w") as fh:
                 fh.write("\n".join(argv))
         except OSError:
@@ -245,6 +264,7 @@ if MODE == "runtests":
     if "--resume" in argv:
         target = os.environ.get("FAKE_CLAUDE_CAPTURE", "")
         if target:
+            capture_prompt(target)
             with open(target, "a") as fh:
                 fh.write("\n".join(argv) + "\n--- end call ---\n")
         cfg = os.environ.get("CLAUDE_CONFIG_DIR", "")
@@ -303,7 +323,7 @@ if MODE == "noresult":
     sys.exit(0)
 
 if MODE == "limit_conflict" and any(
-    a.startswith("=== MERGE CONFLICT RESOLUTION REQUEST ===") for a in argv
+    a.startswith("=== MERGE CONFLICT RESOLUTION REQUEST ===") for a in requests
 ):
     MODE = "ratelimit"
 elif MODE == "limit_conflict":
@@ -444,7 +464,7 @@ if MODE == "script":
         "=== CODE REJECT RETRY ===": "reject_retry",
     }
     kind, prompt = "other", ""
-    for arg in argv:
+    for arg in requests:
         hit = next((k for m, k in markers.items() if arg.startswith(m)), None)
         if hit:
             kind, prompt = hit, arg
@@ -516,7 +536,7 @@ if MODE == "script":
     sys.exit(0)
 
 CONFLICT_MARK = "=== MERGE CONFLICT RESOLUTION REQUEST ==="
-conflict_prompt = next((a for a in argv if a.startswith(CONFLICT_MARK)), None)
+conflict_prompt = next((a for a in requests if a.startswith(CONFLICT_MARK)), None)
 if conflict_prompt is not None and MODE.startswith("conflict_"):
     if MODE == "conflict_crash":
         sys.stderr.write("fatal: claude crashed during the conflict round\n")
@@ -537,7 +557,7 @@ if conflict_prompt is not None and MODE.startswith("conflict_"):
     sys.exit(0)
 
 FIX_MARK = "=== FIX REQUEST ==="
-fix_prompt = next((a for a in argv if a.startswith(FIX_MARK)), None)
+fix_prompt = next((a for a in requests if a.startswith(FIX_MARK)), None)
 if fix_prompt is not None and MODE.startswith("fix_"):
     if MODE == "fix_crash":
         sys.stderr.write("fatal: claude crashed during the fix round\n")

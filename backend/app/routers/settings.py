@@ -37,7 +37,7 @@ WORKER_RESOURCE_KEYS = (
 )
 CPU_BOUNDS = (100, 16000)  # millicores
 MEMORY_BOUNDS = (256 << 20, 32 << 30)  # bytes
-PHASE_MODEL_KEYS = ("spec_model", "review_model")
+PHASE_MODEL_KEYS = ("spec_model", "review_model", "review_model_alternative")
 PHASE_EFFORT_KEYS = ("spec_effort", "code_effort", "review_effort")
 
 
@@ -90,6 +90,7 @@ class AppSettingsOut(BaseModel):
     # Claude Max per-phase model and --effort; "" = story model / no flag
     spec_model: str
     review_model: str
+    review_model_alternative: str
     spec_effort: str
     code_effort: str
     review_effort: str
@@ -249,6 +250,11 @@ class AppSettingsUpdate(BaseModel):
     review_model: str | None = Field(
         default=None,
         description="provider/model for AI review and code review; empty = the story model",
+    )
+    review_model_alternative: str | None = Field(
+        default=None,
+        description="provider/model for a code review whose reviewer is the coder's model; "
+        "empty = only say so in the review",
     )
     spec_effort: str | None = Field(
         default=None, description="claude_code --effort; empty = no flag", pattern=EFFORT_PATTERN

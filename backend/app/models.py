@@ -94,7 +94,7 @@ def effective_execution(story: Story, project_executor: str | None) -> str:
 
 
 class StoryPriority:
-    """Queue priority: urgent stories go ahead of all normal ones."""
+    """Queue priority values; the description of `Story.priority` gives the order."""
 
     NORMAL = "normal"
     URGENT = "urgent"
@@ -242,7 +242,10 @@ class Story(SQLModel, table=True):
     priority: str = Field(
         default=StoryPriority.NORMAL,
         sa_column_kwargs={"server_default": StoryPriority.NORMAL},
-        description="normal | urgent; urgent queued stories are picked up first",
+        description="normal (default) | urgent. "
+        "Queued stories are picked up in this order: in flight at a restart, past the start "
+        "wait limit (startable for SLOT_WAIT_LIMIT_S, one hour, without starting), other "
+        "urgent, other normal; within the first two groups urgent goes first.",
     )
     change_type: str = Field(
         default=StoryChangeType.NORMAL,

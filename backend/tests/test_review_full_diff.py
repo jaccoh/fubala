@@ -58,7 +58,9 @@ def _full_diff(r, tmp_path) -> str:
 
 
 def _shown_diff(prompt: str) -> str:
-    return prompt.partition(FILE_DIFF_HEAD)[2].rpartition("\n## Your turn\n")[0]
+    head = FILE_DIFF_HEAD.replace("this file only", "these files")
+    body = prompt.partition(FILE_DIFF_HEAD if FILE_DIFF_HEAD in prompt else head)[2]
+    return body.rpartition("\n## Your turn\n")[0]
 
 
 def test_split_diff_files_keeps_every_file_whole():

@@ -50,6 +50,7 @@ from pathlib import Path
 
 from db_rows import force_row
 from headless_helpers import wait_for_condition
+from test_land_conflict_round import break_get_url
 from test_pod_executor import SETTINGS, FakeKube
 
 from app import mcp_tools, pods, workspaces
@@ -158,6 +159,25 @@ def test_fresh_retry_push_rebuilds_from_origin_tip(client, tmp_path):
     assert subprocess.run(
         ["git", "-C", str(wt), "merge-base", "--is-ancestor", old, "HEAD"]
     ).returncode != 0
+
+
+def test_fresh_retry_is_refused_when_origin_cannot_be_read(client, tmp_path, monkeypatch):
+    origin, root, _other = make_push(tmp_path)
+    sid = _new_story(client, root, "push")
+    old = _story_with_old_attempt(root, sid, push=True)
+    _fail_story(client, tmp_path, root, sid)
+    hits = break_get_url(monkeypatch)
+
+    r = client.post(
+        f"/api/v1/stories/{sid}/retry", json={"stage": "queued", "fresh_branch": True}
+    )
+
+    assert hits
+    assert r.status_code == 502, r.text
+    assert "cannot tell whether origin exists: git failed: timed out" in r.text
+    assert "without an origin remote" not in r.text
+    assert git(root, "rev-parse", f"fubala/{sid}") == old
+    assert git(origin, "rev-parse", f"fubala/{sid}") == old
 
 
 def test_branch_reset_event_records_old_new_and_by(client, tmp_path):

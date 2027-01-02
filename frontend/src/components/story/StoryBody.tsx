@@ -106,7 +106,7 @@ export function StoryBody({
         <DeliberateFailSection live={live} />
       )}
 
-      {isOutcome && <OutcomeSection live={live} detail={detail} verify={outcomeVerify} />}
+      {isOutcome && detail && <OutcomeSection live={live} detail={detail} verify={outcomeVerify} />}
 
       {DIFF_STATUSES.includes(live.status) && (
         <section>

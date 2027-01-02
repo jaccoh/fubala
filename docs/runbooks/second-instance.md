@@ -10,7 +10,11 @@ must never point at it, share its database, or reuse its tokens.
 
 ## 1. Run
 
-Either the image (built from `Dockerfile`) or a local checkout:
+Either the image (built from `Dockerfile`) or a local checkout.
+
+A server uses Postgres: set `FUBALA_DATABASE_URL` to a database no other instance uses. SQLite
+(`FUBALA_DATABASE_PATH`, as in the example below) is only for tests and a local try, without the
+memory; see [Database](../INSTALL.md#database).
 
 ```bash
 cd backend
@@ -53,7 +57,7 @@ A new instance starts with `api_auth_enabled` on and `run_executor` `pod`. The t
 covers `/api/v1/*` and `/mcp` for every address, localhost included; MCP on localhost needs a
 token too.
 
-1. Export `FUBALA_OWNER_BOOTSTRAP` (a secret of your own) and start the instance.
+1. Export `FUBALA_OWNER_BOOTSTRAP` (a secret of your own, for example from `openssl rand -hex 24`) and start the instance.
 2. `POST /api/v1/auth/bootstrap` with `{"label": "owner", "secret": "<secret>"}` returns the
    first human token, once. Store it in a password manager; do not print it into logs or
    commit it.
@@ -77,7 +81,7 @@ A new instance starts in `pod` mode: set `run_executor` to `in_process`. Setting
 
 | Setting | Default | Meaning | Source |
 |---|---|---|---|
-| `run_executor` | `in_process` | `in_process` runs everything in the backend process, AI-written code with the server user's rights; `verify` runs verify in worker pods (the coder stays in the backend); `pod` runs spec, coder, verify and review in worker pods and waits when there is none | `settings_store.py` |
+| `run_executor` | `pod` (new install) | `in_process` runs everything in the backend process, AI-written code with the server user's rights; `verify` runs verify in worker pods (the coder stays in the backend); `pod` runs spec, coder, verify and review in worker pods and waits when there is none | `settings_store.py` |
 | `worker_image` | empty | image tag for pods; empty = no pods; the coordinator moves it via the settings API after a green `worker-image.yaml` run, `latest` is never followed, `/health` warns when it is older than the newest published tag | `settings_store.py` |
 | `worker_fallback_parallel` | `2` | most coder runs on the backend's own node at once; `0` is only accepted with `run_executor=pod` (400 otherwise) | `settings_store.py`, `routers/settings.py` (`patch_settings`) |
 | `self_update_enabled` | `False` | laptop self-update; leave off for a server install | `settings_store.py` |

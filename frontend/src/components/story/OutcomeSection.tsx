@@ -97,7 +97,12 @@ export function OutcomeSection({
   detail: StoryDetail | null;
   verify: EvidenceVerify | null;
 }) {
-  const summary = detail?.evidence?.summary?.trim() || reviewTeaser(live.ai_review);
+  // the runner puts a "Same model: " paragraph first when coder and reviewer match
+  const sameModel = live.ai_review?.startsWith("Same model: ")
+    ? live.ai_review.split("\n", 1)[0]
+    : "";
+  const summary =
+    detail?.evidence?.summary?.trim() || reviewTeaser(live.ai_review?.slice(sameModel.length));
   const verdictTag = verdictBadge(live.ai_verdict);
   // info/prep stories carry {"applicable": false} — no verify stage ever ran,
   // so there is no `passed` to read. Checked BEFORE any !passed logic.
@@ -163,6 +168,7 @@ export function OutcomeSection({
           {live.scope_verdict_at && ` · ${new Date(live.scope_verdict_at).toLocaleString()}`}
         </p>
       )}
+      {sameModel && <p className="mb-2 text-[11px] text-amber-400">{sameModel}</p>}
       {summary ? (
         <p className="text-sm leading-relaxed text-zinc-200">{summary}</p>
       ) : (

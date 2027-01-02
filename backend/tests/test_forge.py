@@ -10,7 +10,7 @@ from app import pr
 from app.forge import ForgeUnsupported, GiteaForge, forge_for, project_push_env
 from app.main import _migrate
 from app.models import Project, ProjectDelivery
-from app.train import train_ready
+from app.train import landing_tested, train_ready
 
 OPS = (
     "create_pull", "public_pr_url", "get_pull", "find_open_pull", "pull_files",
@@ -71,6 +71,15 @@ def test_train_ready_depends_on_forge():
     assert train_ready(_push_project(forge="gitea")) is True
     assert train_ready(_push_project(forge="azure_devops")) is False
     assert train_ready(_push_project(forge="nope")) is False
+
+
+@pytest.mark.parametrize(
+    ("merge_train", "forge", "tested"),
+    [(True, "gitea", True), (True, "azure_devops", False), (False, "azure_devops", True)],
+)
+def test_landing_tested_with_and_without_the_train(merge_train, forge, tested):
+    project = _push_project(merge_train=merge_train, forge=forge)
+    assert landing_tested(project) is tested
 
 
 def test_supports_train_capability():

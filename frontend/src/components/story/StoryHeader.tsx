@@ -15,11 +15,16 @@ export function StoryHeader({
   onClose: () => void;
 }) {
   const project = projects.find((p) => p.id === live.project_id);
-  const approval = detail?.decisions?.filter((d) => d.decision === "approve").at(-1)?.text;
+  const decisions = detail?.decisions ?? [];
+  const last = decisions.map((d) => d.decision).lastIndexOf("approve");
+  const revoked =
+    last >= 0 &&
+    decisions.slice(last + 1).some((d) => ["reject", "discard", "retry"].includes(d.decision));
   // until the detail is loaded only the name is known, not the role
   const approved =
-    approval ??
-    (live.approved_by &&
+    live.approved_by &&
+    !revoked &&
+    (decisions[last]?.text ??
       `approved by ${live.approved_by}${detail ? " (role not recorded)" : ""}`);
   return (
     <header className="flex shrink-0 items-start justify-between gap-3 border-b border-zinc-800/70 px-5 py-4">

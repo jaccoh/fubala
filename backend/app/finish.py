@@ -308,7 +308,7 @@ def _on_target(ctx: _Ctx, sha: str) -> bool | None:
     fetched = _fetch(ctx)
     if fetched is not True:
         return fetched
-    if not workspaces.resolve_sha(ctx.root, sha):
+    if not workspaces.find_sha(ctx.root, sha):
         return False
     return workspaces.is_ancestor(ctx.root, sha, workspaces.tracking(ctx.target))
 
@@ -363,7 +363,7 @@ def _old_tips(ctx: _Ctx) -> list[str]:
     ]
     old = []
     for tip in tips:
-        if not tip or not workspaces.resolve_sha(ctx.root, str(tip)):
+        if not tip or not workspaces.find_sha(ctx.root, str(tip)):
             continue
         holds = workspaces.is_ancestor(ctx.root, approved, str(tip))
         if holds is None:
@@ -393,7 +393,10 @@ def check_approval(db: Session, story: Story, head: str) -> None:
             raise
         sides = []  # not on origin yet: the push of the target creates it
     local = f"refs/heads/{ctx.target}"
-    has_local = bool(workspaces.resolve_sha(ctx.root, local))
+    try:
+        has_local = bool(workspaces.find_sha(ctx.root, local))
+    except workspaces.WorkspaceError as e:
+        raise workspaces.RemoteError(str(e)) from e
     if not ctx.push:
         sides.append(local if has_local else "HEAD")
     elif not sides:
@@ -474,14 +477,17 @@ def check_commits(db: Session, story: Story, head: str) -> tuple[bool | None, li
             return None, [_UNREADABLE]
         branch_fetched = _fetch(ctx, f"fubala/{story.id}")
         result = run()
-        if (
-            result[0] is None
-            and fetched
-            and branch_fetched
-            and workspaces.resolve_sha(ctx.root, head)
-            and not workspaces.resolve_sha(ctx.root, approved)
-        ):
-            return False, [workspaces.resolve_sha(ctx.root, head)]
+        try:
+            if (
+                result[0] is None
+                and fetched
+                and branch_fetched
+                and workspaces.resolve_sha(ctx.root, head)
+                and not workspaces.find_sha(ctx.root, approved)
+            ):
+                return False, [workspaces.resolve_sha(ctx.root, head)]
+        except workspaces.WorkspaceError as e:
+            return None, [f"git cannot compare the commits: {e}"]
         if result[0] is None:
             if fetched is False:
                 return None, [
@@ -550,12 +556,28 @@ def note_commit_check(
     _publish(db, story)
 
 
+def head_context(db: Session, story: Story) -> _Ctx:
+    """What `fetch_head` needs, readable after the session closes. No git."""
+    ctx = _load_context(db, story)
+    if ctx.repo is not None:
+        db.expunge(ctx.repo)
+    return ctx
+
+
+def fetch_head(ctx: _Ctx) -> str:
+    """The tip of the story branch as fetched from the remote. Git only."""
+    _resolve_target(ctx)
+    branch = f"fubala/{ctx.story_id}"
+    workspaces.fetch_target_strict(ctx.root, branch, ctx.repo, ctx.env)
+    try:
+        return workspaces.find_sha(ctx.root, workspaces.tracking(branch))
+    except workspaces.WorkspaceError as e:
+        raise workspaces.RemoteError(str(e)) from e
+
+
 def fetched_head(db: Session, story: Story) -> str:
     """The tip of the story branch as fetched from the remote."""
-    ctx = _context(db, story)
-    branch = f"fubala/{story.id}"
-    workspaces.fetch_target_strict(ctx.root, branch, ctx.repo, ctx.env)
-    return workspaces.resolve_sha(ctx.root, workspaces.tracking(branch))
+    return fetch_head(head_context(db, story))
 
 
 # ---- proofs -----------------------------------------------------------------
@@ -601,7 +623,7 @@ def _landed_head(
     """The story head that merge commit `merge` landed, "" when it cannot be
     shown, None when git cannot tell. `merge` itself means a fast-forward."""
     sides = workspaces.parents(ctx.root, merge)
-    head = workspaces.resolve_sha(ctx.root, head_sha) if head_sha else ""
+    head = workspaces.find_sha(ctx.root, head_sha) if head_sha else ""
     if merge in (head, approved):
         return merge
     if len(sides) >= 2:
@@ -653,7 +675,7 @@ def _pr_proof(ctx: _Ctx, merge_sha: str | None, head_sha: str | None) -> Proof:
         if not on:
             return Proof(False, sha=str(merge_sha), branch=ctx.target, why="missing")
         _fetch(ctx, f"fubala/{ctx.story_id}")  # best effort: the forge may have deleted it
-        merge = workspaces.resolve_sha(ctx.root, str(merge_sha))
+        merge = workspaces.find_sha(ctx.root, str(merge_sha))
         found = {"sha": merge, "branch": ctx.target, "approved": approved}
         if not workspaces.resolve_sha(ctx.root, approved):
             return _unknown("the approved commit is not in the repository")
@@ -711,7 +733,7 @@ def prove_member(
         landed, sha = workspaces.resolve_sha(ctx.root, tip), pushed
         before = [base_sha] if base_sha else []
         if merge_sha:
-            merge = workspaces.resolve_sha(ctx.root, str(merge_sha))
+            merge = workspaces.find_sha(ctx.root, str(merge_sha))
             if not merge:
                 return Proof(False, why="absent")
             on_target = workspaces.is_ancestor(ctx.root, merge, tip)
@@ -719,7 +741,7 @@ def prove_member(
                 return _unknown()
             if not on_target:
                 return Proof(False, why="absent")
-            head = workspaces.resolve_sha(ctx.root, batch_head) if batch_head else ""
+            head = workspaces.find_sha(ctx.root, batch_head) if batch_head else ""
             sides = workspaces.parents(ctx.root, merge)
             if merge == head:
                 landed = merge
@@ -793,7 +815,7 @@ def confirm_proof(ctx: _Ctx | Proof, merge_sha: str) -> Proof:
     try:
         branch = f"fubala/{ctx.story_id}"
         if _fetch(ctx, branch) is True:
-            tip = workspaces.resolve_sha(ctx.root, workspaces.tracking(branch))
+            tip = workspaces.find_sha(ctx.root, workspaces.tracking(branch))
             if tip and tip != approved:
                 return _pr_proof(ctx, merge_sha, tip)
     except (workspaces.WorkspaceError, forge_errors.PullRequestError) as e:
@@ -905,12 +927,24 @@ def unlanded(story_id: str, ctx: _Ctx | str) -> str | None:
         else:
             # no origin: the local target branch is all there is to prove against
             target, name = f"refs/heads/{ctx.target}", ctx.target
-            if not workspaces.resolve_sha(ctx.root, target):
+            try:
+                found = workspaces.find_sha(ctx.root, target)
+            except workspaces.WorkspaceError as e:
+                return f"{target} cannot be read: {e}"
+            if not found:
                 return f"the target branch {name} is missing"
-        heads = [workspaces.find_sha(ctx.root, ref) for ref in refs]
+        heads = []
+        for ref in refs:
+            try:
+                heads.append(workspaces.find_sha(ctx.root, ref))
+            except workspaces.WorkspaceError as e:
+                return f"{ref} cannot be read: {e}"
         wt = workspaces.worktree_path(ctx.root, story_id)
         if wt.exists():
-            heads.append(workspaces.worktree_head(wt))
+            try:
+                heads.append(workspaces.worktree_head(wt))
+            except workspaces.WorkspaceError as e:
+                return f"the worktree HEAD cannot be read: {e}"
         heads = [head for head in heads if head]
         if ctx.base_ref and not heads:
             return "the story branch is missing"

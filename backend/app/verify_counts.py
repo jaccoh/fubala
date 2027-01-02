@@ -4,8 +4,10 @@ verify result as numbers instead of an exit code alone."""
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 
-_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+from .guardrails import redact_secrets, strip_ansi
+
 _WORDS = (
     "passed|failed|skipped|errors?|xfailed|xpassed|deselected|warnings?|reruns?"
 )
@@ -40,7 +42,7 @@ def _summary_lines(output: str) -> list[tuple[int, str, dict[str, int]]]:
     """(offset in the ANSI-stripped text, line, counts) per real summary line."""
     found = []
     pos = 0
-    for line in _ANSI.sub("", output).splitlines(keepends=True):
+    for line in strip_ansi(output).splitlines(keepends=True):
         m = _SUMMARY.match(line.rstrip("\r\n"))
         if m:
             counts: dict[str, int] = {}
@@ -161,7 +163,7 @@ def trim_output(output: str, cap: int = MAX_UNCUT) -> str:
     and exceeds `cap`, because failures are never dropped."""
     if len(output) <= cap:
         return output
-    text = _drop_noise(_ANSI.sub("", output))
+    text = _drop_noise(strip_ansi(output))
     if len(text) <= cap:
         return text
     lines = text.splitlines()
@@ -198,14 +200,17 @@ def trim_output(output: str, cap: int = MAX_UNCUT) -> str:
     return "".join(parts)
 
 
-def failed_tests(output: str) -> tuple[list[str], int]:
-    """(failing pytest ids in first-seen order, count left out by the cap)."""
+def failed_tests(
+    output: str, redact: Callable[[str], str] = redact_secrets
+) -> tuple[list[str], int]:
+    """(failing pytest ids in first-seen order, count left out by the cap).
+    Each id is redacted before it is cut, so a cut never splits a secret."""
     seen: dict[str, None] = {}
-    for line in _ANSI.sub("", output).splitlines():
+    for line in strip_ansi(output).splitlines():
         m = _FAILED_ID.match(line)
         if m:
             seen.setdefault(m.group("id"))
-    ids = [i[:MAX_LINE] for i in seen]
+    ids = [redact(i)[:MAX_LINE] for i in seen]
     return ids[:MAX_FAILED_TESTS], max(len(ids) - MAX_FAILED_TESTS, 0)
 
 

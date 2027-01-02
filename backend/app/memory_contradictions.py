@@ -8,14 +8,22 @@ import secrets
 from datetime import UTC, date, datetime
 
 from fastapi import HTTPException
-from sqlalchemy import or_, select, update
+from sqlalchemy import exists, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Connection
 
 from . import memory
-from .memory_models import memory_contradictions
+from .memory_models import memory_contradictions, memory_facts
 
 CAUSE = "contradiction:"
+# the memory_facts row is on a side of a pair that still waits for an answer
+IN_UNSETTLED_PAIR = exists().where(
+    memory_contradictions.c.state != "settled",
+    or_(
+        memory_contradictions.c.first_id == memory_facts.c.id,
+        memory_contradictions.c.second_id == memory_facts.c.id,
+    ),
+)
 
 
 def is_rule(fact: dict) -> bool:

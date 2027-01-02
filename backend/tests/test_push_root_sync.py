@@ -22,10 +22,12 @@ from headless_helpers import (
     TakeInGW,
     cli_prompts,
     use_script_fake,
+    wait_for_condition,
     wait_for_status,
 )
+from test_land_conflict_round import break_get_url
 
-from app import workspaces
+from app import finish, workspaces
 from app.main import create_app
 
 
@@ -386,3 +388,192 @@ def test_merge_delivery_project_never_syncs(tmp_path, monkeypatch):
         final = wait_for_status(client, sid, ("done", "failed"))
         assert final["status"] == "done", final.get("error")
         assert calls == []  # merge delivery: no fetch, no ff, ever
+
+
+# ---- a failed `remote get-url` is not "no origin" -----------------------------
+
+GIT_ERROR = "cannot tell whether origin exists: git failed: timed out"
+
+
+def _failed(client, sid) -> dict:
+    current = wait_for_status(client, sid, ("human_review", "failed", "done"))
+    assert current["status"] == "failed", current
+    assert GIT_ERROR in current["error"]
+    return current
+
+
+def _spec_gate(client, sid) -> None:
+    client.post(f"/api/v1/stories/{sid}/queue")
+    current = wait_for_status(client, sid, ("human_review", "failed"))
+    assert current["status"] == "human_review", current.get("error")
+
+
+def test_unreadable_origin_raises_from_sync_root_and_target_ref(tmp_path, monkeypatch):
+    repo = init_repo(tmp_path)
+    init_remote(tmp_path, repo)
+    hits = break_get_url(monkeypatch)
+
+    with pytest.raises(workspaces.OriginUnknown, match=GIT_ERROR):
+        workspaces.sync_root(repo)
+    with pytest.raises(workspaces.OriginUnknown, match=GIT_ERROR):
+        workspaces.ensure_target_remote_ref(repo, "main")
+    assert len(hits) == 2
+
+
+def test_unreadable_origin_at_spec_entry_fails_before_the_spec(tmp_path, monkeypatch):
+    repo = init_repo(tmp_path)
+    init_remote(tmp_path, repo)
+    gw = ScriptedGW()
+
+    with _board(tmp_path, monkeypatch, repo, gw) as (client, sid):
+        break_get_url(monkeypatch)
+        client.post(f"/api/v1/stories/{sid}/queue")
+
+        _failed(client, sid)
+        assert not [p for p in gw.prompts if p.startswith("=== SPEC REQUEST")]
+
+
+@pytest.mark.parametrize("delivery", ["push", "merge"])
+def test_unreadable_origin_after_the_spec_gate_makes_no_worktree(
+    tmp_path, monkeypatch, delivery
+):
+    repo = init_repo(tmp_path)
+    init_remote(tmp_path, repo)
+
+    with _board(tmp_path, monkeypatch, repo, ScriptedGW(), delivery=delivery) as (client, sid):
+        _spec_gate(client, sid)
+        break_get_url(monkeypatch)
+        client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
+
+        _failed(client, sid)
+        assert not (Path(repo) / ".fubala-worktrees" / sid).exists()
+
+
+def test_unreadable_origin_after_the_coder_commit_takes_nothing_in(tmp_path, monkeypatch):
+    repo = init_repo(tmp_path)
+    init_remote(tmp_path, repo)
+    real_commit, heads = workspaces.commit, []
+
+    def commit_then_break(project_root, story_id, message, *args, **kwargs):
+        result = real_commit(project_root, story_id, message, *args, **kwargs)
+        if not heads:
+            heads.append(_git_out(repo, "rev-parse", f"fubala/{story_id}"))
+            # something to take in, should the run go on
+            (Path(repo) / "moved.txt").write_text("moved\n")
+            _commit(repo, "root moves on")
+            break_get_url(monkeypatch)
+        return result
+
+    with _board(tmp_path, monkeypatch, repo, ScriptedGW()) as (client, sid):
+        _spec_gate(client, sid)
+        monkeypatch.setattr(workspaces, "commit", commit_then_break)
+        client.post(f"/api/v1/stories/{sid}/approve", json={"by": "t"})
+
+        # a failed run with unmerged work is parked, never `failed` (finish.py)
+        wait_for_condition(
+            lambda: client.get(f"/api/v1/stories/{sid}").json()["error"], "the run error"
+        )
+        current = client.get(f"/api/v1/stories/{sid}").json()
+        assert current["status"] == "human_review", current
+        assert current["error"] == f"{finish.UNMERGED_FAILED}{GIT_ERROR}"
+        assert _git_out(repo, "rev-parse", f"fubala/{sid}") == heads[0]
+
+
+def test_without_origin_nothing_changes(tmp_path, monkeypatch):
+    repo = init_repo(tmp_path)
+
+    assert workspaces.sync_root(repo).kind == "no_remote"
+    assert workspaces.ensure_target_remote_ref(repo, "main") == ""
+    with _board(tmp_path, monkeypatch, repo, ScriptedGW(), delivery="merge") as (client, sid):
+        run_to_human_review(client, sid)
+
+
+# ---- an unreadable default branch is not "no remote" ---------------------------
+
+BRANCH_ERROR = "cannot read origin's default branch: git failed: timed out"
+DEFAULT_BRANCH_READS = (
+    ("symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"),
+    ("remote", "set-head", "origin", "--auto"),
+    ("ls-remote", "--symref", "origin", "HEAD"),
+)
+
+
+def break_default_branch(monkeypatch, error: str = "git failed: timed out") -> list[tuple]:
+    """Every read of origin's default branch fails; returns the hits."""
+    real, hits = workspaces._git, []
+
+    def fake(root, *args, **kwargs):
+        if args in DEFAULT_BRANCH_READS:
+            hits.append(args)
+            raise workspaces.WorkspaceError(error)
+        return real(root, *args, **kwargs)
+
+    monkeypatch.setattr(workspaces, "_git", fake)
+    return hits
+
+
+def test_unreadable_default_branch_raises_from_sync_root(tmp_path, monkeypatch):
+    repo = init_repo(tmp_path)
+    init_remote(tmp_path, repo)
+    hits = break_default_branch(monkeypatch)
+
+    with pytest.raises(workspaces.OriginUnknown, match=BRANCH_ERROR):
+        workspaces.sync_root(repo)
+    assert DEFAULT_BRANCH_READS[-1] in hits
+
+
+def test_unreadable_default_branch_error_is_scrubbed(tmp_path, monkeypatch):
+    repo = init_repo(tmp_path)
+    init_remote(tmp_path, repo)
+    header = "Authorization: Basic c2VjcmV0LXRva2Vu"
+    env = {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "http.extraHeader",
+        "GIT_CONFIG_VALUE_0": header,
+    }
+    break_default_branch(monkeypatch, f"git failed: sent {header}")
+
+    with pytest.raises(workspaces.OriginUnknown, match="default branch") as caught:
+        workspaces.sync_root(repo, extra_env=env)
+    assert header not in str(caught.value)
+    assert "c2VjcmV0LXRva2Vu" not in str(caught.value)
+    assert caught.value.__suppress_context__
+
+
+def test_unreadable_default_branch_at_spec_entry_fails_before_the_spec(tmp_path, monkeypatch):
+    repo = init_repo(tmp_path)
+    init_remote(tmp_path, repo)
+    gw = ScriptedGW()
+
+    with _board(tmp_path, monkeypatch, repo, gw) as (client, sid):
+        break_default_branch(monkeypatch)
+        client.post(f"/api/v1/stories/{sid}/queue")
+
+        current = wait_for_status(client, sid, ("human_review", "failed", "done"))
+        assert current["status"] == "failed", current
+        assert BRANCH_ERROR in current["error"]
+        assert not [p for p in gw.prompts if p.startswith("=== SPEC REQUEST")]
+
+
+def test_remote_without_a_default_branch_has_its_own_kind_and_note(tmp_path, monkeypatch):
+    repo = init_repo(tmp_path)
+    bare = init_remote(tmp_path, repo)
+    _git_out(bare, "symbolic-ref", "HEAD", "refs/heads/nonexistent")
+    message = "remote 'origin' has no default branch; using local HEAD"
+
+    out = workspaces.sync_root(repo)
+    assert (out.kind, out.message) == ("no_default_branch", message)
+
+    with _board(tmp_path, monkeypatch, repo, ScriptedGW()) as (client, sid):
+        run_to_human_review(client, sid)
+
+        detail = client.get(f"/api/v1/stories/{sid}").json()
+        assert f"push-sync: {message}" in [n["warning"] for n in sync_warnings(detail)]
+
+
+def test_remote_default_ref_stays_empty_on_a_git_failure(tmp_path, monkeypatch):
+    repo = init_repo(tmp_path)
+    init_remote(tmp_path, repo)
+    break_default_branch(monkeypatch)
+
+    assert workspaces._remote_default_ref(Path(repo), "origin") == ""

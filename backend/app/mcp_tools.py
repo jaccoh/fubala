@@ -609,8 +609,11 @@ async def create_story(
     rejection ever recorded for this story; any failed check parks the story
     at the human gate with the failed checks named in a note). Omit = the
     project's default_gate_spec / default_gate_code, else "human".
-    priority is "normal" (default) or "urgent": queued urgent stories are
-    picked up ahead of all normal ones, first-in first-out among themselves.
+    priority is "normal" (default) or "urgent".
+    Queued stories are picked up in this order: in flight at a restart, past
+    the start wait limit (startable for SLOT_WAIT_LIMIT_S, one hour, without
+    starting), other urgent, other normal; within the first two groups urgent
+    goes first.
     change_type is "normal" (default), "move_only" or "refactor".
     project chooses the workspace the story runs in: a project id, an id
     prefix of >=8 characters, or a project name exactly as list_projects

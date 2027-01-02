@@ -343,7 +343,10 @@ def _fire(db: Session, schedule: Schedule, now: datetime) -> dict | None:
         if causes:
             firing.reason = "filed into a paused project: " + ", ".join(causes)
             record_event(
-                db, story.id, "note", {"schedule": schedule.name, "reason": firing.reason}
+                db,
+                story.id,
+                "note",
+                {"schedule": schedule.name, "feedback": False, "reason": firing.reason},
             )
     db.add(firing)
     db.flush()

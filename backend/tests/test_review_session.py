@@ -536,6 +536,87 @@ def test_red_verify_rewrites_the_approval_to_changes_requested(tmp_path, monkeyp
     assert verdict == "rejected" == parse_verdict(review, allow_incomplete=True)[0]
 
 
+# ---- coder and reviewer on one model ---------------------------------------
+
+SAME = "Same model: this review ran on "
+ALTERNATIVE = "echo/dev"
+
+
+def _reviewed(tmp_path, monkeypatch, *, coder_note=None, **settings):
+    """Run the review of a story coded by fake/model (or `coder_note`'s model):
+    (review, models called, code_review phase-note models)."""
+    gw = ReviewGW()
+    r, _ = _setup(tmp_path, monkeypatch, gw=gw, gate=StoryGate.HUMAN, **settings)
+    r.registry.seed_if_empty()
+    if coder_note:
+        with session_scope(r.engine) as db:
+            db.add(
+                StoryEvent(
+                    story_id="s1", kind="note",
+                    data=json.dumps({"executor": "headless", "model": coder_note}),
+                )
+            )
+    _run(r)
+    _status, _verdict, review, error, notes = _state(r)
+    assert error is None
+    phases = {n["model"] for n in notes if n.get("phase") == "code_review"}
+    return review, {c["model"] for c in gw.calls}, phases
+
+
+@pytest.mark.parametrize(
+    "alternative,note,used,message",
+    [
+        ("", None, "fake/model", True),
+        (ALTERNATIVE, None, ALTERNATIVE, False),
+        # the same model id on another provider is still the coder's model
+        ("other/model", None, "other/model", True),
+        (ALTERNATIVE, "other/coder", "fake/model", False),
+        ("", "other/model", "fake/model", True),
+    ],
+)
+def test_reviewer_that_is_the_coder(
+    tmp_path, monkeypatch, alternative, note, used, message
+):
+    if alternative == "other/model":
+        from app.registry import ProviderRegistry
+
+        real = ProviderRegistry.resolve_usable
+        monkeypatch.setattr(
+            ProviderRegistry,
+            "resolve_usable",
+            lambda self, ref: (None, None) if ref == alternative else real(self, ref),
+        )
+    review, called, phases = _reviewed(
+        tmp_path, monkeypatch, coder_note=note, review_model_alternative=alternative
+    )
+    assert called == phases == {used}
+    assert review.startswith(SAME) is message
+    assert (SAME in review) is message
+
+
+def test_unusable_alternative_fails_the_story_naming_the_setting(tmp_path, monkeypatch):
+    r, _ = _setup(
+        tmp_path, monkeypatch, gw=ReviewGW(), review_model_alternative="nope/x"
+    )
+    r.registry.seed_if_empty()
+    _run(r)
+    status, _verdict, _review, error, _notes = _state(r)
+    # a failed story that already has work parks at the human gate
+    assert status == StoryStatus.HUMAN_REVIEW
+    assert "failed" in error and "review_model_alternative nope/x is not usable" in error
+
+
+def test_stage_model_ref_holds_the_alternative_provider():
+    from app.runner import _stage_model_ref
+
+    story = Story(title="t", status=StoryStatus.AI_REVIEW, model="a/m", base_ref="x")
+    settings = {"review_model": "b/m", "review_model_alternative": "c/n"}
+    assert _stage_model_ref(story, settings) == "c/n"
+    assert _stage_model_ref(story, {**settings, "review_model": "b/other"}) == "b/other"
+    story.base_ref = None  # a spec review
+    assert _stage_model_ref(story, settings) == "b/m"
+
+
 # ---- CLI path in a worker pod ----------------------------------------------
 
 
@@ -1202,6 +1283,44 @@ def test_cluster_review_graph_build_goes_through_the_pod(tmp_path, monkeypatch, 
     assert len(builds) == 1 and "--base" in builds[0]
 
 
+@pytest.mark.parametrize(
+    "rc, reason",
+    [
+        (0, "impact report missing: no report found in 2 characters of pod output"),
+        (11, "impact report missing: the build step failed or timed out in the pod"),
+    ],
+)
+def test_cluster_review_missing_impact_report_says_why(tmp_path, monkeypatch, rc, reason):
+    r, _ = _cluster_setup(tmp_path, monkeypatch, "pod")
+    with session_scope(r.engine) as db:
+        db.get(Project, "p1").code_graph_enabled = True
+    ex = _fake_executor(r)
+    inner = ex.run
+
+    def run(command, cwd, env, timeout):
+        if "code-review-graph build" in command:
+            return rc, "ok"
+        return inner(command, cwd, env, timeout)
+
+    ex.run = run
+    prompts: list[str] = []
+    stream = r.gateway.stream_chat
+
+    def capture(*, messages, **kw):
+        prompts.append(messages[1]["content"])
+        return stream(messages=messages, **kw)
+
+    r.gateway.stream_chat = capture
+    _run(r)
+    status, verdict, _review, _err, notes = _state(r)
+    assert status != StoryStatus.AI_REVIEW and verdict
+    [note] = [n for n in notes if n.get("impact_report")]
+    assert note["reason"] == note["content"] == reason
+    assert note["available"] is False and note["feedback"] is False
+    prompts = [p for p in prompts if p.startswith("=== CODE REVIEW REQUEST")]
+    assert prompts and all(f"## Impact report\n{reason}" in p for p in prompts)
+
+
 def test_cluster_review_pod_pending_past_the_limit_waits(tmp_path, monkeypatch):
     monkeypatch.setenv("FUBALA_DEV_NODE_LABEL", "node-role/dev")
     kube = FakeKube(phases=("Pending",), node=None)
@@ -1358,6 +1477,28 @@ def test_frontend_mutation_without_a_frontend_test_is_skipped(tmp_path, monkeypa
         and "mutations skipped: no frontend test files to run" in n["reason"]
         for n in notes
     )
+
+
+@pytest.mark.parametrize("rc", [2, 3, 4, 5, 127])
+def test_frontend_mutation_that_did_not_run_has_no_pytest_wording(tmp_path, monkeypatch, rc):
+    r, _wt, _seen, _ledgers = _frontend_setup(tmp_path, monkeypatch)
+    vitest = procs.LocalExecutor.run
+
+    def fake_run(self, command, stdin, env, timeout):
+        code, out = vitest(self, command, stdin, env, timeout)
+        return (rc if code else 0), out  # non-zero only on the mutated file
+
+    monkeypatch.setattr(procs.LocalExecutor, "run", fake_run)
+    _run(r)
+    _s, verdict, review, _e, notes = _state(r)
+    wording = f"the frontend test command stopped with exit code {rc}, which is not a test failure"
+    assert f"**not run** ({wording})" in review
+    assert verdict == "incomplete" and any(
+        n.get("review_incomplete") and f"no mutation ran: {wording}" in n["reason"]
+        for n in notes
+    )
+    for phrase in ("collection error", "internal error", "usage error", "no tests collected"):
+        assert phrase not in review and all(phrase not in str(n) for n in notes)
 
 
 def test_red_backend_baseline_does_not_skip_the_frontend_mutation(tmp_path, monkeypatch):

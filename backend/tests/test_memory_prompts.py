@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 
 import pytest
 from conftest import MINIMAL_SPEC
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from headless_helpers import (
     TakeInGW,
@@ -15,7 +16,7 @@ from headless_helpers import (
     use_script_fake,
     wait_for_status,
 )
-from sqlalchemy import insert, inspect, select
+from sqlalchemy import insert, inspect, select, text
 from sqlmodel import Session
 from test_execution import init_repo
 
@@ -252,6 +253,15 @@ def test_off_empty_slow_and_failing_leave_the_prompts_as_they_were(stage, monkey
         patch.setattr(memory_pack, "prompt_block", lambda *a, **k: time.sleep(1))
         assert run("timeout") == off
 
+    def sleeping_query(conn, **kwargs):
+        conn.execute(text("SELECT pg_sleep(3), 'secret story text'"))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(memory, "STATEMENT_TIMEOUT_MS", 500)
+        patch.setattr(memory_pack, "prompt_block", sleeping_query)
+        assert run("timeout") == off
+        assert "pg_sleep" not in caplog.text
+
     def boom(*args, **kwargs):
         raise RuntimeError("secret story text")
 
@@ -344,6 +354,48 @@ def test_parse_memory_lines():
     )
     assert cited == [a, b]
     assert wrong == {a: "too old"}
+
+
+_A = "m-0123456789ab"
+
+
+@pytest.mark.parametrize(
+    ("line", "cited", "wrong"),
+    [
+        (f"**memory:** {_A}", [_A], {}),  # guard: parsed before bold was handled
+        (f"**memory**: {_A}", [_A], {}),
+        (f"**memory wrong:** {_A} too old", [], {_A: "too old"}),
+        (f"**memory wrong**: {_A} too old", [], {_A: "too old"}),
+        (f"memory wrong: **{_A}** too old", [], {_A: "too old"}),
+        (f"**memory wrong: {_A} too old**", [], {_A: "too old"}),
+        # guard: stars inside a reason stay
+        (f"memory wrong: {_A} app/**/x.py moved", [], {_A: "app/**/x.py moved"}),
+    ],
+)
+def test_parse_memory_lines_bold(line, cited, wrong):
+    assert runner_module.parse_memory_lines(line) == (cited, wrong)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f"The **memory wrong:** label of {_A} is bold",
+        f"**memory** holds {_A}",
+        f"**Memory use:** {_A}",
+    ],
+)
+def test_parse_memory_lines_ignores_mentions(line):
+    assert runner_module.parse_memory_lines(line) == ([], {})
+
+
+def test_memory_call_logs_the_type_of_another_http_error(caplog):
+    def conflict(story_id, role):
+        raise HTTPException(409, "secret story text")
+
+    call = runner_module.StoryRunner._memory_call(None, "s1", "coder", conflict)
+    assert asyncio.run(call) is None
+    assert caplog.messages == ["story s1: memory for coder failed: HTTPException"]
+    assert "secret story text" not in caplog.text
 
 
 @pytest.mark.sqlite_only

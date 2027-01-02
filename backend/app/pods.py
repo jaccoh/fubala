@@ -788,7 +788,8 @@ MERGE_SCRIPT = (
 # is a length-prefixed frame (`headless_frame`):
 #   "<timeout> <n_env> <n_args>\n"
 #   n_env x "<NAME> <len>\n" + <len> bytes
-#   n_args x "<len>\n" + <len> bytes          (the CLI argv, prompt included)
+#   n_args x "<len>\n" + <len> bytes          (the CLI argv; a code round's prompt
+#   is a file in the pod, a spec session's up to SPILL_BYTES is in the argv)
 # parsed with shell builtins and `head -c` (which never reads past <len>);
 # the values are exported into the CLI's environment only: never written to
 # a file, never echoed. The trailing `x` keeps trailing newlines intact.
@@ -921,6 +922,13 @@ def headless_frame(timeout: float, env: dict[str, str], argv: list[str]) -> byte
         raw = arg.encode()
         out += [f"{len(raw)}\n".encode(), raw]
     return b"".join(out)
+
+
+def _stdin_file_argv(path: str, argv: list[str]) -> list[str]:
+    """`argv` with the pod file `path` on stdin: opened, then unlinked, then
+    the command runs; a failed open ends the shell."""
+    script = 'f=$1; shift; exec <"$f" || exit 125; rm -f "$f"; exec "$@"'
+    return ["sh", "-c", script, "_", path, *argv]
 
 
 def parse_pull_output(out: str) -> tuple[str, str | None]:
@@ -1130,6 +1138,11 @@ _LIVE: dict[str, PodExecutor] = {}
 _LIVE_LOCK = threading.Lock()
 
 
+# a non-blocking return_in_wait that looked at no work
+RETURN_BUSY = "busy"
+RETURN_NOT_RUNNING = "the pod is not running"
+
+
 class PodExecutor:
     """One pod per story run, created lazily by `prepare()`, deleted by
     `close()` (and by kill_story / the sweeps)."""
@@ -1143,6 +1156,7 @@ class PodExecutor:
         *,
         story_log: Callable[[str], None] | None = None,
         on_output: Callable[[str], None] | None = None,
+        on_output_start: Callable[[], None] | None = None,
         on_devnode_wait: Callable[[bool], None] | None = None,
         on_pod_event: Callable[[str, dict[str, Any]], None] | None = None,
         kube_factory: Callable[[], KubeApi] | None = None,
@@ -1159,6 +1173,7 @@ class PodExecutor:
         self.unavailable_reason: str | None = None  # why the pod path is disabled
         self._story_log = story_log
         self._on_output = on_output
+        self._on_output_start = on_output_start
         self._on_devnode_wait = on_devnode_wait
         self._on_pod_event = on_pod_event
         self._kube_factory = kube_factory
@@ -1279,14 +1294,27 @@ class PodExecutor:
             return True
 
     def return_in_wait(
-        self, tree: str, still_waiting: Callable[[], bool]
+        self, tree: str, still_waiting: Callable[[], bool], *, blocking: bool = True
     ) -> tuple[bool, str]:
         """Give the pod back during a long test-slot wait: (returned, reason).
         A synced `pod` mode pod can hold work of its own, so it must show
-        exactly `tree`, no stash and no other worktree; any error keeps it."""
-        with self._lock:
+        exactly `tree`, no stash and no other worktree; any error keeps it.
+        Without `blocking` a running command gives RETURN_BUSY, and only a pod
+        in phase Running is taken."""
+        if not self._lock.acquire(blocking=blocking):
+            return False, RETURN_BUSY
+        try:
             if self._closed or self.disabled or self.pod_name is None or self._kube is None:
                 return False, "no live pod"
+            if not blocking:
+                # an ended pod frees no quota
+                try:
+                    state = self._kube.read_pod(self.pod_name)
+                except Exception as e:  # noqa: BLE001 - when in doubt the pod stays
+                    log.warning("reading worker pod %s failed: %s", self.pod_name, _kube_error(e))
+                    return False, RETURN_NOT_RUNNING
+                if state is None or state.get("phase") != "Running":
+                    return False, RETURN_NOT_RUNNING
             try:
                 if self.mode == "pod" and self._synced_sha is not None:
                     if self._tree_of(REPO_DIR) != tree:
@@ -1302,6 +1330,8 @@ class PodExecutor:
             except Exception as e:  # noqa: BLE001 - when in doubt the pod stays
                 return False, f"check failed: {e}"
             return True, "returned"
+        finally:
+            self._lock.release()
 
     def _setting(self, key: str) -> str:
         return self.settings.get(key) or DEFAULTS[key]
@@ -1608,6 +1638,8 @@ class PodExecutor:
             emit = on_output or self._on_output
             self._in_exec = True
             try:
+                if on_output is None and self._on_output_start is not None:
+                    self._on_output_start()
                 rc, out, err = self._exec(argv, None, timeout + EXEC_MARGIN, emit)
             except ExecTimeout:
                 # the outer bound expired: delete the pod (a later call gets a
@@ -2022,13 +2054,16 @@ class PodExecutor:
             if self.refs_dir is not None:
                 self._push_refs()
                 config = dataclasses.replace(config, add_dirs=(REFS_DIR,))
-            # ---- started: from here on no fallback, only PodRunLost
             self._exec_n += 1
             n = self._exec_n
+            # any size: the CLI's command line must hold no story text
+            prompt_path = f"/work/.exec/{n}.prompt"
+            self._spill(prompt_path, prompt.encode())
+            # ---- started: from here on no fallback, only PodRunLost
             config_dir = resume[1] if resume else f"{CLAUDE_DIR}/{n}"
             env = headless.pod_child_env(config, config_dir)
-            child_argv = headless.child_argv(
-                prompt, config, resume[0] if resume else None
+            child_argv = _stdin_file_argv(
+                prompt_path, headless.child_argv(config, resume[0] if resume else None)
             )
             if config.mcp_config:
                 # the graph is built inside the pod (data under /tmp, never in
@@ -2194,9 +2229,7 @@ class PodExecutor:
             return argv
         path = f"/work/.exec/{n}.prompt"
         self._spill(path, raw)
-        # opened as stdin, then unlinked, then the CLI: a failed open ends the shell
-        script = 'f=$1; shift; exec <"$f" || exit 125; rm -f "$f"; exec "$@"'
-        return ["sh", "-c", script, "_", path, *argv]
+        return _stdin_file_argv(path, argv)
 
     def run_cli_session(
         self,
@@ -2335,6 +2368,7 @@ def build_executor(
     *,
     story_log: Callable[[str], None] | None = None,
     on_output: Callable[[str], None] | None = None,
+    on_output_start: Callable[[], None] | None = None,
     on_devnode_wait: Callable[[bool], None] | None = None,
     on_pod_event: Callable[[str, dict[str, Any]], None] | None = None,
     kube_factory: Callable[[], KubeApi] | None = None,
@@ -2367,6 +2401,7 @@ def build_executor(
         settings,
         story_log=story_log,
         on_output=on_output,
+        on_output_start=on_output_start,
         on_devnode_wait=on_devnode_wait,
         on_pod_event=on_pod_event,
         kube_factory=kube_factory,

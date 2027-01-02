@@ -7,18 +7,19 @@ import json
 import logging
 import os
 import sys
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from pathlib import Path
 
 import anyio
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from mcp.server.streamable_http_manager import StreamableHTTPASGIApp
+from sqlalchemy.engine import Connection
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlmodel import Session, select
 from starlette.routing import Route
 
-from . import __version__
+from . import __version__, migrations
 from .auth import (
     ACTOR_SCOPE_KEY,
     bearer_from_headers,
@@ -27,7 +28,7 @@ from .auth import (
     verify_builds_token,
 )
 from .config import Settings, get_settings
-from .db import init_db, make_engine, make_ready_engine
+from .db import make_engine, make_ready_engine
 from .looplag import watch_loop_lag
 from .maintenance_epic import get_or_create_maintenance_epic
 from .mcp_tools import build_mcp_server, streamable_http_asgi
@@ -257,9 +258,8 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        seed_new_install(engine)  # before init_db: it reads which tables exist
-        init_db(engine)
-        _migrate(engine)
+        seed_new_install(engine)  # before the tables: it reads which exist
+        migrations.run(engine)
         _apply_owner_bootstrap(app)
         _backfill_primary_repos(engine)
         _backfill_review_baselines(engine)
@@ -415,8 +415,25 @@ def _fk_cleanup(engine) -> None:
         conn.commit()
 
 
+@contextmanager
+def _begin(bind):
+    """A transaction on an Engine. A Connection is used as it is: its caller
+    owns the transaction, so nothing commits here."""
+    if isinstance(bind, Connection):
+        yield bind
+    else:
+        with bind.begin() as conn:
+            yield conn
+
+
+def _savepoint(bind):
+    """For work that may fail and be ignored: on a Connection, Postgres would
+    otherwise abort the caller's whole transaction."""
+    return bind.begin_nested() if isinstance(bind, Connection) else nullcontext()
+
+
 def _migrate(engine) -> None:
-    """Inline data migrations (SQLite has no ALTER-friendly schema tooling here)."""
+    """The baseline step's data migrations, on an Engine or a Connection."""
     from sqlalchemy import inspect, text
 
     # Inside the migration transaction the schema must be read through THAT
@@ -435,7 +452,7 @@ def _migrate(engine) -> None:
     story_cols = columns("stories")
 
     # v0.2: AI reviewer fields + review split
-    with engine.begin() as conn:
+    with _begin(engine) as conn:
         schema_conn = conn
         if "ai_review" not in story_cols:
             conn.execute(text("ALTER TABLE stories ADD COLUMN ai_review TEXT"))
@@ -524,7 +541,7 @@ def _migrate(engine) -> None:
         for col, typ in (
             ("landing_paused", "BOOLEAN"),
             ("landing_pause_reason", "TEXT"),
-            ("landing_paused_at", "DATETIME"),
+            ("landing_paused_at", dt),
             ("landing_pause_head", "TEXT"),
         ):
             if col not in columns("projects"):
@@ -915,7 +932,7 @@ def _migrate(engine) -> None:
     # require_epic is superseded: every story gets an epic
     if "require_epic" in columns("projects"):
         if _sqlite_supports_drop_column(engine):
-            with engine.begin() as conn:
+            with _begin(engine) as conn:
                 conn.execute(text("ALTER TABLE projects DROP COLUMN require_epic"))
         else:
             _rebuild_projects_without(engine, "require_epic")
@@ -951,7 +968,7 @@ def _add_missing_columns(engine) -> None:
     from sqlmodel import SQLModel
 
     dt = "DATETIME" if engine.dialect.name == "sqlite" else "TIMESTAMP"
-    with engine.begin() as conn:
+    with _begin(engine) as conn:
         def cols(table: str) -> set[str]:
             return {c["name"] for c in inspect(conn).get_columns(table)}
 
@@ -1026,7 +1043,7 @@ def _migrate_epic_priority(engine) -> None:
     active_statuses = [
         "queued", "in_progress", "ai_review", "executing", "landing", "human_review", "failed",
     ]
-    with engine.begin() as conn:
+    with _begin(engine) as conn:
         conn.execute(
             text("UPDATE epics SET is_maintenance=:v WHERE is_maintenance IS NULL"), {"v": False}
         )
@@ -1139,6 +1156,7 @@ def _migrate_cascade_failed_to_blocked(engine) -> None:
 
     from . import unblock
     from .db import session_scope
+    from .event_data import read_event_data
     from .models import Story, StoryEvent, StoryStatus, utcnow
 
     prefix = stories.CASCADE_ERROR_PREFIX
@@ -1161,7 +1179,7 @@ def _migrate_cascade_failed_to_blocked(engine) -> None:
                 .order_by(StoryEvent.id.desc())
             ).all()
             for event in events:
-                data = unblock.event_data(event)
+                data = read_event_data(event.data)
                 if data.get("to") == StoryStatus.FAILED:
                     if data.get("from") in unblock.RESUMABLE_FROM:
                         resume_to = data["from"]
@@ -1186,7 +1204,8 @@ def _migrate_cascade_failed_to_blocked(engine) -> None:
                 )
             )
     try:
-        unblock.sweep_resumable(engine)
+        with _savepoint(engine):
+            unblock.sweep_resumable(engine)
     except Exception:  # noqa: BLE001 - a failed sweep must not stop boot
         logger.exception("migration unblock sweep failed")
 
@@ -1203,7 +1222,7 @@ def _cleanup_noop_status_events(engine) -> None:
     from .models import StoryEvent, StoryStatus
 
     try:
-        with session_scope(engine) as db:
+        with _savepoint(engine), session_scope(engine) as db:
             counts: dict[str, int] = {}
             executing = StoryStatus.EXECUTING
             rows = db.exec(
@@ -1320,7 +1339,7 @@ def _sqlite_supports_drop_column(engine) -> bool:
 
     if engine.dialect.name != "sqlite":
         return True
-    with engine.connect() as conn:
+    with _begin(engine) as conn:
         version = conn.execute(text("select sqlite_version()")).scalar_one()
     return tuple(int(p) for p in version.split(".")[:2]) >= (3, 35)
 
@@ -1515,7 +1534,7 @@ def _rebuild_stories(engine) -> None:
         )
     """
     col_list = ", ".join(cols)
-    with engine.begin() as conn:
+    with _begin(engine) as conn:
         conn.execute(text(new_schema))
         conn.execute(
             text(f"INSERT INTO stories_new ({col_list}) SELECT {col_list} FROM stories")

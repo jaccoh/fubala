@@ -155,6 +155,8 @@ def init_db(engine: Engine) -> None:
 def session_scope(engine: Engine) -> Iterator[Session]:
     """Context manager yielding a SQLModel Session with autocommit."""
     db = Session(engine)
+    # work that must not run while the session is open (git)
+    db.info["after_close"] = []
     try:
         yield db
         db.commit()
@@ -163,3 +165,8 @@ def session_scope(engine: Engine) -> Iterator[Session]:
         raise
     finally:
         db.close()
+        for callback in db.info["after_close"]:
+            try:
+                callback()
+            except Exception:
+                logger.exception("after-close callback failed")

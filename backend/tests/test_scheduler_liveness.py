@@ -17,9 +17,11 @@ import asyncio
 import json
 import sqlite3
 import sys
+import threading
 from datetime import timedelta
 
 import pytest
+from conftest import stop_scheduler
 from headless_helpers import WAIT_LIMIT_S
 from sqlalchemy.exc import OperationalError
 
@@ -131,39 +133,32 @@ def test_loop_survives_locked_database(client, monkeypatch):
 
 def test_loop_survives_arbitrary_tick_error(client, monkeypatch):
     """Any non-lock exception inside a tick is logged and the loop continues —
-    the catch-all the old loop had for _tick must survive the restructure."""
+    the catch-all the old loop had for _tick must survive the restructure.
+    The story is queued only after the tick has exploded: a real tick already
+    running could otherwise pick it up first."""
     from app import runner as runner_mod
 
     real = runner_mod.StoryRunner._tick
-    boom = {"armed": True}
+    exploded = threading.Event()
 
     async def exploding_tick(self, max_parallel):
-        if boom["armed"]:
-            boom["armed"] = False
+        if not exploded.is_set():
+            exploded.set()
             raise RuntimeError("boom: tick exploded")
         await real(self, max_parallel)
 
     monkeypatch.setattr(runner_mod.StoryRunner, "_tick", exploding_tick)
+    assert exploded.wait(WAIT_LIMIT_S), "the exploding tick never ran"
 
     story = create_story(client)
     assert client.post(f"/api/v1/stories/{story['id']}/queue").status_code == 200
     _wait_for_pickup(client, story["id"], "in_progress")
-    assert not boom["armed"], "the exploding tick never ran"
 
     runner = client.app.state.story_runner
     assert runner._task is not None and not runner._task.done()
 
 
 # ---- the two probes: /health carries the banner, /health/live is the gate --
-
-
-def _stopped_runner(client):
-    """Scheduler HARD-off (pattern of test_headless.py:751): the loop task is
-    cancelled and awaited, so nothing re-stamps the heartbeat afterwards and
-    the tests can backdate it deterministically."""
-    runner = client.app.state.story_runner
-    client.portal.call(runner.stop)
-    return runner
 
 
 def test_health_stays_200_while_the_process_serves(client):
@@ -173,7 +168,7 @@ def test_health_stays_200_while_the_process_serves(client):
     'the process is down', which it is not."""
     assert client.get("/api/v1/health").json()["scheduler_stalled"] is False
 
-    runner = _stopped_runner(client)
+    runner = stop_scheduler(client)
     stalled_at = utcnow() - timedelta(minutes=11)
     runner._last_tick_at = stalled_at
 
@@ -197,7 +192,7 @@ def test_health_live_goes_503_only_on_a_dead_loop(client):
     the live bound."""
     assert client.get("/api/v1/health/live").status_code == 200
 
-    runner = _stopped_runner(client)
+    runner = stop_scheduler(client)
 
     runner._last_tick_at = utcnow()
     res = client.get("/api/v1/health/live")
@@ -219,7 +214,7 @@ def test_health_live_tolerates_a_long_tick(client):
     a train flush doing git fetch/merge/push for several members) shows on
     the BANNER (short bound, the owner is told) but must not trip the LIVE
     probe (no NotReady, no mid-flush pod restart)."""
-    runner = _stopped_runner(client)
+    runner = stop_scheduler(client)
     runner._tick_interval = 0.5  # fast poller: the live bound is the 600 s floor
     runner._last_tick_at = utcnow() - timedelta(minutes=3)
 
@@ -236,7 +231,7 @@ def test_health_live_bound_floors_and_scales(client):
     - floor: max(600, ...) — 590 s stale answers 200, 620 s answers 503;
     - 10x the interval: a 90 s poller gets a 900 s bound, so 700 s stale
       (past the floor) still answers 200."""
-    runner = _stopped_runner(client)
+    runner = stop_scheduler(client)
 
     runner._tick_interval = 0.5
     runner._last_tick_at = utcnow() - timedelta(seconds=590)
@@ -255,7 +250,7 @@ def test_health_banner_bound_floors_and_scales(client):
     """Same pair of terms for the banner bound (max(120, 3x interval)):
     60 s stale on a fast poller is healthy, 130 s flags; a 60 s poller gets
     a 180 s bound, so 150 s stale is still healthy."""
-    runner = _stopped_runner(client)
+    runner = stop_scheduler(client)
 
     runner._tick_interval = 0.5
     runner._last_tick_at = utcnow() - timedelta(seconds=60)

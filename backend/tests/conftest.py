@@ -684,6 +684,14 @@ def park_scheduler(client, timeout: float = 60.0) -> None:
         time.sleep(0.01)
 
 
+def stop_scheduler(client):
+    """Scheduler HARD-off: the loop task is cancelled and awaited, so nothing
+    picks up stories or re-stamps the heartbeat afterwards. Returns the runner."""
+    runner = client.app.state.story_runner
+    client.portal.call(runner.stop)
+    return runner
+
+
 def parse_sse(text: str) -> list[tuple[str, dict]]:
     events: list[tuple[str, dict]] = []
     for block in text.strip().split("\n\n"):
@@ -850,6 +858,10 @@ def stub_proof(monkeypatch):
     monkeypatch.setattr(
         finish, "fetched_head", lambda db, story: story.pushed_sha or "stub"
     )
+    monkeypatch.setattr(
+        finish, "head_context", lambda db, story: story.pushed_sha or "stub"
+    )
+    monkeypatch.setattr(finish, "fetch_head", lambda ctx: ctx)
     monkeypatch.setattr(workspaces, "merge_blocker", lambda root, story_id: None)
 
 

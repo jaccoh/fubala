@@ -109,7 +109,7 @@ def test_api_token_without_human_token_keeps_its_rights(app, tmp_path):
         assert c.post("/api/v1/auth/token", headers=API).status_code == 200
 
 
-def test_forged_headers_do_not_change_the_role(app, monkeypatch):
+def test_forged_headers_do_not_change_the_role(app):
     with TestClient(app) as c:
         set_api_token(app.state.engine, API_TOKEN)
         _bootstrap(c)  # the API token is an agent from here on

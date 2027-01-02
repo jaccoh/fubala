@@ -40,3 +40,22 @@ describe("OutcomeSection reused verify", () => {
     expect(render({ passed: true })).not.toContain("reused");
   });
 });
+
+describe("OutcomeSection same model", () => {
+  const message = "Same model: this review ran on a/m, the model that also wrote the code.";
+  const html = (ai_review: string) =>
+    renderToStaticMarkup(
+      createElement(OutcomeSection, { live: { ai_review } as Story, detail: null, verify: null }),
+    );
+
+  it("shows the line in amber and keeps it out of the teaser", () => {
+    const out = html(`${message}\n\nLooks right.`);
+    expect(out).toContain(`text-amber-400">${message}</p>`);
+    expect(out.split(message)).toHaveLength(2);
+    expect(out).toContain(">Looks right.</p>");
+  });
+
+  it("shows no line without the message", () => {
+    expect(html("Looks right.")).not.toContain("Same model");
+  });
+});

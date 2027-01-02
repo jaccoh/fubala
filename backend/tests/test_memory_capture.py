@@ -20,7 +20,7 @@ from test_story_gates import (
     gate_client,
 )
 
-from app import memory_capture
+from app import memory, memory_capture, memory_contradictions
 from app.main import create_app
 from app.memory_models import memory_captures, memory_facts, memory_log, memory_runs
 from app.models import DiscardRecord, Epic, Project, Story, StoryEvent, utcnow
@@ -583,6 +583,38 @@ def test_the_start_step_accepts_untouched_landing_candidates(client, monkeypatch
     assert accepted[0]["before"]["state"] == "candidate"
     _start_step(client)
     assert len(_rows(client, memory_log)) == len(log)
+
+
+@pytest.mark.parametrize("side", ["reporting", "non-reporting"])
+def test_the_start_step_leaves_a_contradicted_landing_a_candidate(client, monkeypatch, side):
+    _done(client)
+    for _ in range(2):
+        _event(client, "land_reconciled", {"to": "done"})
+    _sweep(client)
+    landing, uninvolved = (f["id"] for f in _facts(client))
+    ordinary = {
+        "scope": "general",
+        "project_id": None,
+        "epic_id": None,
+        "kind": "fact",
+        "doc": {"text": "exports are off", "why": None, "source": {"type": "chat"}},
+    }
+    with client.app.state.engine.begin() as conn:
+        conn.execute(update(memory_facts).values(state="candidate"))
+        assert memory.capture(conn, "ordinary", "test", fact=ordinary)
+        other = conn.scalar(
+            select(memory_captures.c.fact_id).where(memory_captures.c.event_key == "ordinary")
+        )
+        pair = [memory.lock_fact(conn, i) for i in (landing, other)]
+        if side == "non-reporting":
+            pair.reverse()
+        assert memory_contradictions.report(conn, *pair, "Kim", "agent")
+    monkeypatch.setattr(memory_capture, "LANDING_PAGE", 1)
+    _start_step(client)
+    states = {f["id"]: f["state"] for f in _rows(client, memory_facts)}
+    assert (states[landing], states[uninvolved]) == ("candidate", "current")
+    accepted = [r["fact_id"] for r in _rows(client, memory_log) if r["action"] == "accept"]
+    assert accepted == [uninvolved]
 
 
 def test_health_answers_while_the_start_step_is_blocked(monkeypatch):

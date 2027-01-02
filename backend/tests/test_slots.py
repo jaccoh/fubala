@@ -1059,9 +1059,10 @@ def test_headless_suite_runs_outside_the_model_slot_and_resumes_the_session(
     assert len([c for c in calls if c.strip()]) == 1
     resumed = calls[0].splitlines()
     assert resumed[resumed.index("--resume") + 1] == "sess-fake-1"
-    assert "=== TEST RESULT ===" in calls[0]
-    assert "Exit code: 0" in calls[0]
-    assert "1 passed" in calls[0]
+    prompt = (tmp_path / "capture.txt.prompt").read_text()
+    assert "=== TEST RESULT ===" in prompt
+    assert "Exit code: 0" in prompt
+    assert "1 passed" in prompt
     assert status_of(runner, a) != StoryStatus.EXECUTING
 
 
@@ -1949,3 +1950,35 @@ def test_the_model_pool_still_grants_every_aged_normal_waiter_first(tmp_path):
     waiters = [_urgent("u0", LIMIT - 1), _urgent("u1")]
     waiters += [_normal(f"n{i}") for i in range(5)]
     assert _grant_order(pool, waiters, 7) == ["n0", "n1", "n2", "n3", "n4", "u0", "u1"]
+
+
+def test_turn_order_ranks_urgent_aged_capped_and_parked_waiters():
+    async def scenario() -> None:
+        sig, clock, granted = Signal(), PoolClock(), []
+        pool = SlotPool("test", 2, sig.poke, clock=clock, aged_normal_every=4)
+        await pool.acquire("parked")
+        pool.park("parked")
+        await pool.acquire("p1", project_id="p")
+        await pool.acquire("holder")
+        tasks = [
+            await _queue(pool, sig, "capped-new", granted, project_id="p", max_slots=1),
+            await _queue(pool, sig, "normal", granted),
+            await _queue(pool, sig, "urgent", granted, urgent=True),
+            await _queue(pool, sig, "aged", granted, waited_s=runner_mod.SLOT_WAIT_LIMIT_S),
+            await _queue(
+                pool, sig, "capped-old", granted, project_id="p", max_slots=1, waited_s=5
+            ),
+        ]
+
+        def state():
+            records = [(w.story_id, w.parked, w.overtaken) for w in pool._waiters]
+            return records, pool.holders(), pool._urgent_run
+
+        before = state()
+        assert pool.turn_order() == ["urgent", "aged", "normal", "capped-old", "capped-new"]
+        assert state() == before and granted == []
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    asyncio.run(scenario())

@@ -75,8 +75,10 @@ COPY backend/tests ./tests
 # runtime stage takes nothing but /tests-passed from this stage.
 COPY .gitea /app/.gitea
 # Worker-image parity test (test_worker_image_parity.py) reads both Dockerfiles.
+# All of docker/: tests also run entrypoint.sh and read worker-smoke.sh, and a
+# new file there cannot be forgotten (test_dockerfile_test_stage_files.py).
 COPY Dockerfile /app/Dockerfile
-COPY docker/worker.Dockerfile /app/docker/worker.Dockerfile
+COPY docker /app/docker
 # Every test passes on Linux now: the /proc stranger-guard tests (6ae30a41)
 # and the take-in-main no-op gate (533c90b6) are green in the image build.
 RUN if [ "${SKIP_TESTS}" = "1" ]; then \

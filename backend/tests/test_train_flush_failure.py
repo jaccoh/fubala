@@ -277,3 +277,26 @@ def test_absent_base_fails_the_batch(flush_world):
 
     check(failed)
     assert forge.pulls == []
+
+
+def test_failed_batch_is_never_committed_red_with_members(flush_world, monkeypatch):
+    from app.forge_errors import PullRequestError
+
+    flush, _check, _root, _bare, _sid, bid, forge = flush_world
+
+    def boom(**kw):
+        raise PullRequestError("HTTP 500 creating the pull request")
+
+    monkeypatch.setattr(forge, "create_pull", boom)
+    real_publish = train._publish_story
+    seen: list = []
+
+    def publish(db, story):
+        real_publish(db, story)  # commits: what another session reads now
+        with session_scope(db.get_bind()) as other:
+            batch = other.get(TrainBatch, bid)
+            seen.append((batch.state, json.loads(batch.story_ids)))
+
+    monkeypatch.setattr(train, "_publish_story", publish)
+    flush()
+    assert seen == [(TrainBatchState.RED, [])]

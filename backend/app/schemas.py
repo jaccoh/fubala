@@ -241,7 +241,10 @@ class StoryCreate(BaseModel):
     )
     priority: str = Field(
         default=StoryPriority.NORMAL,
-        description='"normal" (default) or "urgent" (queued ahead of all normal stories)',
+        description='"normal" (default) or "urgent". '
+        "Queued stories are picked up in this order: in flight at a restart, past the start "
+        "wait limit (startable for SLOT_WAIT_LIMIT_S, one hour, without starting), other "
+        "urgent, other normal; within the first two groups urgent goes first.",
     )
     change_type: str = Field(
         default=StoryChangeType.NORMAL,

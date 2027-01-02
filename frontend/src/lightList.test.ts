@@ -153,7 +153,11 @@ describe("story panel on light rows", () => {
     snapshot();
     return renderToStaticMarkup(createElement(StoryDetail));
   };
-  const approve = (html: string) => html.match(/<button[^>]*>✓ Approve[^<]*<\/button>/)?.[0] ?? "";
+  const approve = (html: string) => {
+    const button = html.match(/<button[^>]*>✓ Approve[^<]*<\/button>/)?.[0];
+    if (!button) throw new Error("no Approve button in the story panel");
+    return button;
+  };
 
   it("disables Approve and shows a loading line until the detail is there", () => {
     useStore.setState({ openStoryId: "r" });

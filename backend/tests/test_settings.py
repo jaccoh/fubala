@@ -98,13 +98,21 @@ def test_auto_approve_skips_human_gate(tmp_path, monkeypatch, kind):
             assert final["approved_by"] == "auto (ai-approved)"
 
 
-PHASE_KEYS = ("spec_model", "review_model", "spec_effort", "code_effort", "review_effort")
+PHASE_KEYS = (
+    "spec_model",
+    "review_model",
+    "review_model_alternative",
+    "spec_effort",
+    "code_effort",
+    "review_effort",
+)
 
 
 def test_phase_defaults_are_the_agreed_ones():
     assert {k: PRODUCT_DEFAULTS[k] for k in PHASE_KEYS} == {
         "spec_model": "claude-max/claude-opus-5-6",
         "review_model": "",
+        "review_model_alternative": "",
         "spec_effort": "high",
         "code_effort": "medium",
         "review_effort": "medium",
@@ -171,7 +179,7 @@ def test_unknown_effort_levels_are_rejected(client, key, bad):
     assert client.get("/api/v1/settings").json()[key] != bad
 
 
-@pytest.mark.parametrize("key", ["spec_model", "review_model"])
+@pytest.mark.parametrize("key", ["spec_model", "review_model", "review_model_alternative"])
 def test_unknown_phase_model_is_rejected_naming_the_setting(client, key):
     res = client.patch("/api/v1/settings", json={key: "nope/not-a-model"})
     assert res.status_code == 400

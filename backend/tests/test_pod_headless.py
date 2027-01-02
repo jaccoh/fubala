@@ -68,6 +68,7 @@ def kind_of(argv: list[str]) -> str:
             pods.TRANSCRIPT_SCRIPT: "transcript",
             pods.KILL_SCRIPT: "kill",
             pods.REAP_SCRIPT: "reap",
+            pods._SPILL_SCRIPT: "spill",
         }.get(argv[2], "run")
     return argv[0]
 
@@ -103,6 +104,11 @@ class LocalPodKube(FakeKube):
         if kind in ("kill", "reap"):  # never signal host processes
             return 0, "", ""
         real = [a.replace("/work", str(self.root)) for a in argv]
+        if kind == "headless":
+            # a spilled prompt's path is part of the CLI argv inside the frame
+            env, child = parse_frame(stdin_bytes)
+            child = [a.replace("/work/.exec", f"{self.root}/.exec") for a in child]
+            stdin_bytes = pods.headless_frame(int(stdin_bytes.split()[0]), env, child)
         try:
             res = subprocess.run(
                 real, input=stdin_bytes or b"", capture_output=True,
@@ -198,7 +204,9 @@ def test_cli_exec_carries_neither_token_nor_prompt_and_work_comes_back(tmp_path,
     assert argv == ["sh", "-c", pods.HEADLESS_SCRIPT, "_", pods.REPO_DIR, argv[5]]
     for a, _s in kube.execs:
         assert SECRET_KEY not in " ".join(a) and "implement the feature" not in " ".join(a)
-    assert SECRET_KEY.encode() in stdin and b"implement the feature" in stdin
+    assert SECRET_KEY.encode() in stdin and b"implement the feature" not in stdin
+    spilled = [s for a, s in kube.execs if kind_of(a) == "spill"]
+    assert len(spilled) == 1 and b"implement the feature" in spilled[0]
     assert SECRET_KEY not in repr(kube.created)
     assert SECRET_KEY not in caplog.text
     assert not any(SECRET_KEY in line for line in lines)
@@ -236,7 +244,8 @@ def test_frame_survives_awkward_values(tmp_path):
         prompt, make_config(), None, workspace=wt, project_root=root, commit_message="m"
     )
     assert outcome.outcome == "ok", outcome.reason
-    assert capture.read_text() == "\n".join(hx.child_argv(prompt, make_config())[1:])
+    assert capture.read_text() == "\n".join(hx.child_argv(make_config())[1:])
+    assert Path(f"{capture}.prompt").read_bytes() == prompt.encode()
 
 
 @needs_setsid
@@ -1555,25 +1564,13 @@ def test_a_late_frame_still_gives_the_cli_the_whole_prompt(tmp_path):
     assert capture.read_text() == f"-p\n{prompt}"
 
 
-class RemappedFrameKube(LocalPodKube):
-    """Also remaps `/work` inside the headless frame: a spilled prompt's path
-    is part of the CLI argv there."""
-
-    def exec(self, name, argv, stdin_bytes, on_output, timeout):
-        if kind_of(argv) == "headless":
-            env, child = parse_frame(stdin_bytes)
-            child = [a.replace("/work/.exec", f"{self.root}/.exec") for a in child]
-            stdin_bytes = pods.headless_frame(60, env, child)
-        return super().exec(name, argv, stdin_bytes, on_output, timeout)
-
-
 @needs_setsid
 def test_a_spilled_prompt_file_is_gone_after_the_run(tmp_path):
     bindir = tmp_path / "bin"
     bindir.mkdir()
     (bindir / "claude").write_text("#!/bin/sh\nwc -c\n")
     (bindir / "claude").chmod(0o755)
-    kube = RemappedFrameKube(tmp_path / "pod", bindir)
+    kube = LocalPodKube(tmp_path / "pod", bindir)
     _root, wt = story_worktree(tmp_path)
     prompt = "x" * (pods.SPILL_BYTES + 1)
 
@@ -1585,6 +1582,36 @@ def test_a_spilled_prompt_file_is_gone_after_the_run(tmp_path):
     assert not list((tmp_path / "pod").rglob("*.prompt"))
     for tree in (wt, tmp_path / "pod" / "repo"):
         assert git(tree, "status", "--porcelain") == ""
+
+
+@needs_setsid
+def test_a_code_round_prompt_of_300_kb_goes_through_a_file(tmp_path):
+    capture = tmp_path / "capture.txt"
+    bindir = install_fake_claude(tmp_path, "runtests", env={"FAKE_CLAUDE_CAPTURE": str(capture)})
+    kube = LocalPodKube(tmp_path / "pod", bindir)
+    root, wt = story_worktree(tmp_path)
+    ex = make_executor(kube)
+    first = run(ex, root, wt, make_config())
+    assert first.outcome == "run_tests", first.reason
+    prompt = "PROMPT-MARKER \u00e9\u4e2d\n" * 16_000
+    assert len(prompt.encode()) >= 300_000
+    second = ex.run_headless(
+        prompt,
+        make_config(),
+        None,
+        workspace=wt,
+        project_root=root,
+        commit_message="m",
+        resume=(first.session_id, first.config_dir),
+    )
+    assert second.outcome == "ok", second.reason
+    assert Path(f"{capture}.prompt").read_bytes() == prompt.encode()
+    frames = [parse_frame(s)[1] for a, s in kube.execs if kind_of(a) == "headless"]
+    assert len(frames) == 2
+    assert not any("PROMPT-MARKER" in e or "=== CODE REQUEST" in e for f in frames for e in f)
+    cli = frames[1][frames[1].index(hx.CLAUDE_BIN) :]
+    assert cli == hx.child_argv(make_config(), first.session_id)
+    assert not list((tmp_path / "pod").rglob("*.prompt"))
 
 
 # ---- giving a pod back during a long test-slot wait ----------------------------------

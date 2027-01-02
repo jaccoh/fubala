@@ -136,11 +136,11 @@ def test_non_text_file_ref_is_refused(world):
 
 def test_cli_argv_carries_add_dir(tmp_path):
     argv = headless.child_argv(
-        "p", headless.HeadlessConfig(base_url=None, api_key="k", model="m", add_dirs=("/r",))
+        headless.HeadlessConfig(base_url=None, api_key="k", model="m", add_dirs=("/r",))
     )
     assert argv[argv.index("--add-dir") + 1] == "/r"
     assert "--add-dir" not in headless.child_argv(
-        "p", headless.HeadlessConfig(base_url=None, api_key="k", model="m")
+        headless.HeadlessConfig(base_url=None, api_key="k", model="m")
     )
     from app.registry import ProviderRegistry
 

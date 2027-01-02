@@ -89,6 +89,23 @@ def test_security_run_keeps_changed_lines_at_or_above_the_threshold(
     assert [f[2].removeprefix("python.lang.") for f in run.findings] == semgrep
 
 
+def test_security_run_redacts_a_password_quoted_in_a_finding():
+    value = "v" * 24
+    output = json.dumps(
+        {"results": [
+            {"filename": "./mod.py", "line_number": 2, "test_id": "B105",
+             "issue_severity": "LOW", "issue_text": f"Possible hardcoded password: '{value}'"},
+        ]},
+        indent=2,
+    )  # fmt: skip
+    run = review_evidence.security_run("bandit", 1, output, CHANGED, "low")
+    assert run.status == "ok"
+    assert [f[:3] for f in run.findings] == [("mod.py", 2, "B105/low")]
+    section = review_evidence.render_section(review_evidence.Ledger(security=[run]))
+    assert value not in run.findings[0][3]
+    assert value not in section
+
+
 @pytest.mark.parametrize(
     ("tool", "rc", "output", "status"),
     [

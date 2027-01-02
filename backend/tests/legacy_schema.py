@@ -27,7 +27,13 @@ def execute(sql, params=None):
         eng.dispose()
 
 
+def forget_migrations():
+    """Drop the step record, so the next start migrates an aged database again."""
+    execute("DROP TABLE IF EXISTS schema_migrations")
+
+
 def drop_columns(table, cols):
+    forget_migrations()
     eng = engine()
     try:
         with eng.begin() as conn:

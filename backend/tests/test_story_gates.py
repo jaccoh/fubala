@@ -127,6 +127,8 @@ def gate_client(tmp_path, monkeypatch, db_name, *, gateway=None):
                 "project_root": repo,
                 "write_tools_enabled": True,
                 "default_model": "echo/dev",
+                # the auto code gate lands no code story without one
+                "verify_command": "true",
             },
         )
         yield client, repo
@@ -493,6 +495,7 @@ def test_auto_code_gate_push_pr_lands_without_a_human(tmp_path, monkeypatch, leg
                     "project_root": repo,
                     "write_tools_enabled": True,
                     "default_model": "echo/dev",
+                    "verify_command": "true",
                 },
             )
             project = make_project(
@@ -666,6 +669,74 @@ def test_reject_at_spec_blocks_auto_code_gate_later(tmp_path, monkeypatch):
         assert_held(client, sid, "code", "no_human_rejection")
 
 
+# ---- no verify command ----------------------------------------------------
+
+NO_COMMAND = "no verify command: a human must decide"
+
+
+def test_auto_code_gate_without_a_verify_command_parks(tmp_path, monkeypatch, legacy_review):
+    with gate_client(tmp_path, monkeypatch, "no-verify.db") as (client, repo):
+        client.patch("/api/v1/settings", json={"verify_command": ""})
+        project = make_project(
+            client, repo, default_gate_spec="auto", default_gate_code="auto"
+        )
+        story = client.post(
+            "/api/v1/stories",
+            json={"title": "g", "execution": "headless", "project_id": project["id"]},
+        ).json()
+        client.post(f"/api/v1/stories/{story['id']}/queue")
+        payload = assert_held(client, story["id"], "code", "verify_green")
+        assert failed_checks(payload) == ["verify_green"]
+        assert payload["checks"][0]["detail"] == NO_COMMAND
+        assert NO_COMMAND in held_notes(detail(client, story["id"]))[-1]
+
+
+@pytest.mark.usefixtures("stub_proof")
+def test_info_story_without_a_verify_command_reaches_done(
+    tmp_path, monkeypatch, legacy_review
+):
+    """The auto spec gate sends an info story through the code stage, so the
+    code gate has to be auto as well for it to finish without a human."""
+    with gate_client(tmp_path, monkeypatch, "no-verify-info.db") as (client, repo):
+        client.patch("/api/v1/settings", json={"verify_command": ""})
+        project = make_project(
+            client, repo, default_gate_spec="auto", default_gate_code="auto"
+        )
+        story = client.post(
+            "/api/v1/stories",
+            json={"title": "g", "kind": "info", "project_id": project["id"]},
+        ).json()
+        client.post(f"/api/v1/stories/{story['id']}/queue")
+        final = wait_for_status(client, story["id"], ("done", "human_review", "failed"))
+        assert final["status"] == "done", final.get("error")
+
+
+def test_same_model_message_shows_in_both_get_story_views(
+    tmp_path, monkeypatch, legacy_review
+):
+    from test_mcp_http import call
+
+    from app.settings_store import set_api_token
+
+    with gate_client(tmp_path, monkeypatch, "same-model.db") as (client, repo):
+        project = make_project(client, repo, default_gate_spec="auto")
+        story = client.post(
+            "/api/v1/stories",
+            json={"title": "g", "execution": "headless", "project_id": project["id"]},
+        ).json()
+        sid = story["id"]
+        client.post(f"/api/v1/stories/{sid}/queue")
+        final = wait_for_status(client, sid, ("human_review", "done", "failed"))
+        message = "Same model: this review ran on echo/dev, the model that also wrote the code."
+        assert final["ai_review"].startswith(message), final.get("error")
+        set_api_token(client.app.state.engine, "fubal_legacy")
+        for view in ("compact", "full"):
+            out = call(
+                client, "get_story", {"story_id": sid, "view": view}, bearer="fubal_legacy"
+            )
+            assert message in out, view
+
+
 # ---- evaluator units ------------------------------------------------------
 
 
@@ -734,6 +805,8 @@ def test_evaluate_code_gate_checks():
         frozen_globs="**/pinned.py",
         auto_max_diff_lines=400,
         scope_verdict="in_scope",
+        story_kind="code",
+        verify_command="true",
     )
     assert all(c.passed for c in green), [(c.name, c.detail) for c in green]
     assert [c.name for c in green] == [
@@ -745,18 +818,25 @@ def test_evaluate_code_gate_checks():
         "scope_in_scope",
         "no_human_rejection",
     ]
-    # an unconfigured verify passes by design
-    unconfigured = evaluate_code_gate(
-        ai_verdict="approved",
-        verify=None,
-        diff_text=diff,
-        human_rejected=False,
-        protected_globs=None,
-        frozen_globs=None,
-        auto_max_diff_lines=400,
-        scope_verdict="in_scope",
-    )
-    assert unconfigured[0].passed is True
+    # a code story without a command never passes, even on an older green run;
+    # info and prep stories do
+    for verify in (None, {"passed": True, "attempts": 1}):
+        for kind, passed in (("code", False), ("info", True), ("prep", True)):
+            check = evaluate_code_gate(
+                ai_verdict="approved",
+                verify=verify,
+                diff_text=diff,
+                human_rejected=False,
+                protected_globs=None,
+                frozen_globs=None,
+                auto_max_diff_lines=400,
+                scope_verdict="in_scope",
+                story_kind=kind,
+                verify_command="",
+            )[0]
+            assert check.passed is passed, (kind, verify)
+            if not passed:
+                assert check.detail == NO_COMMAND
     # so does an inapplicable one (info/prep stories)
     inapplicable = evaluate_code_gate(
         ai_verdict="approved",
@@ -767,6 +847,8 @@ def test_evaluate_code_gate_checks():
         frozen_globs=None,
         auto_max_diff_lines=400,
         scope_verdict="in_scope",
+        story_kind="info",
+        verify_command="",
     )
     assert inapplicable[0].passed is True
     # every check can fail at once
@@ -779,7 +861,10 @@ def test_evaluate_code_gate_checks():
         frozen_globs="*.py",
         auto_max_diff_lines=1,
         scope_verdict="out_of_scope",
+        story_kind="code",
+        verify_command="true",
     )
+    assert "verify failed after 2" in red[0].detail
     assert [c.name for c in red if not c.passed] == [
         "verify_green",
         "ai_code_review_approved",

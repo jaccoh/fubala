@@ -378,3 +378,15 @@ def test_project_list_reads_no_heavy_story_column(client):
     assert {p["id"]: p["story_count"] for p in res.json()} == {"one": 1, "three": 3}
     assert any("stories." in s for s in statements)
     assert [s for s in statements if heavy.search(s)] == []
+
+
+def test_project_says_whether_a_verify_command_is_set(client, tmp_path):
+    client.patch("/api/v1/settings", json={"verify_command": ""})
+    project = client.post("/api/v1/projects", json={"name": "v", "root": str(tmp_path)}).json()
+    assert project["verify_command_set"] is False
+    url = f"/api/v1/projects/{project['id']}"
+    assert client.patch(url, json={"verify_command": "true"}).json()["verify_command_set"] is True
+    assert client.patch(url, json={"verify_command": ""}).json()["verify_command_set"] is False
+    client.patch("/api/v1/settings", json={"verify_command": "true"})
+    listed = client.get("/api/v1/projects").json()
+    assert [p["verify_command_set"] for p in listed if p["id"] == project["id"]] == [True]

@@ -56,6 +56,19 @@ DENIED_FILE_PATTERNS = (
     "*.db",
 )
 
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def strip_ansi(text: str) -> str:
+    return _ANSI.sub("", text)
+
+
+def redact_output(text: str) -> str:
+    """`redact_secrets` for command output: colour codes go first, because one
+    directly before a label hides it from the patterns."""
+    return redact_secrets(strip_ansi(text))
+
+
 def redact_secrets(text: str) -> str:
     for pattern, replacement in SECRET_PATTERNS:
         text = pattern.sub(replacement, text)

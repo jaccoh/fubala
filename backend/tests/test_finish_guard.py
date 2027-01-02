@@ -9,13 +9,22 @@ import pytest
 from fastapi import HTTPException
 from finish_guard_helpers import approve, commit_file, get, git, seed
 from sqlalchemy import create_engine, event, text
-from sqlmodel import Session, SQLModel
+from sqlmodel import Session, SQLModel, select
 
-from app import finish, forge_errors, runner, secretbox, train, workspaces
+from app import (
+    finish,
+    forge_errors,
+    gate_decisions,
+    runner,
+    secretbox,
+    train,
+    workspaces,
+)
 from app.db import session_scope
 from app.main import _add_missing_columns
 from app.models import (
     Epic,
+    EpicEvent,
     Project,
     ProjectDelivery,
     Repo,
@@ -734,6 +743,48 @@ def test_close_no_code_runs_git_without_a_session(quiet, guard_client, guard_wor
     assert response.status_code == 200, response.text
     assert {name for name, _ in calls} == {"fetch_branch", "current_branch"}
     assert not any(holding for _, holding in calls), calls
+
+
+def test_close_promote_story_runs_git_without_a_session(
+    quiet, guard_client, guard_world, monkeypatch
+):
+    root, _ = guard_world
+    sid = seed(guard_client, root, work=False)
+    git(root, "branch", "proto/x")
+    engine = guard_client.app.state.engine
+    with session_scope(engine) as db:
+        epic = Epic(title="e", target_branch="proto/x")
+        db.add(epic)
+        db.flush()
+        db.get(Story, sid).promote_of_epic = epic_id = epic.id
+    opened: dict[Session, int] = {}  # open session -> the thread that made it
+    calls: list[bool] = []
+
+    class Tracked(Session):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            opened[self] = threading.get_ident()
+
+        def close(self):
+            super().close()
+            opened.pop(self, None)
+
+    real = workspaces._git
+
+    def spy(*args, **kwargs):
+        calls.append(threading.get_ident() in list(opened.values()))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr("app.db.Session", Tracked)
+    monkeypatch.setattr(workspaces, "_git", spy)
+    response = close(guard_client, sid, reason="r")
+    assert response.status_code == 200, response.text
+    assert calls and not any(calls)
+    assert git(root, "for-each-ref", "refs/heads/proto/x") == ""
+    with Session(engine) as db:
+        assert db.get(Epic, epic_id).status == "done"
+        events = db.exec(select(EpicEvent).where(EpicEvent.epic_id == epic_id)).all()
+    assert [e.kind for e in events].count("promote_branch_deleted") == 1
 
 
 @pytest.mark.parametrize(
@@ -1482,6 +1533,218 @@ def test_check_approval_cannot_check_on_a_git_error(pr, guard_world, monkeypatch
     assert hits
 
 
+@pytest.mark.parametrize("call", ["sha", "pr"])
+def test_on_target_is_unknown_on_a_failed_read(pr, guard_world, monkeypatch, call):
+    db, story, _ = pr
+    root, _ = guard_world
+    land(root, "fubala/s1")
+    hits = break_read(monkeypatch, story.approved_sha)
+    if call == "sha":
+        proof = finish.prove_sha(db, story)
+    else:
+        proof = finish.prove_pr(db, story, None, None)
+    assert proof.ok is None, proof
+    assert hits
+
+
+def test_old_tips_are_unknown_on_a_failed_read(pr, guard_world, monkeypatch):
+    db, story, _ = pr
+    root, _ = guard_world
+    commit_file(root, "a2.txt")
+    publish(root)
+    git(root, "checkout", "-q", "fubala/s1")
+    git(root, "merge", "-q", "--no-ff", "main", "-m", "take in A")
+    git(root, "checkout", "-q", "main")
+    tip = commit_file(root, "b2.txt")
+    publish(root)
+    finish.record_approval(db, story, story.approved_sha, "t")  # notes the tip
+    git(root, "checkout", "-q", "fubala/s1")
+    git(root, "merge", "-q", "--no-ff", "main", "-m", "take in B")
+    head = git(root, "rev-parse", "HEAD")
+    git(root, "push", "-q", "origin", "fubala/s1", "fubala/s1:main")
+    hits = break_read(monkeypatch, tip)
+    proof = finish.prove_pr(db, story, head, head)
+    assert proof.ok is None, proof
+    assert hits
+
+
+def test_landed_head_is_unknown_on_a_failed_read(pr, guard_world, monkeypatch):
+    db, story, _ = pr
+    root, _ = guard_world
+    extra = extra_commit(root)
+    merge = squash(root, "fubala/s1")
+    hits = break_read(monkeypatch, extra)
+    proof = finish.prove_pr(db, story, merge, extra)
+    assert proof.ok is None, proof
+    assert hits
+
+
+def test_pr_merge_commit_is_unknown_on_a_failed_read(pr, guard_world, monkeypatch):
+    db, story, _ = pr
+    root, _ = guard_world
+    merge = land(root, "fubala/s1")
+    real, broken = finish._fetch, []
+
+    def fetch(ctx, branch=None):
+        result = real(ctx, branch)
+        if branch == "fubala/s1":  # `_on_target` has read the merge sha by now
+            broken.append(break_read(monkeypatch, merge))
+        return result
+
+    monkeypatch.setattr(finish, "_fetch", fetch)
+    proof = finish.prove_pr(db, story, merge, None)
+    assert proof.ok is None, proof
+    assert broken and broken[0]
+
+
+def test_prove_member_is_unknown_on_a_failed_merge_read(pr, guard_world, monkeypatch):
+    db, story, _ = pr
+    root, _ = guard_world
+    head, merge = train_landing(root)
+    hits = break_read(monkeypatch, merge)
+    proof = finish.prove_member(db, story, story.base_ref, merge, head)
+    assert proof.ok is None, proof
+    assert hits
+
+
+def test_prove_member_is_unknown_on_a_failed_batch_head_read(
+    pr, guard_world, monkeypatch
+):
+    db, story, _ = pr
+    root, _ = guard_world
+    merge = squash(root, "fubala/s1")
+    hits = break_read(monkeypatch, story.pushed_sha)
+    proof = finish.prove_member(db, story, story.base_ref, merge, story.pushed_sha)
+    assert proof.ok is None, proof
+    assert hits
+
+
+def test_confirm_is_unknown_on_a_failed_tip_read(pr, guard_world, monkeypatch):
+    db, story, _ = pr
+    root, _ = guard_world
+    extra_commit(root)
+    merge = squash(root, "fubala/s1")
+    hits = break_read(monkeypatch, TRACKING_HEAD)
+    proof = prove_named(db, story, merge)
+    assert proof.ok is None, proof
+    assert hits
+
+
+def test_check_approval_cannot_check_on_a_failed_local_read(pr, monkeypatch):
+    db, story, _ = pr
+    hits = break_read(monkeypatch, "refs/heads/main")
+    with pytest.raises(workspaces.RemoteError) as refused:
+        finish.check_approval(db, story, story.approved_sha)
+    assert type(refused.value) is workspaces.RemoteError
+    assert hits
+
+
+def test_fetched_head_cannot_tell_on_a_failed_read(pr, monkeypatch):
+    db, story, _ = pr
+    hits = break_read(monkeypatch, TRACKING_HEAD)
+    with pytest.raises(workspaces.RemoteError) as refused:
+        finish.fetched_head(db, story)
+    assert type(refused.value) is workspaces.RemoteError
+    assert hits
+
+
+def test_check_commits_is_unknown_on_a_failed_approved_read(
+    pr, guard_world, monkeypatch
+):
+    db, story, _ = pr
+    root, _ = guard_world
+    extra = extra_commit(root)
+    hits = break_read(monkeypatch, story.approved_sha)
+    ok, cause = finish.check_commits(db, story, extra)
+    assert ok is None, cause
+    assert "git failed: timed out" in cause[0]
+    assert hits
+
+
+# ---- an absent commit keeps its verdict -------------------------------------
+# a PR's absent merge commit: test_merge_commit_not_on_target_dwells_then_parks
+
+ABSENT = "f" * 40
+
+
+def test_an_absent_approved_commit_is_not_on_the_target(pr):
+    db, story, _ = pr
+    story.approved_sha = ABSENT
+    proof = finish.prove_sha(db, story)
+    assert (proof.ok, proof.why) == (False, "unmerged"), proof
+    proof = finish.prove_pr(db, story, None, None)
+    assert (proof.ok, proof.why) == (False, "missing"), proof
+
+
+def test_an_absent_old_tip_is_skipped(pr, guard_world):
+    db, story, _ = pr
+    root, _ = guard_world
+    commit_file(root, "main2.txt")
+    publish(root)
+    finish.record_approval(db, story, story.approved_sha, "t")  # notes the tip
+    story.land_base_sha = ABSENT
+    git(root, "checkout", "-q", "fubala/s1")
+    git(root, "merge", "-q", "--no-ff", "main", "-m", "take in main")
+    head = git(root, "rev-parse", "HEAD")
+    git(root, "push", "-q", "origin", "fubala/s1", "fubala/s1:main")
+    proof = finish.prove_pr(db, story, head, head)
+    assert proof.ok is True, proof
+
+
+def test_an_absent_pr_head_on_a_squash_is_a_mismatch(pr, guard_world):
+    db, story, _ = pr
+    root, _ = guard_world
+    merge = squash(root, "fubala/s1")
+    proof = finish.prove_pr(db, story, merge, ABSENT)
+    assert (proof.ok, proof.why) == (False, "mismatch"), proof
+
+
+@pytest.mark.parametrize("gone", ["merge", "batch_head"])
+def test_an_absent_commit_leaves_a_member_absent(pr, guard_world, gone):
+    db, story, _ = pr
+    root, _ = guard_world
+    merge = squash(root, "fubala/s1")
+    head = story.pushed_sha
+    if gone == "merge":
+        merge = ABSENT
+    else:
+        head = ABSENT
+    proof = finish.prove_member(db, story, story.base_ref, merge, head)
+    assert (proof.ok, proof.why) == (False, "absent"), proof
+
+
+def test_confirm_with_a_deleted_story_branch_is_a_mismatch(pr, guard_world):
+    db, story, _ = pr
+    root, _ = guard_world
+    extra_commit(root)
+    merge = squash(root, "fubala/s1")
+    git(root, "push", "-q", "origin", "--delete", "fubala/s1")
+    proof = prove_named(db, story, merge)
+    assert (proof.ok, proof.why) == (False, "mismatch"), proof
+
+
+def test_check_approval_without_a_local_target_branch(pr, guard_world):
+    db, story, _ = pr
+    root, _ = guard_world
+    git(root, "checkout", "-q", "fubala/s1")
+    git(root, "branch", "-q", "-D", "main")
+    finish.check_approval(db, story, story.approved_sha)
+
+
+def test_check_commits_with_an_absent_approved_commit(pr):
+    db, story, _ = pr
+    head, story.approved_sha = story.approved_sha, ABSENT
+    assert finish.check_commits(db, story, head) == (False, [head])
+
+
+def test_fetched_head_without_a_tracking_ref_is_empty(pr, guard_world, monkeypatch):
+    db, story, _ = pr
+    root, _ = guard_world
+    monkeypatch.setattr(workspaces, "fetch_target_strict", lambda *a, **k: None)
+    git(root, "update-ref", "-d", TRACKING_HEAD)
+    assert finish.fetched_head(db, story) == ""
+
+
 # ---- a failed git read is never "nothing unmerged" --------------------------
 
 
@@ -1534,7 +1797,22 @@ def test_unlanded_gives_a_reason_on_a_failed_head_read(
         git(root, "update-ref", LOCAL_HEAD, story.base_ref)
     assert "not on origin/main" in unlanded_s1(db, story)
     hits = break_read(monkeypatch, ref)
-    assert "git failed: timed out" in (unlanded_s1(db, story) or "")
+    reason = unlanded_s1(db, story) or ""
+    assert "git failed: timed out" in reason
+    assert ref in reason
+    assert hits
+
+
+def test_close_no_code_names_an_unreadable_ref(quiet, guard_client, guard_world, monkeypatch):
+    root, _ = guard_world
+    sid = seed(guard_client, root, work=False)
+    git(root, "push", "-q", "origin", f"fubala/{sid}")
+    ref = f"refs/heads/fubala/{sid}"
+    hits = break_read(monkeypatch, ref)
+    response = close(guard_client, sid, reason="r")
+    assert response.status_code == 409, response.text
+    assert ref in response.json()["detail"]
+    assert get(guard_client, sid)["status"] == "human_review"
     assert hits
 
 
@@ -1560,3 +1838,235 @@ def test_an_absent_tracking_target_uses_the_local_one(quiet, pr, guard_world):
     assert finish.unmerged_work(db, story) is True
     git(root, "merge", "-q", "--no-ff", "fubala/s1", "-m", "local only")
     assert finish.unmerged_work(db, story) is False
+
+
+# ---- a failed `remote get-url` is not "no origin" -----------------------------
+
+
+def break_get_url(monkeypatch, failures: int = 10**6) -> list[int]:
+    """The next `failures` `remote get-url origin` calls fail; returns the hits."""
+    real, hits = workspaces._git, []
+
+    def fake(root, *args, **kwargs):
+        if args == ("remote", "get-url", "origin") and len(hits) < failures:
+            hits.append(1)
+            raise workspaces.WorkspaceError("git failed: timed out")
+        return real(root, *args, **kwargs)
+
+    monkeypatch.setattr(workspaces, "_git", fake)
+    return hits
+
+
+def test_unlanded_gives_a_reason_when_origin_cannot_be_read(
+    quiet, pr, guard_world, monkeypatch
+):
+    root, _ = guard_world
+    db, story, _ = pr
+    story.pushed_sha = None
+    git(root, "merge", "-q", "--no-ff", "fubala/s1", "-m", "local only")
+    assert "not on origin/main" in unlanded_s1(db, story)
+    hits = break_get_url(monkeypatch)
+    assert "git failed: timed out" in (unlanded_s1(db, story) or "")
+    assert hits
+
+
+def test_approve_is_refused_when_origin_cannot_be_read(guard_client, guard_world, monkeypatch):
+    root, _ = guard_world
+    sid = seed(guard_client, root)
+    head = git(root, "rev-parse", "HEAD")
+    hits = break_get_url(monkeypatch)
+    response = approve(guard_client, sid)
+    assert hits
+    assert response.status_code == 409, response.text
+    assert "merge failed: git failed: timed out" in response.text
+    assert "no origin remote" not in response.text
+    assert get(guard_client, sid)["status"] == "human_review"
+    assert git(root, "rev-parse", "HEAD") == head
+
+
+def test_fetch_branch_is_unknown_when_origin_cannot_be_read(guard_world, monkeypatch):
+    hits = break_get_url(monkeypatch)
+    assert workspaces.fetch_branch(str(guard_world[0]), "main") is None
+    assert hits
+
+
+def test_has_origin_answers_only_what_git_said(guard_world, tmp_path):
+    root = str(guard_world[0])
+    assert workspaces.has_origin(root) is True
+    git(root, "remote", "remove", "origin")
+    assert workspaces.has_origin(root) is False
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    with pytest.raises(workspaces.WorkspaceError):
+        workspaces.has_origin(str(plain))
+
+
+# ---- approve fetches the head without a session ------------------------------
+
+PR_BRANCH = "fubala/s1"
+
+
+def at_code_gate(db, story, **fields) -> None:
+    fields = {"status": StoryStatus.HUMAN_REVIEW, "spec": "## Goal\nx\n", **fields}
+    for name, value in fields.items():
+        setattr(story, name, value)
+    db.add(story)
+    db.commit()
+
+
+def on_head_fetch(monkeypatch, action) -> None:
+    """Run `action` inside the strict fetch of the story branch only."""
+    real = workspaces.fetch_target_strict
+
+    def fetch(root, branch, *args, **kwargs):
+        if branch == PR_BRANCH:
+            action()
+        return real(root, branch, *args, **kwargs)
+
+    monkeypatch.setattr(workspaces, "fetch_target_strict", fetch)
+
+
+def assert_not_approved(db, story) -> None:
+    db.refresh(story)
+    assert story.status != StoryStatus.LANDING
+    assert notes(db, story, "approval") == []
+    decisions = db.exec(
+        select(StoryEvent).where(
+            StoryEvent.story_id == story.id, StoryEvent.kind == gate_decisions.KIND
+        )
+    ).all()
+    assert decisions == []
+
+
+def test_approve_fetches_the_head_without_a_session(quiet, pr, guard_client, monkeypatch):
+    db, story, _ = pr
+    at_code_gate(db, story)
+    held: dict[int, int] = {}  # connection record -> the thread that took it
+    entered, release = threading.Event(), threading.Event()
+    holding: list[bool] = []
+    responses = []
+
+    def checkout(conn, record, proxy):
+        held[id(record)] = threading.get_ident()
+
+    def checkin(conn, record):
+        held.pop(id(record), None)
+
+    def block():
+        holding.append(threading.get_ident() in held.values())
+        entered.set()
+        release.wait(30)
+
+    on_head_fetch(monkeypatch, block)
+    engine = guard_client.app.state.engine
+    event.listen(engine, "checkout", checkout)
+    event.listen(engine, "checkin", checkin)
+    thread = threading.Thread(target=lambda: responses.append(approve(guard_client, "s1")))
+    try:
+        thread.start()
+        assert entered.wait(30)
+        assert holding == [False]
+    finally:
+        release.set()
+        thread.join(30)
+        event.remove(engine, "checkout", checkout)
+        event.remove(engine, "checkin", checkin)
+    assert responses[0].status_code == 200, responses[0].text
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "detail"),
+    [
+        ("status", StoryStatus.SUPERSEDED, "only stories in human review"),
+        ("base_ref", "f" * 40, "the story changed during the fetch"),
+        ("pushed_sha", "f" * 40, "the story changed during the fetch"),
+        ("approved_sha", "f" * 40, "the story changed during the fetch"),
+        ("worktree", None, "the story changed during the fetch"),
+    ],
+)
+def test_approve_refuses_a_story_changed_during_the_fetch(
+    quiet, pr, guard_client, guard_world, monkeypatch, field, value, detail
+):
+    db, story, _ = pr
+    root, _ = guard_world
+    at_code_gate(db, story)
+
+    def change():
+        if field == "worktree":
+            workspaces.worktree_path(str(root), "s1").mkdir(parents=True)
+            return
+        with session_scope(guard_client.app.state.engine) as other:
+            setattr(other.get(Story, "s1"), field, value)
+
+    on_head_fetch(monkeypatch, change)
+    response = approve(guard_client, "s1")
+    assert response.status_code == 409 and detail in response.text, response.text
+    assert_not_approved(db, story)
+
+
+def test_approve_lands_the_fetched_tip(quiet, pr, guard_client, guard_world):
+    db, story, _ = pr
+    root, _ = guard_world
+    at_code_gate(db, story, approved_sha=None)
+    response = approve(guard_client, "s1")
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "landing"
+    assert response.json()["approved_sha"] == git(root, "rev-parse", PR_BRANCH)
+
+
+def test_approve_with_the_remote_down_retries(
+    quiet, pr, guard_client, guard_world, monkeypatch
+):
+    monkeypatch.setattr(workspaces, "PUSH_BACKOFF_BASE", 0.0)
+    db, story, _ = pr
+    _, bare = guard_world
+    at_code_gate(db, story)
+    away = bare.with_name("away.git")
+    bare.rename(away)
+    response = approve(guard_client, "s1")
+    assert response.status_code == 409 and "push failed: " in response.text, response.text
+    current = get(guard_client, "s1")
+    assert current["status"] == "human_review"
+    assert current["error"].startswith("land failed: push failed:")
+    away.rename(bare)
+    response = approve(guard_client, "s1")
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "landing"
+
+
+def test_approve_red_verify_answers_before_the_remote(
+    quiet, pr, guard_client, guard_world, monkeypatch
+):
+    monkeypatch.setattr(workspaces, "PUSH_BACKOFF_BASE", 0.0)
+    db, story, _ = pr
+    _, bare = guard_world
+    at_code_gate(db, story, verify_result=json.dumps({"passed": False, "attempts": 1}))
+    bare.rename(bare.with_name("away.git"))
+    response = approve(guard_client, "s1")
+    assert response.status_code == 409, response.text
+    assert "verification failed" in response.text
+    assert get(guard_client, "s1")["error"] is None
+
+
+def test_approve_fetch_with_repo_credentials(
+    quiet, pr, guard_client, guard_world, monkeypatch
+):
+    db, story, _ = pr
+    _, bare = guard_world
+    repo = Repo(name="r", clone_url=str(bare), cred_kind=RepoCredKind.TOKEN,
+                cred_blob=secretbox.encrypt("tok"))
+    db.add(repo)
+    db.flush()
+    db.get(Project, story.project_id).primary_repo_id = repo.id
+    at_code_gate(db, story)
+    real, askpass = workspaces._git, []
+
+    def spy(path, *args, **kwargs):
+        if args[0] == "fetch" and PR_BRANCH in args[-1]:
+            askpass.append("GIT_ASKPASS" in (kwargs.get("env") or {}))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(workspaces, "_git", spy)
+    response = approve(guard_client, "s1")
+    assert response.status_code == 200, response.text
+    assert askpass and all(askpass)

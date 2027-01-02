@@ -733,3 +733,243 @@ def test_new_round_on_a_behind_branch_takes_the_base_in_first(tmp_path, monkeypa
     (note,) = take_in_notes("pre-round-take-in")
     assert note["head_from"] == old_head != note["head_to"]
     assert take_in_notes() == []
+
+
+def test_reject_retry_skips_the_take_in_when_the_green_suite_stands(
+    tmp_path, monkeypatch
+):
+    runner = make_runner(
+        tmp_path, SlotGateway(), **coder_settings(tmp_path, verify_command="pytest -q")
+    )
+    sid = add_story(
+        runner, "rejected", StoryStatus.EXECUTING, spec=MINIMAL_SPEC, execution="headless"
+    )
+    make_tested_project(runner, sid, tmp_path)
+    LAST.clear()
+    LAST.update(runner=runner, sid=sid)
+    root = load_settings(runner.engine)["project_root"]
+    wt, base, _new = workspaces.create(root, sid)
+    (wt / "feature.py").write_text("x = 1\n")
+    git(wt, "add", "-A")
+    git(wt, "commit", "-qm", "rejected work")
+    with Session(runner.engine) as db:
+        story = db.get(Story, sid)
+        story.base_ref = base
+        story.code_reject_head = git(wt, "rev-parse", "HEAD").strip()
+        db.add(story)
+        db.commit()
+    retries: list[bool] = []  # one per session of the retry: resumed or not
+
+    def fake_code_stage(*, story_id, worktree, prompt, config, on_event, **resume):
+        if not retries and not prompt.startswith("=== CODE REJECT RETRY ==="):
+            return headless_exec.HeadlessOutcome(outcome="ok", num_turns=1, duration_ms=1)
+        retries.append(bool(resume))
+        if resume:
+            move_base(tmp_path, {"other.py": "y = 1\n"})
+        else:
+            (Path(worktree) / "feature.py").write_text("x = 2\n")
+        (tmp_path / "kept").mkdir(exist_ok=True)
+        return headless_exec.HeadlessOutcome(
+            outcome="ok" if resume else "run_tests", num_turns=1, duration_ms=1,
+            session_id="sid", config_dir=str(tmp_path / "kept"),
+        )
+
+    calls: list[str] = []
+
+    def verify(ws, command, timeout, project_root=None, story_id=None, executor=None, **kw):
+        calls.append(command)
+        return 0, GREEN
+
+    logged: list[str] = []
+    publish = runner_mod.bus.publish
+
+    def record_log(kind, data):
+        if kind == "story_log" and data.get("story_id") == sid:
+            logged.append(data["text"])
+        publish(kind, data)
+
+    monkeypatch.setattr(headless_exec, "run_code_stage", fake_code_stage)
+    monkeypatch.setattr(runner_mod, "_run_verify_command", verify)
+    monkeypatch.setattr(runner_mod.bus, "publish", record_log)
+
+    async def scenario() -> None:
+        launch_coders(runner, [sid])
+        await drain(runner)
+
+    asyncio.run(scenario())
+
+    assert retries == [False, True]
+    assert calls == ["pytest -q"]
+    assert verify_result_of(runner, sid)["reused"] is True
+    assert not (wt / "other.py").exists()
+    assert take_in_notes() == []
+    assert sum("take-in skipped" in text for text in logged) == 1
+
+
+# ---- the keys of the stored result -----------------------------------------
+
+RESULT_KEYS = {
+    "passed", "command", "attempts", "exit_code", "output", "counts", "mismatch",
+    "failed_tests", "failed_tests_omitted", "tree",
+}
+
+
+def test_stored_keys_of_a_normal_verify(tmp_path, monkeypatch):
+    runner = make_runner(tmp_path, SlotGateway(), verify_command="pytest -q")
+    sid = add_story(runner, "keys", StoryStatus.EXECUTING)
+    monkeypatch.setattr(runner_mod, "_run_verify_command", lambda *a, **k: (0, GREEN))
+
+    async def no_round(prompt: str) -> None:  # pragma: no cover - verify passes
+        raise AssertionError("no fix round expected")
+
+    asyncio.run(
+        runner._verify_and_fix(sid, str(tmp_path), tmp_path, no_round, "t", MINIMAL_SPEC)
+    )
+    assert set(verify_result_of(runner, sid)) == RESULT_KEYS
+
+
+def test_stored_keys_of_a_reused_verify(tmp_path, monkeypatch):
+    _, stored, _ = run_reuse_story(tmp_path, monkeypatch)
+    assert set(stored) == RESULT_KEYS | {"reused", "ran_at", "base"}
+
+
+def test_stored_keys_of_a_turn_cap_verify(tmp_path, monkeypatch):
+    runner = make_runner(
+        tmp_path, SlotGateway(), **coder_settings(tmp_path, verify_command="pytest -q")
+    )
+    sid = add_story(runner, "keys", StoryStatus.EXECUTING)
+    root = load_settings(runner.engine)["project_root"]
+    wt, base, _new = workspaces.create(root, sid)
+    with Session(runner.engine) as db:
+        db.get(Story, sid).base_ref = base
+        db.commit()
+    (wt / "feature.py").write_text("x = 1\n")
+    monkeypatch.setattr(runner_mod, "_run_verify_command", lambda *a, **k: (0, GREEN))
+    asyncio.run(runner._turn_cap_verify(sid, root, wt, "cap"))
+    assert set(verify_result_of(runner, sid)) == RESULT_KEYS
+
+
+@pytest.mark.parametrize(
+    ("data", "ends"),
+    [
+        ({}, True),
+        ({"from": "queued"}, True),
+        ({"to": "queued"}, True),
+        ({"from": "queued", "to": "executing"}, True),
+        ({"from": "executing", "to": "executing"}, False),
+        ({"from": None, "to": None}, False),
+    ],
+)
+def test_ends_stage(data, ends):
+    assert runner_mod._ends_stage(data) is ends
+
+
+# ---- secrets in stored output ------------------------------------------------------
+
+TOKEN = "fubal_" + "a" * 30
+
+
+def run_red_verify(tmp_path, monkeypatch, output: str) -> tuple[object, str, dict, str]:
+    """One red `_verify_and_fix` with a single fix round:
+    (runner, story id, stored verify_result, fix prompt)."""
+    runner = make_runner(tmp_path, SlotGateway(), verify_command="pytest -q")
+    sid = add_story(runner, "secret", StoryStatus.EXECUTING)
+    monkeypatch.setattr(runner_mod, "_run_verify_command", lambda *a, **k: (1, output))
+    # tmp_path is no git repo: the commit after a fix round would raise
+    monkeypatch.setattr(runner_mod.workspaces, "commit", lambda *a, **k: None)
+    prompts: list[str] = []
+
+    async def coder_round(prompt: str) -> None:
+        prompts.append(prompt)
+
+    asyncio.run(
+        runner._verify_and_fix(sid, str(tmp_path), tmp_path, coder_round, "t", MINIMAL_SPEC)
+    )
+    return runner, sid, verify_result_of(runner, sid), prompts[0]
+
+
+def test_red_verify_redacts_the_token_everywhere(tmp_path, monkeypatch, client):
+    def output(value: str) -> str:
+        return f"FAILED tests/a.py::test_one - {value}\n1 failed, 2 passed in 1.00s\n"
+
+    (tmp_path / "plain").mkdir()
+    _, _, clean, _ = run_red_verify(tmp_path / "plain", monkeypatch, output("boom"))
+    runner, sid, stored, prompt = run_red_verify(tmp_path, monkeypatch, output(TOKEN))
+
+    monkeypatch.setattr(client.app.state, "engine", runner.engine)
+    api = client.get(f"/api/v1/stories/{sid}").json()["verify_result"]
+    for text in (stored["output"], api["output"], prompt):
+        assert "[REDACTED:fubala-token]" in text
+        assert TOKEN not in text
+    for key in ("failed_tests", "failed_tests_omitted", "counts"):
+        assert stored[key] == clean[key]
+
+
+# the token straddles character 1500, where trim_output cuts a plain run
+STRADDLING = "x" * 1480 + " " + TOKEN + "\n" + "y\n" * 3000
+
+
+def test_trimmed_stage_verify_leaves_no_token_prefix(tmp_path, monkeypatch):
+    _, _, stored, prompt = run_red_verify(tmp_path, monkeypatch, STRADDLING)
+    assert "fubal_" not in stored["output"]
+    assert "fubal_" not in prompt
+
+
+def test_trimmed_turn_cap_verify_leaves_no_token_prefix(tmp_path, monkeypatch):
+    runner = make_runner(tmp_path, SlotGateway(), verify_command="pytest -q")
+    sid = add_story(runner, "cap", StoryStatus.EXECUTING)
+    monkeypatch.setattr(runner_mod, "_run_verify_command", lambda *a, **k: (0, STRADDLING))
+    monkeypatch.setattr(runner_mod.workspaces, "commit", lambda *a, **k: None)
+    monkeypatch.setattr(runner_mod.workspaces, "diff", lambda *a, **k: "+x\n")
+    asyncio.run(runner._turn_cap_verify(sid, str(tmp_path), tmp_path, "cap"))
+    assert "fubal_" not in verify_result_of(runner, sid)["output"]
+
+
+def test_trimmed_run_suite_leaves_no_token_prefix(tmp_path, monkeypatch):
+    runner = make_runner(
+        tmp_path, SlotGateway(), **coder_settings(tmp_path, verify_command="pytest -q")
+    )
+    sid = add_story(
+        runner, "headless", StoryStatus.EXECUTING, spec=MINIMAL_SPEC, execution="headless"
+    )
+    seen: list[dict] = []
+
+    def fake_code_stage(*, story_id, worktree, prompt, config, on_event, **resume):
+        (Path(worktree) / "feature.py").write_text("x = 1\n")
+        if resume:
+            seen.append(verify_result_of(runner, story_id))
+            return headless_exec.HeadlessOutcome(outcome="ok", num_turns=1, duration_ms=1)
+        (tmp_path / "kept").mkdir(exist_ok=True)
+        return headless_exec.HeadlessOutcome(
+            outcome="run_tests", num_turns=1, duration_ms=1, session_id="sid",
+            config_dir=str(tmp_path / "kept"),
+        )
+
+    monkeypatch.setattr(headless_exec, "run_code_stage", fake_code_stage)
+    monkeypatch.setattr(runner_mod, "_run_verify_command", lambda *a, **k: (1, STRADDLING))
+
+    async def scenario() -> None:
+        launch_coders(runner, [sid])
+        await drain(runner)
+
+    asyncio.run(scenario())
+    assert "fubal_" not in seen[0]["output"]
+
+
+def test_failed_id_is_redacted_before_it_is_cut(tmp_path, monkeypatch):
+    # the token straddles character 300, where a failed id is cut
+    head = "tests/a.py::test_one["
+    node = head + "x" * (289 - len(head)) + " " + TOKEN + "]"
+    output = f"FAILED {node} - boom\n1 failed in 1.00s\n"
+    _, _, stored, prompt = run_red_verify(tmp_path, monkeypatch, output)
+    assert len(stored["failed_tests"]) == 1
+    assert "fubal_" not in stored["failed_tests"][0]
+    assert "fubal_" not in prompt
+
+
+def test_colour_code_before_a_label_does_not_hide_a_password(tmp_path, monkeypatch):
+    value = "v" * 24
+    output = f"\x1b[31mpassword={value}\x1b[0m\n1 failed in 1.00s\n"
+    _, _, stored, prompt = run_red_verify(tmp_path, monkeypatch, output)
+    assert value not in stored["output"]
+    assert value not in prompt

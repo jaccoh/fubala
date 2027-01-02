@@ -17,8 +17,10 @@ API, lifecycle and feature detail, moved from the front page [README](../README.
 
 One always-on server owns all state. Every consumer — including the bundled web
 UI — is a client of the same HTTP API. Every model call runs through the Claude
-Code CLI in headless mode. State lives in Postgres when `FUBALA_DATABASE_URL` is
-set (it wins), otherwise in SQLite at `FUBALA_DATABASE_PATH`.
+Code CLI in headless mode. A server keeps its state in Postgres, set with
+`FUBALA_DATABASE_URL` (it wins). SQLite at `FUBALA_DATABASE_PATH` is only for
+tests and a local try, without the memory (see
+[Database](INSTALL.md#database)).
 
 **Canonical model ids** are `provider/model` (split on the *first* slash), for
 example `zai-plan/glm-4.7` or `claude-max/claude-sonnet-5-6`.
@@ -44,7 +46,7 @@ Interactive docs: http://localhost:8000/docs
 | POST | `/stories/{id}/reject` | human_review → queued, reason fed into next spec run |
 | POST | `/stories/{id}/supersede` | operator close of a **failed or human_review** story as `superseded` (work made irrelevant); gate stories get worktree/branch torn down and an open PR commented + closed best-effort; running stories (in_progress, ai_review, executing, landing) are refused with 409 — cancel first |
 | POST | `/stories/{id}/confirm-landed` | close a **land-failed** story whose work is on the target branch. Body: `merge_sha`, `by`, `note`. 409 unless the story is `human_review` with an error starting `land failed:`; 403 when the project has a coordinator and `by` is not that coordinator (case-insensitive; a project without a coordinator accepts any `by`); 409 when the project has no root or the story has no approved-files note; 409 when `merge_sha` is not an ancestor of `origin/<target>` or its diff shares no file with the approved files; 409 naming both shas when the approved commit (`approved_sha`) is not on the target and `merge_sha` is not a squash of it. On success the story goes to `done`, `error` and `land_state` are cleared and a `confirm_landed` note is recorded |
-| POST | `/stories/{id}/close-no-code` | close a code story in `human_review` as "no code" (MCP `close_no_code`). Body: `by`, `reason`. Humans and the project's coordinator only. 422 on an empty reason. 409 when the worktree has uncommitted changes, a lost-work patch exists, the remote cannot be read, `base_ref` is set but the branch is missing, or merging the branch into `origin/<target>` would change its tree. Result: `done`, `merged=false`, the reason stored |
+| POST | `/stories/{id}/close-no-code` | close a code story in `human_review` as "no code" (MCP `close_no_code`). Body: `by`, `reason`. Humans and the project's coordinator only. 422 on an empty reason. 409 when the worktree has uncommitted changes, a lost-work patch exists, the remote cannot be read, a ref cannot be read (named in the answer), `base_ref` is set but the branch is missing, merging the branch into `origin/<target>` would change its tree, or the story changed during the check. Result: `done`, `merged=false`, the reason stored |
 | GET | `/stories?view=light` | the light list the board loads (MCP `list_stories light=true`): identity, run and state fields only, no long texts, null fields left out, `error` cut to 300 characters. Takes the same filters; without `view` the list is unchanged, an unknown `view` gives 422 |
 | GET | `/stories/events` | SSE: live `story`, `story_log` and `story_progress` events for the board. `story` events carry no `description`, `acceptance`, `spec`, `spec_history`, `verify_result`, `ai_review` or `coder_note`, and `error` is cut to 300 characters |
 | GET | `/status/capacity` | always 200. `quota`: `name` plus `used`/`hard` for `limits.memory`, `requests.memory` and `pods`; `pods_by_status`: live worker pods per story status (`unknown` when the story is not found). A failed kube read shows as the string `"unreadable: <status>"`. `idle_waits` (p50/p95 per wait kind plus `idle_pod_hours`, and a nested `cold_start`) comes from the notes of the last 7 days and is left out when there are no measurements |
@@ -63,7 +65,7 @@ Interactive docs: http://localhost:8000/docs
 | GET | `/memory/pack` | start pack within a token budget: `project`, `epic`, `story`, `role`, `budget`; returns `pack`, `tokens`, `budget` (MCP `get_start_pack`) |
 | GET | `/memory/export` | the memory as a Markdown file: `project` (required), `epic`, `offset` (MCP `export_memory`) |
 | GET | `/memory/changes` | what changed since a time: `since` (required), `project`, `epic`, `offset` (MCP `memory_changes`) |
-| GET | `/memory/batch` | the daily batch: model, state, tokens per week, cap, candidates waiting, last 20 runs (MCP `memory_batch`) |
+| GET | `/memory/batch` | the daily batch: model, state, tokens per week, extra tokens granted this week (`extra`), cap, candidates waiting, last 20 runs (MCP `memory_batch`) |
 | POST | `/memory/migrate-brief` | the current brief as candidates: `project`, `by`, `mode` (preview or apply), `extra_tokens`; human or project coordinator (MCP `migrate_brief`) |
 | GET | `/memory/owner-rules` | the migrated owner rules that wait for the owner: `project`; returns `markdown`, `list_id`, `counts` (MCP `list_owner_rules`) |
 | POST | `/memory/owner-rules/accept` | accept that list: `project`, `by`, `list_id`, `quote`, `date`, `exceptions`, `also_accept`; human or project coordinator (MCP `accept_owner_rules`) |
@@ -283,7 +285,7 @@ memory route answers 501 `Memory needs Postgres; this Fubala runs on SQLite.`
     secret pattern leaves its candidate untouched.
   - **Effects.** `addition` rewrites the candidate (log `shorten`). It becomes
     current only when its old and new kind are decision, fact or open_point and
-    it was captured from a Fubala event; lessons wait for `accept`. `same`
+    it was captured from a Fubala event or migrated from a brief; lessons wait for `accept`. `same`
     renews the similar fact, adds the source to its `sources` and marks the
     candidate replaced (on an owner rule it only logs `propose`).
     `replacement` is an `addition` that also replaces the similar fact when the
@@ -717,6 +719,21 @@ and normal work waits until it is done.
   Stories further down do not hold the cycle open. Its `to_sha` is the next
   baseline.
 
+### Code review of large diffs and merge stories
+
+A review diff of up to 60,000 chars (`DIFF_CHUNK_SIZE`) goes to the reviewer in
+one prompt. A larger one goes in turns of whole files, packed in diff order up
+to that limit (a larger file gets a turn of its own and is never cut), plus a
+summary turn. Before each turn a `note` event says where the review is
+(`code review: file 12 of 40`).
+
+A merge story is one with a target branch whose branch took in commits of the
+default branch that the target lacks. It is reviewed only on what the merge
+decided: conflicted files, files that differ from both parents, and files that
+differ from git's own merge of the two. The others are listed as taken over
+unchanged. If git cannot tell, the full diff is reviewed. The evidence runs
+(tests, mutations and the other checks) always use the full diff.
+
 ### Change type and the move check
 
 A story carries `change_type` (`schemas.py`): `normal` (default), `move_only`
@@ -900,7 +917,8 @@ effective live — no restart):
   green — and any failed check parks the story at that human gate with the
   failed checks named in a note (`gate_auto` event). Spec gate checks:
   `ai_spec_review_approved`, `no_human_rejection`. Code gate checks:
-  `verify_green` (an unconfigured verify passes), `ai_code_review_approved`,
+  `verify_green` (a code story without a verify command fails it, so a human
+  decides; info and prep stories pass without one), `ai_code_review_approved`,
   `no_protected_paths`, `no_frozen_paths`, `diff_within_max`
   (added+removed vs `base_ref` ≤ the project's `auto_max_diff_lines`,
   default 400) and `no_human_rejection`. A human **reject at either gate**

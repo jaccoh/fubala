@@ -21,7 +21,7 @@ from pathlib import Path, PurePosixPath
 
 from .changed_lines import strip_diff_path
 from .complexity_review import ComplexityRun
-from .guardrails import path_denied
+from .guardrails import path_denied, redact_output
 from .move_check import MoveResult, changed_entries
 from .review_methods import SEVERITIES
 
@@ -725,6 +725,7 @@ class MutationRun:
     output: str = ""
     reason: str = ""  # e.g. "memory cap"
     generated: bool = False
+    frontend: bool = False  # ran through the frontend test command
 
 
 @dataclass
@@ -765,6 +766,8 @@ class Ledger:
     # changed files (diff_paths order) the reviewer's FILES OPENED lines leave
     # out; None when the review has no such line
     files_unopened: list[str] | None = None
+    # merge stories: paths equal to one parent, left out of the review diff
+    taken_over: list[str] = field(default_factory=list)
     # checklist items the reviewer's turns give no heading for
     checklist_missing: list[str] = field(default_factory=list)
     # move_only and refactor stories only; both unset = no MOVE CHECK section
@@ -839,7 +842,9 @@ def mutation_status(rc: int) -> str:
     return {0: SURVIVED, 1: KILLED, 124: TIMEOUT}.get(rc, NOT_RUN)
 
 
-def not_run_reason(rc: int) -> str:
+def not_run_reason(rc: int, frontend: bool = False) -> str:
+    if frontend:
+        return f"the frontend test command stopped with exit code {rc}, which is not a test failure"
     return {
         2: "interrupted or collection error",
         3: "internal error",
@@ -1047,7 +1052,7 @@ def security_run(
             return None
         floor = SEVERITIES.index(min_severity)
         return [
-            f
+            (*f[:3], redact_output(f[3]))
             for f in filter_findings(found, changed_map)
             if SEVERITIES.index(f[2].rsplit("/", 1)[1]) >= floor
         ]
@@ -1146,7 +1151,8 @@ def decide(
         return "incomplete", "every mutation entry was refused"
     not_run = [m for m in ledger.mutations if not m.generated and m.status == NOT_RUN]
     if not_run and not ledger.has_mutation_result:
-        return "incomplete", f"no mutation ran: {not_run_reason(not_run[0].rc)}"
+        first = not_run[0]
+        return "incomplete", f"no mutation ran: {not_run_reason(first.rc, first.frontend)}"
     if ledger.generated_target > 0 and not any(
         m.generated and m.status in (SURVIVED, KILLED) for m in ledger.mutations
     ):
@@ -1181,7 +1187,7 @@ def decide(
 
 
 def _tail(text: str) -> str:
-    text = (text or "").strip()
+    text = redact_output((text or "").strip())
     return text[-OUTPUT_TAIL:]
 
 
@@ -1281,7 +1287,7 @@ def render_section(ledger: Ledger, cause: str | None = None, basis: str | None =
         if m.status == TIMEOUT:
             reason = f"timeout - budget too small ({ledger.budget_note})"
         elif m.status == NOT_RUN:
-            reason = not_run_reason(m.rc)
+            reason = not_run_reason(m.rc, m.frontend)
         label = NOT_RUN if m.status == TIMEOUT else m.status
         status = f"**{label}**" + (f" ({reason})" if reason else "")
         lines.append(
@@ -1301,6 +1307,12 @@ def render_section(ledger: Ledger, cause: str | None = None, basis: str | None =
         )
     if not ledger.mutations_block:
         lines.append("- No MUTATIONS block from the reviewer")
+    if ledger.taken_over:
+        lines.append(
+            "- Taken over unchanged from one parent of the merge: " + ", ".join(ledger.taken_over)
+        )
+    if ledger.files_unopened:
+        lines.append("- Files not read: " + ", ".join(ledger.files_unopened))
     move = ledger.move_check
     if ledger.move_check_off or move is not None:
         lines += ["", "### MOVE CHECK", ""]

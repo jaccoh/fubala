@@ -112,6 +112,18 @@ function scheduleDetailRefresh(id: string): void {
   }, DETAIL_REFRESH_MS);
 }
 
+/** Best-effort detail refresh after an action; only writes while `id` is still open. */
+async function refreshOpenDetail(id: string): Promise<void> {
+  if (useStore.getState().openStoryId !== id) return;
+  try {
+    const detail = await api.getStory(id);
+    if (useStore.getState().openStoryId !== id) return;
+    useStore.setState({ storyDetail: detail });
+  } catch {
+    /* detail refresh is best-effort */
+  }
+}
+
 interface FubalaState {
   view: "board" | "settings" | "projects";
   /**
@@ -507,13 +519,7 @@ export const useStore = create<FubalaState>()((set, get) => ({
   storyAction: async (id, action, body) => {
     const story = await api.storyAction(id, action, body);
     set({ stories: upsertStory(get().stories, story) });
-    if (get().openStoryId === id) {
-      try {
-        set({ storyDetail: await api.getStory(id) });
-      } catch {
-        /* detail refresh is best-effort */
-      }
-    }
+    await refreshOpenDetail(id);
   },
 
   // Supersede is a dedicated endpoint (only failed or human-review stories
@@ -522,50 +528,26 @@ export const useStore = create<FubalaState>()((set, get) => ({
   supersedeStory: async (id, by, supersededBy, reason) => {
     const story = await api.supersedeStory(id, by, supersededBy, reason);
     set({ stories: upsertStory(get().stories, story) });
-    if (get().openStoryId === id) {
-      try {
-        set({ storyDetail: await api.getStory(id) });
-      } catch {
-        /* detail refresh is best-effort */
-      }
-    }
+    await refreshOpenDetail(id);
   },
 
   // Intake triage: same upsert + best-effort detail refresh as supersede.
   acceptStory: async (id, by, edits) => {
     const story = await api.acceptStory(id, by, edits);
     set({ stories: upsertStory(get().stories, story) });
-    if (get().openStoryId === id) {
-      try {
-        set({ storyDetail: await api.getStory(id) });
-      } catch {
-        /* detail refresh is best-effort */
-      }
-    }
+    await refreshOpenDetail(id);
   },
 
   declineStory: async (id, by, reason) => {
     const story = await api.declineStory(id, by, reason);
     set({ stories: upsertStory(get().stories, story) });
-    if (get().openStoryId === id) {
-      try {
-        set({ storyDetail: await api.getStory(id) });
-      } catch {
-        /* detail refresh is best-effort */
-      }
-    }
+    await refreshOpenDetail(id);
   },
 
   mergeIntoStory: async (id, by, target) => {
     const story = await api.mergeIntoStory(id, by, target);
     set({ stories: upsertStory(get().stories, story) });
-    if (get().openStoryId === id) {
-      try {
-        set({ storyDetail: await api.getStory(id) });
-      } catch {
-        /* detail refresh is best-effort */
-      }
-    }
+    await refreshOpenDetail(id);
   },
 
   // Re-arm the landing poller: failed push+PR stories re-enter `landing`
@@ -574,37 +556,19 @@ export const useStore = create<FubalaState>()((set, get) => ({
   retryLanding: async (id, by) => {
     const story = await api.retryLanding(id, by);
     set({ stories: upsertStory(get().stories, story) });
-    if (get().openStoryId === id) {
-      try {
-        set({ storyDetail: await api.getStory(id) });
-      } catch {
-        /* detail refresh is best-effort */
-      }
-    }
+    await refreshOpenDetail(id);
   },
 
   retryFresh: async (id, by, reason) => {
     const story = await api.retryFresh(id, by, reason);
     set({ stories: upsertStory(get().stories, story) });
-    if (get().openStoryId === id) {
-      try {
-        set({ storyDetail: await api.getStory(id) });
-      } catch {
-        /* detail refresh is best-effort */
-      }
-    }
+    await refreshOpenDetail(id);
   },
 
   retryReview: async (id, by, reason) => {
     const story = await api.retryReview(id, by, reason);
     set({ stories: upsertStory(get().stories, story) });
-    if (get().openStoryId === id) {
-      try {
-        set({ storyDetail: await api.getStory(id) });
-      } catch {
-        /* detail refresh is best-effort */
-      }
-    }
+    await refreshOpenDetail(id);
   },
 
   dismissToast: () => set({ pendingToastId: null }),

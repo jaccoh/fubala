@@ -131,6 +131,7 @@ jobs:
                 cd /workspace/backend
                 uv python install 3.14
                 uv sync --locked
+                uv run ruff check . --output-format concise
                 # --reruns: CI-only stopgap for the three known timing flakes
                 # (CLAUDE.md "Known flaky tests"); the story verify_command
                 # must NOT get it — the coder still sees the flake. -rR prints
@@ -391,6 +392,7 @@ jobs:
                 cd /workspace/backend
                 uv python install 3.14
                 uv sync --locked
+                uv run ruff check . --output-format concise
                 # Same flags as the test job: the final gate tests what the PR
                 # gate tested (CLAUDE.md "Known flaky tests" for the stopgap).
                 # -rR for the greppable RERUN lines, same as the test job.

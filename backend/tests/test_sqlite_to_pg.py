@@ -7,6 +7,7 @@ import pytest
 from sqlalchemy import text
 from sqlmodel import Session
 
+from app import migrations
 from app.config import Settings
 from app.db import init_db, make_engine
 from app.models import (
@@ -71,6 +72,21 @@ def test_copy_verifies(sqlite_path, capsys):
     out = capsys.readouterr().out
     assert "stories: sqlite=1 pg=1" in out
     assert "MISMATCH" not in out
+
+
+def test_copy_of_a_marked_file_leaves_the_target_unmarked(sqlite_path):
+    engine = make_engine(Settings(database_path=sqlite_path, database_url=""))
+    with engine.begin() as conn:
+        migrations._record(conn, 1, "baseline")
+    engine.dispose()
+    target = make_engine(Settings())
+    migrations.run(target)  # the target is marked too, as after a first start
+
+    assert _run(sqlite_path) == 0
+
+    with target.connect() as conn:
+        assert conn.execute(text("SELECT COUNT(*) FROM schema_migrations")).scalar_one() == 0
+    target.dispose()
 
 
 def test_tampered_row_is_a_mismatch(sqlite_path, capsys):

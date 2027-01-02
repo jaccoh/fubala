@@ -534,6 +534,8 @@ def _post_merge_out(db: Session, project_id: str) -> dict | None:
 
 
 def _project_out(db: Session, project: Project) -> dict:
+    from ..runner import resolve_verify_command
+
     story_count = db.exec(
         select(func.count()).select_from(Story).where(Story.project_id == project.id)
     ).one()
@@ -545,6 +547,7 @@ def _project_out(db: Session, project: Project) -> dict:
         "live_namespaces": json.loads(project.live_namespaces or "[]"),
         "live_grace_h": project.live_grace_h,
         "verify_command": project.verify_command,
+        "verify_command_set": bool(resolve_verify_command(db, project.id)[0]),
         "test_command": project.test_command,
         "post_merge_command": project.post_merge_command,
         "post_merge_on_red": project.post_merge_on_red or "alert",
@@ -1547,7 +1550,12 @@ def resume_landing(project_id: str, payload: LandingResumeBody, request: Request
         ).all():
             record_event(
                 db, sid, "note",
-                {"land_pause_cleared": True, "by": payload.by, "reason": payload.reason},
+                {
+                    "land_pause_cleared": True,
+                    "by": payload.by,
+                    "feedback": False,
+                    "reason": payload.reason,
+                },
             )
         db.flush()
         db.refresh(project)

@@ -164,6 +164,11 @@ class RemoteError(WorkspaceError):
     """A remote git call finally failed: nothing is known about the remote."""
 
 
+class OriginUnknown(WorkspaceError):
+    """git could not say whether the remote exists, or which branch is its
+    default: not the same as "no"."""
+
+
 class NoOwnWorkError(WorkspaceError):
     """The story branch holds no work of its own."""
 
@@ -239,7 +244,7 @@ class SyncOutcome:
     runner maps to a warning; `ref` is the remote default ref it compared
     against; `old`/`new` carry the SHAs when a fast-forward happened."""
 
-    kind: str  # ff | up_to_date | diverged | dirty | fetch_failed | no_remote
+    kind: str  # ff | up_to_date | diverged | dirty | fetch_failed | no_remote | no_default_branch
     message: str = ""
     ref: str = ""
     old: str = ""
@@ -281,12 +286,26 @@ def _remote_default_ref(
     repo_row: Repo | None = None,
     extra_env: dict[str, str] | None = None,
 ) -> str:
+    """`_read_remote_default_ref`, with "" for a git failure too."""
+    try:
+        return _read_remote_default_ref(repo, remote, repo_row, extra_env)
+    except WorkspaceError:
+        return ""
+
+
+def _read_remote_default_ref(
+    repo: Path,
+    remote: str,
+    repo_row: Repo | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> str:
     """refs/remotes/<remote>/HEAD, seeded when a fresh clone lacks it.
 
     `git remote set-head origin --auto` writes the ref from the remote's own
     HEAD advertisement; when even that cannot resolve it (an empty remote,
     an old git) we fall back to `ls-remote --symref`, which names the default
-    branch without touching any local ref."""
+    branch without touching any local ref. "" means `ls-remote` answered and
+    named no branch; when it fails, OriginUnknown."""
     ref = f"refs/remotes/{remote}/HEAD"
     try:
         if _git(repo, "symbolic-ref", "--quiet", ref).strip():
@@ -309,8 +328,12 @@ def _remote_default_ref(
         out = _git_remote(
             repo_row, repo, "ls-remote", "--symref", remote, "HEAD", extra_env=extra_env
         )
-    except WorkspaceError:
-        return ""
+    except WorkspaceError as e:
+        raise OriginUnknown(
+            _scrub_config_values(
+                f"cannot read {remote}'s default branch: {e}", extra_env
+            )
+        ) from None
     for line in out.splitlines():
         line = line.strip()
         if line.startswith("ref: "):
@@ -341,7 +364,9 @@ def sync_root(
     extra_env: dict[str, str] | None = None,
 ) -> SyncOutcome:
     """Fast-forward the project root; see `_sync_root` (this wrapper scrubs
-    any credential header in `extra_env` from the outcome message)."""
+    any credential header in `extra_env` from the outcome message). Raises
+    OriginUnknown when git cannot say whether the remote exists or which
+    branch is its default."""
     outcome = _sync_root(project_root, remote, repo, extra_env)
     if extra_env and outcome.message:
         outcome = dataclasses.replace(
@@ -358,10 +383,11 @@ def _sync_root(
 ) -> SyncOutcome:
     """Fast-forward the project root to the remote default branch.
 
-    Never raises, never rewinds, never resets: a root that is not strictly
-    behind is returned to the caller untouched (with a kind saying why), and
-    the story proceeds on local HEAD — a remote problem must never fail a
-    story. The comparison is against the remote's DEFAULT branch (what
+    Never rewinds, never resets: a root that is not strictly behind is
+    returned to the caller untouched (with a kind saying why), and the story
+    proceeds on local HEAD — a remote problem must never fail a story. The
+    exception raises OriginUnknown: git cannot say whether the remote exists
+    or which branch is its default. The comparison is against the remote's DEFAULT branch (what
     `origin/HEAD` points at), not the root's own branch name: a push root
     legitimately sits on `fubala/integration` while `origin/main` advances.
     """
@@ -371,9 +397,7 @@ def _sync_root(
     except WorkspaceError as e:
         return SyncOutcome("fetch_failed", f"project root unusable: {e}")
 
-    try:
-        _git(repo, "remote", "get-url", remote)
-    except WorkspaceError:
+    if not _origin_known(str(repo), remote):
         return SyncOutcome(
             "no_remote", f"remote '{remote}' is not configured; using local HEAD"
         )
@@ -383,10 +407,11 @@ def _sync_root(
     except WorkspaceError as e:
         return SyncOutcome("fetch_failed", f"fetch {remote} failed: {e}")
 
-    ref = _remote_default_ref(repo, remote, repo_row, extra_env)
+    ref = _read_remote_default_ref(repo, remote, repo_row, extra_env)
     if not ref:
         return SyncOutcome(
-            "no_remote", f"cannot resolve {remote}'s default branch; using local HEAD"
+            "no_default_branch",
+            f"remote '{remote}' has no default branch; using local HEAD",
         )
     try:
         remote_head = _git(repo, "rev-parse", "--verify", ref).strip()
@@ -850,10 +875,9 @@ def _fetch_target_remote(
 ) -> str:
     """Fetch only the target branch (or the remote's default branch without a
     target) into refs/remotes/origin/<t>; returns that ref, "" without an
-    `origin` remote. Raises WorkspaceError when the fetch fails."""
-    try:
-        _git(repo, "remote", "get-url", "origin")
-    except WorkspaceError:
+    `origin` remote. Raises WorkspaceError when the fetch fails, OriginUnknown
+    when git cannot say whether `origin` exists."""
+    if not _origin_known(str(repo)):
         return ""
     branch = target
     if not branch:
@@ -885,11 +909,14 @@ def ensure_target_remote_ref(
 
     With an `origin` remote (either delivery mode) only the target branch is
     fetched. Without one (merge delivery) nothing happens: the local target is
-    shared with every worktree. Never raises: returns "" on success and the
-    failure text otherwise, for the caller to record as a note."""
+    shared with every worktree. Returns "" on success and the failure text
+    otherwise, for the caller to record as a note. The one exception raises
+    OriginUnknown: git cannot say whether `origin` exists."""
     try:
         repo = _repo_root(project_root)
         _fetch_target_remote(repo, target, repo_row, extra_env)
+    except OriginUnknown:
+        raise
     except WorkspaceError as e:
         text = _scrub_config_values(str(e), extra_env)
         return f"fetch of origin/{target or 'default'} failed: {text}"
@@ -1624,12 +1651,19 @@ def verify_landed(root: Path | str, target: str, sha: str) -> list[str]:
 # ---- git proofs (finish.py): every check answers True, False or None (unknown)
 
 
-def has_origin(project_root: str) -> bool:
+def has_origin(project_root: str, remote: str = "origin") -> bool:
+    """False only when git says there is no such remote (exit 2). Any other git
+    failure raises WorkspaceError: never None, which would read as "no"."""
+    # exit 2 prints nothing on stdout; an existing origin prints its URL
+    return bool(_git(_repo_root(project_root), "remote", "get-url", remote, ok_codes=(2,)))
+
+
+def _origin_known(project_root: str, remote: str = "origin") -> bool:
+    """`has_origin`, with its failure named as OriginUnknown."""
     try:
-        _git(_repo_root(project_root), "remote", "get-url", "origin")
-    except WorkspaceError:
-        return False
-    return True
+        return has_origin(project_root, remote)
+    except WorkspaceError as e:
+        raise OriginUnknown(f"cannot tell whether origin exists: {e}") from e
 
 
 def merge_blocker(project_root: str, story_id: str) -> str | None:
@@ -1659,7 +1693,11 @@ def fetch_branch(
 ) -> bool | None:
     """Fetch origin/<branch>. True: fetched; False: the remote has no such
     branch; None: no origin or the remote cannot be read."""
-    if not has_origin(project_root):
+    try:
+        if not has_origin(project_root):
+            return None
+    except WorkspaceError as e:
+        log.info("fetch of %s failed: %s", branch, e)
         return None
     root = _repo_root(project_root)
     try:
@@ -2084,6 +2122,81 @@ def diff(
         return raw
     finally:
         _unlink_quietly(scratch)
+
+
+def merge_review(
+    project_root: str, story_id: str, base_ref: str | None, diff_text: str
+) -> tuple[str, list[str]] | None:
+    """For a merge story (the branch took in the default branch on top of its
+    target): the part of `diff_text` the merge itself decided, and the paths
+    taken over unchanged from one parent. None for any other story, and when
+    git cannot tell: the caller then reviews the full diff.
+
+    Decided: conflicted, or different from both parents, or different from
+    git's own merge of the two."""
+    try:
+        repo = _repo_root(project_root)
+        target = _target_tip(repo, story_id)
+        if target == "HEAD":
+            return None
+        wt = worktree_path(project_root, story_id)
+        epic = _diff_base(project_root, story_id, base_ref)
+        default = (
+            "refs/remotes/origin/HEAD" if target.startswith("refs/remotes/") else "HEAD"
+        )
+        main = _git(repo, "merge-base", default, f"fubala/{story_id}").strip()
+        if _git(repo, "rev-list", "--count", main, "--not", epic).strip() == "0":
+            return None
+        scratch = _stage_scratch_index(wt)
+        try:
+            result = _git(wt, "write-tree", env={"GIT_INDEX_FILE": str(scratch)}).strip()
+        finally:
+            _unlink_quietly(scratch)
+
+        def differs(tree: str) -> set[str]:
+            """Paths whose mode or blob (or presence) differs from the result."""
+            out = _git(
+                repo, "diff-tree", "-r", "-z", "--no-renames", "--name-only", tree, result
+            )
+            return {p for p in out.split("\0") if p}
+
+        # exit 1 means conflicts: the tree line, then the conflicted paths
+        merged = _git(
+            repo, "merge-tree", "--write-tree", "-z", "--name-only", "--no-messages",
+            epic, main, ok_codes=(1,),
+        ).split("\0")  # fmt: skip
+        changed = differs(epic)
+        decided = {p for p in merged[1:] if p}
+        decided |= (changed & differs(main)) | differs(merged[0])
+        parts = []
+        for block in re.split(r"(?m)^(?=diff --git )", diff_text):
+            paths = _header_paths(block)
+            if not paths or any(p not in changed or p in decided for p in paths):
+                parts.append(block)
+        # a decided path equal to the epic side has no block of its own
+        for path in sorted(decided - changed):
+            block = _git(
+                repo, "--literal-pathspecs", "diff", "--no-renames", main, result, "--", path
+            )
+            head, _, rest = block.partition("\n")
+            parts.append(
+                f"{head}\nvs main (the result equals the epic side)\n{rest}"
+                if block
+                else f"diff --git a/{path} b/{path}\n"
+                "conflict with no difference to show: read this file\n"
+            )
+        return "".join(parts), sorted(changed - decided)
+    except WorkspaceError as e:
+        log.warning("classifying the merge of %s failed: %s", story_id, e)
+        return None
+
+
+def _header_paths(block: str) -> list[str]:
+    """Both paths of a block's `diff --git` header; empty when unparsable."""
+    m = re.search(
+        r'(?m)^diff --git ("a/(?:[^"\\]|\\.)*"|a/.*?) ("b/(?:[^"\\]|\\.)*"|b/.*)$', block
+    )
+    return [_unescape_porcelain_path(side)[2:] for side in m.groups()] if m else []
 
 
 def diff_added_paths(diff_text: str) -> list[str]:

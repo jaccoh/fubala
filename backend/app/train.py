@@ -49,6 +49,7 @@ from . import (
 )
 from .events import bus
 from .forge import ForgeUnsupported, forge_for, latest_context_states, touches_ci_paths
+from .guardrails import redact_output, redact_secrets
 from .models import (
     Project,
     ProjectDelivery,
@@ -563,6 +564,7 @@ def _retire(
                     {
                         "merge_train": True,
                         "train_batch_id": batch.id,
+                        "feedback": False,
                         "reason": f"retiring batch {batch.id} ({reason}) failed: {e}",
                     },
                 )
@@ -637,7 +639,7 @@ def _bounce(
             "landing": True,
             "merge_train": True,
             "error": message,
-            **{k: v for k, v in note.items() if k != "reason"},
+            **{k: v for k, v in note.items() if k not in ("reason", "feedback")},
         },
     )
     _publish_story(db, story)
@@ -650,7 +652,10 @@ def _fail_batch(
     batch.state = TrainBatchState.RED
     batch.error = reason
     batch.red_runs = red_runs
-    for sid in json.loads(batch.story_ids or "[]"):
+    members = json.loads(batch.story_ids or "[]")
+    # cleared first: each bounce commits, and a red batch must not list members
+    batch.story_ids = "[]"
+    for sid in members:
         story = db.get(Story, sid)
         if (
             story is None
@@ -666,10 +671,10 @@ def _fail_batch(
                 "delivery": "push",
                 "merge_train": True,
                 "train_batch_id": batch.id,
+                "feedback": False,
                 "reason": reason,
             },
         )
-    batch.story_ids = "[]"
     db.add(batch)
     log.warning("train batch %s failed before a PR: %s", batch.id, reason)
     db.commit()
@@ -704,6 +709,7 @@ def _heal_orphans(db: Session, project: Project) -> None:
                 "delivery": "push",
                 "merge_train": True,
                 "train_batch_id": batch.id,
+                "feedback": False,
                 "reason": reason,
             },
         )
@@ -803,6 +809,7 @@ def _flush(db: Session, project: Project, batch: TrainBatch, red_runs: int = 0) 
                         "merge_train": True,
                         "dropped": True,
                         "train_batch_id": batch.id,
+                        "feedback": False,
                         "reason": "story left landing before the flush",
                     },
                 )
@@ -818,6 +825,7 @@ def _flush(db: Session, project: Project, batch: TrainBatch, red_runs: int = 0) 
                         "delivery": "push",
                         "merge_train": True,
                         "train_batch_id": batch.id,
+                        "feedback": False,
                         "reason": error,
                     },
                 )
@@ -968,6 +976,7 @@ def _flush(db: Session, project: Project, batch: TrainBatch, red_runs: int = 0) 
                     "merge_train": True,
                     "train_batch_id": nxt.id,
                     "moved_from": batch.id,
+                    "feedback": False,
                     "reason": f"joined batch {batch.id} after its branch was built; "
                     f"moved to batch {nxt.id}",
                 },
@@ -1001,6 +1010,7 @@ def _flush(db: Session, project: Project, batch: TrainBatch, red_runs: int = 0) 
                 "train_batch_id": batch.id,
                 "pr_url": pr_url,
                 "pr_index": pr_index,
+                "feedback": False,
                 "reason": f"merge train batch {batch.id} opened {pr_url}",
             },
         )
@@ -1139,6 +1149,7 @@ def _land_batch(
                     "merge_train": True,
                     "train_batch_id": batch.id,
                     "pr_url": batch.pr_url,
+                    "feedback": False,
                     "reason": {
                         "in_base": "story commit absent from the merged batch "
                         "(pushed_sha is the batch base)",
@@ -1161,6 +1172,7 @@ def _land_batch(
                 "train_batch_id": batch.id,
                 "pr_url": batch.pr_url,
                 "merged": True,
+                "feedback": False,
                 "reason": f"merge train batch {batch.id} merged: {batch.pr_url}",
             },
         )
@@ -1236,7 +1248,7 @@ def _split(
                     "pr_url": batch.pr_url,
                     "ci_failure": failure,
                     "failed_tests": failed_tests,
-                    "log_tail": (logs or "")[-INFRA_LOG_TAIL_CHARS:],
+                    "log_tail": redact_output(logs or "")[-INFRA_LOG_TAIL_CHARS:],
                     "reason": "tests failed in CI",
                 }
             else:
@@ -1288,6 +1300,7 @@ def _split(
                     "merge_train": True,
                     "train_batch_id": child.id,
                     "parent_batch_id": batch.id,
+                    "feedback": False,
                     "reason": (
                         f"merge train bisect: batch {batch.id} {what}, "
                         f"retried as {child.id}"
@@ -1367,6 +1380,7 @@ def _re_run(db: Session, project: Project, batch: TrainBatch, failure: str) -> N
                 "pr_url": batch.pr_url,
                 "re_run": True,
                 "ci_failure": failure,
+                "feedback": False,
                 "reason": _RE_RUN_NOTE,
             },
         )
@@ -1405,7 +1419,8 @@ def _infra_retry(
                         "infra_retry_cap": INFRA_RETRY_CAP,
                         "infra_retries": batch.infra_retries,
                         "ci_failure": failure,
-                        "log_tail": logs[-INFRA_LOG_TAIL_CHARS:],
+                        "log_tail": redact_output(logs)[-INFRA_LOG_TAIL_CHARS:],
+                        "feedback": False,
                         "reason": (
                             f"{cause}, infra retry cap ({INFRA_RETRY_CAP}) "
                             "reached"
@@ -1454,6 +1469,7 @@ def _infra_retry(
                 "infra_retry": replacement.infra_retries,
                 "infra_retry_cap": INFRA_RETRY_CAP,
                 "next_attempt_at": as_utc_iso(not_before),
+                "feedback": False,
                 "reason": (
                     f"merge train: {cause} on batch {batch.id}, "
                     f"retrying as {replacement.id} after {delay}s "
@@ -1530,6 +1546,7 @@ def _judge(db: Session, project: Project, batch: TrainBatch) -> None:
                         "merge_train": True,
                         "train_batch_id": batch.id,
                         "pr_url": batch.pr_url,
+                        "feedback": False,
                         "reason": "batch pull request closed without merging",
                     },
                 )
@@ -1584,9 +1601,8 @@ def _judge(db: Session, project: Project, batch: TrainBatch) -> None:
         kind = _classify_ci_failure(failure, logs)
         if kind == "pytest":
             # a real red run: pytest already reran with --reruns 2
-            _split(
-                db, project, batch, failure, failed_tests=_pytest_failures(logs), logs=logs
-            )
+            ids = [redact_secrets(i) for i in _pytest_failures(logs) or []]
+            _split(db, project, batch, failure, failed_tests=ids, logs=logs)
             return
         if kind == "infra":
             _infra_retry(db, project, batch, failure, logs)
@@ -1598,7 +1614,7 @@ def _judge(db: Session, project: Project, batch: TrainBatch) -> None:
                 if run_id is not None
                 else "CI"
             )
-            code_failure = f"CI code failure in {run_url}: " + " | ".join(lines)
+            code_failure = f"CI code failure in {run_url}: " + redact_output(" | ".join(lines))
             members = json.loads(batch.story_ids or "[]")
             owner = (
                 _code_failure_member(db, project, members, lines)
@@ -1676,6 +1692,7 @@ def unland(db: Session, project: Project, story: Story, by: str | None) -> None:
                 "train_batch_id": batch.id,
                 "unland": True,
                 "by": by,
+                "feedback": False,
                 "reason": "land cancelled by operator",
             },
         )
@@ -1699,6 +1716,7 @@ def unland(db: Session, project: Project, story: Story, by: str | None) -> None:
                     "pr_url": batch.pr_url,
                     "unland": True,
                     "by": by,
+                    "feedback": False,
                     "reason": "land cancelled by operator",
                 },
             )
@@ -2080,6 +2098,7 @@ def _set_pause(
                 {
                     "train_paused" if paused else "train_resumed": True,
                     "by": by,
+                    "feedback": False,
                     "reason": reason,
                 },
                 landing,
@@ -2206,6 +2225,7 @@ def bounce_member(
                 {
                     "parent_batch_id": batch.id,
                     "by": by,
+                    "feedback": False,
                     "reason": (
                         f"member {story_id} bounced by {by}: batch {batch.id} "
                         f"retried as {child.id}"
@@ -2320,6 +2340,7 @@ def _merge_batch(
                 batch,
                 {
                     "by": by,
+                    "feedback": False,
                     "reason": force_reason,
                     "force_merge_refused": True,
                     "error": str(e),
@@ -2342,7 +2363,7 @@ def _merge_batch(
             "green_rule": rule,
         }
         if forced:
-            note.update({"force_merge": True, "reason": force_reason})
+            note.update({"force_merge": True, "feedback": False, "reason": force_reason})
         else:
             note["land_now"] = True
         if forced and actor is not None:

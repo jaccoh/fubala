@@ -647,6 +647,60 @@ def test_publishing_from_the_verify_thread_goes_through_the_loop(tmp_path, monke
     assert "from a thread" in asyncio.run(scenario())
 
 
+def live_output(tmp_path, monkeypatch, *commands: list[str]) -> list[str]:
+    """The live output texts of PodExecutor runs, one list of chunks each."""
+    from test_proc_groups import _make_runner
+
+    from app.events import bus
+
+    class ChunkKube(FakeKube):
+        chunks: list[str] = []
+
+        def exec(self, name, argv, stdin_bytes, on_output, timeout):
+            if on_output:
+                for chunk in self.chunks:
+                    on_output(chunk)
+            return 0, "", ""
+
+    kube = ChunkKube()
+    r = _make_runner(tmp_path)
+    settings_store.save_settings(r.engine, {"run_executor": "verify", "worker_image": "t1"})
+    monkeypatch.setattr(pods, "preflight", lambda image: None)
+    monkeypatch.setattr(pods, "_kube_factory", lambda: kube)
+    texts: list[str] = []
+
+    def publish(kind, payload):
+        if kind == "story_progress":
+            texts.append(payload["data"]["text"])
+
+    monkeypatch.setattr(bus, "publish", publish)
+
+    async def scenario():
+        ex = r._make_executor("s1", asyncio.get_running_loop())
+        for chunks in commands:
+            kube.chunks = chunks
+            await asyncio.to_thread(ex.run, "true", "", None, 60.0)
+        await asyncio.to_thread(ex.close)
+
+    asyncio.run(scenario())
+    return texts
+
+
+def test_held_line_is_cleared_between_commands(tmp_path, monkeypatch):
+    value = "v" * 24
+    texts = live_output(tmp_path, monkeypatch, ["abc"], [f"password={value}\n"])
+    assert len(texts) == 2
+    assert "abc" not in texts[1]
+    assert value not in texts[1]
+
+
+def test_held_line_over_the_cap_is_left_out(tmp_path, monkeypatch):
+    token = "fubal_" + "a" * 30
+    chunks = ["x" * 10_000, "x" * 10_000 + token[:10], token[10:], "tail\nnext line\n"]
+    texts = live_output(tmp_path, monkeypatch, chunks)
+    assert texts == ["", "[long line left out]\n", "", "next line\n"]
+
+
 # ---- settings API -----------------------------------------------------------------
 
 
@@ -952,3 +1006,31 @@ def test_reap_script_with_nothing_to_kill_prints_nothing(tmp_path):
 )
 def test_match_xdist_follows_the_verify_command(test, verify, expected):
     assert pods.match_xdist(test, verify) == expected
+
+
+def test_live_verify_output_redacts_a_token_split_over_two_chunks(tmp_path, monkeypatch):
+    from test_proc_groups import _make_runner
+
+    from app.events import bus
+
+    r = _make_runner(tmp_path)
+    settings_store.save_settings(r.engine, {"run_executor": "pod", "worker_image": "t1"})
+    monkeypatch.setattr(pods, "preflight", lambda image: None)
+    token = "fubal_" + "a" * 30
+
+    async def scenario():
+        q = await bus.subscribe()
+        ex = r._make_executor("s1", asyncio.get_running_loop())
+        chunks = [f"key {token[:12]}", f"{token[12:]}\nnext"]
+        for chunk in chunks:
+            await asyncio.to_thread(ex._on_output, chunk)
+        texts = []
+        while len(texts) < len(chunks):
+            event = json.loads(await asyncio.wait_for(q.get(), 2))
+            if event["kind"] == "story_progress":
+                texts.append(event["data"]["data"]["text"])
+        assert q.empty()
+        bus.unsubscribe(q)
+        return texts
+
+    assert asyncio.run(scenario()) == ["", "key [REDACTED:fubala-token]\n"]

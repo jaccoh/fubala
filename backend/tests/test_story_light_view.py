@@ -13,6 +13,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
+from conftest import stop_scheduler
 from sqlmodel import Session
 from test_story_list_light import count_statements
 
@@ -27,11 +28,6 @@ LONG = "lange review tekst " * 500
 MAX_FULL_STATEMENTS = 15
 MAX_LIGHT_STATEMENTS = 12
 MAX_LIGHT_WAITING_STATEMENTS = 6
-
-
-def _stop_scheduler(client) -> None:
-    # its polling would add statements and pick up the queued stories
-    client.portal.call(client.app.state.story_runner.stop)
 
 
 def _story(**fields) -> Story:
@@ -52,7 +48,7 @@ def _add(client, *rows) -> list[str]:
 
 
 def test_3000_stories_stay_under_3_mb(client):
-    _stop_scheduler(client)
+    stop_scheduler(client)
     _add(client, Project(id="p" * 32, name="big", root="/nonexistent/big"))
     with Session(client.app.state.engine) as db:
         for i in range(3000):
@@ -111,7 +107,7 @@ def _mixed_board(client) -> None:
 
 @pytest.mark.parametrize("query", ["view=light", "view=light&status=queued"])
 def test_light_call_reads_no_heavy_column(client, query):
-    _stop_scheduler(client)
+    stop_scheduler(client)
     _mixed_board(client)
     heavy = re.compile(rf"stories\.({'|'.join((*HEAVY_KEYS, 'evidence'))})\b")
 
@@ -124,7 +120,7 @@ def test_light_call_reads_no_heavy_column(client, query):
 
 
 def test_light_statement_count_does_not_grow(client):
-    _stop_scheduler(client)
+    stop_scheduler(client)
     _mixed_board(client)
     with count_statements(client.app.state.engine) as few:
         client.get("/api/v1/stories?view=light")
@@ -152,7 +148,7 @@ def test_light_statement_count_does_not_grow(client):
     ],
 )
 def test_list_statement_count_stays_at_the_baseline(client, query, limit):
-    _stop_scheduler(client)
+    stop_scheduler(client)
     _mixed_board(client)
     client.get(f"/api/v1/stories?{query}")
 
@@ -164,7 +160,7 @@ def test_list_statement_count_stays_at_the_baseline(client, query, limit):
 
 
 def test_queue_position_and_running_tools_match_the_full_list(client):
-    _stop_scheduler(client)
+    stop_scheduler(client)
     _mixed_board(client)
     _add(
         client,
@@ -189,7 +185,7 @@ def test_queue_position_and_running_tools_match_the_full_list(client):
 
 @pytest.mark.parametrize("query", ["", "status=waiting", "project=proj", "merged=yes"])
 def test_light_rows_match_the_full_list(client, query):
-    _stop_scheduler(client)
+    stop_scheduler(client)
     _mixed_board(client)
 
     full = client.get(f"/api/v1/stories?{query}").json()
@@ -219,7 +215,7 @@ def test_light_rows_match_the_full_list(client, query):
 
 
 def test_full_list_is_unchanged_and_unknown_view_refused(client):
-    _stop_scheduler(client)
+    stop_scheduler(client)
     _mixed_board(client)
 
     rows = client.get("/api/v1/stories").json()

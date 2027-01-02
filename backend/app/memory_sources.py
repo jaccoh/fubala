@@ -68,10 +68,18 @@ def _status_became(obj, status: str) -> bool:
 
 def _taken_from_done(obj) -> bool:
     """A story left `done`, or its landing was disproved."""
-    attrs = sa_inspect(obj).attrs
-    if StoryStatus.DONE in (attrs.status.history.deleted or ()):
+    state = sa_inspect(obj)
+
+    def may_have_been(name: str, value) -> bool:
+        history = state.attrs[name].history
+        if history.added and not history.deleted:
+            # a stored row overwritten while expired: the old value is unknown
+            return state.persistent
+        return value in (history.deleted or ())
+
+    if may_have_been("status", StoryStatus.DONE) and obj.status != StoryStatus.DONE:
         return True
-    return obj.merged is False and True in (attrs.merged.history.deleted or ())
+    return may_have_been("merged", True) and obj.merged is False
 
 
 def _discards(obj) -> bool:

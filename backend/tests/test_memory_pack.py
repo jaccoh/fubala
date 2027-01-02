@@ -209,3 +209,34 @@ def test_pack_is_unchanged(pack, name):
     assert text == (FIXTURES / f"memory_pack_{name}.md").read_text()
     assert tokens == approx_tokens(text) <= CASES[name][1]
     assert "not in full" in text.split("## Left out\n")[1]
+
+
+def test_later_sections_cap_what_other_epics_take(pack):
+    # the facts use up what the owner rules section carries down to them
+    base = _many(500, 60, "fact", "Fact")
+    # together longer than the 10% reserve, so they cannot hide in it
+    rules = _other_epic("e1111111bbbb", "Worker pods", _many(600, 12, "owner_rule", "Rule"))
+    budget = 2000
+
+    text, tokens = pack("coordinator", budget, base, rules, [], EPIC, [])
+
+    assert tokens == approx_tokens(text) <= budget
+
+
+def test_no_open_end_of_another_epic_after_a_base_short_form(pack):
+    def build(base_text):
+        base = _fact(100, "open_point", base_text, days=30)
+        other = _fact(700, "open_point", "A small open end elsewhere", days=20)
+        others = _other_epic("e2222222cccc", "Landing train", [other])
+        return pack("coordinator", 2000, [base], others, [], EPIC, [])[0]
+
+    # longer than the whole budget, so no carry can hold it
+    long_text = "An open question that never fits " * 300
+    text = build(long_text)
+
+    assert f"- m-000000000100 {long_text[:memory_pack.SHORT_TITLE_CHARS]} (open 30d)\n" in text
+    assert "m-000000000700" not in text
+    assert "Landing train" in text.split("## Left out\n")[1]
+    assert ': 1 not in full: search_memory(phrasings=["<your words>"], epic="e2222222cccc"' in text
+    # the control: after a full base line the same open end is shown, so it fits
+    assert "m-000000000700" in build("A short open question")

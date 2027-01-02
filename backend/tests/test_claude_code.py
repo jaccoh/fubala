@@ -405,7 +405,7 @@ def test_headless_argv_carries_effort_for_oauth_only():
         config = HeadlessConfig(
             base_url=None, api_key=TOKEN, model="claude-max/claude-sonnet-5-5", **kw
         )
-        return hx.child_argv("go", config)
+        return hx.child_argv(config)
 
     assert _flag_value(argv(oauth=True, effort="medium"), "--effort") == "medium"
     assert "--effort" not in argv(oauth=True, effort="")

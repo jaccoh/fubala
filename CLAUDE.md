@@ -34,6 +34,9 @@ lifecycle), then `FUBALA-QUICKSTART.md`.
 - State lives in Postgres when `FUBALA_DATABASE_URL` is set (it wins; the memory feature needs
   it), otherwise in SQLite at `FUBALA_DATABASE_PATH`. Runtime
   settings and provider keys are stored in the DB, not in env.
+- A model change needs a new step in `backend/app/migrations.py` (`STEPS`): the baseline is
+  recorded once and does not run again. A step checks before it adds, because the baseline builds
+  from the current models.
 
 ## Deploy (k3s)
 
@@ -43,10 +46,10 @@ lifecycle), then `FUBALA-QUICKSTART.md`.
   dispatches it after its own merges, so every landed story gets an image. The image build skips
   the suite (`--build-arg SKIP_TESTS=1`) when CI verified the same tree (dispatch: `tested_sha`
   has the same tree and a green `ci / test (pull_request)`; push: the push-event CI status turns
-  green within 25 min); any doubt runs the tests. `docker build --target test .` still runs them.
+  green within 75 min); any doubt runs the tests. `docker build --target test .` still runs them.
 - **CI and auto-land.** `.gitea/workflows/ci.yml` runs on the house runners
   (`[self-hosted, amd64]`) on every push to `main` and every PR targeting `main`. It has one job,
-  `test` (the story-verify suite: backend `uv sync --locked && uv run pytest -q`, frontend
+  `test` (the story-verify suite, with `ruff check .` run before pytest: backend `uv sync --locked && uv run pytest -q`, frontend
   `npm ci && npx tsc -b --noEmit && npm run build`), run in a pod like ems's `test.yaml`: a
   `git-clone` initContainer plus the two suites as real `containers:` entries (a Pod with
   initContainers only is invalid Kubernetes and can never start). **The

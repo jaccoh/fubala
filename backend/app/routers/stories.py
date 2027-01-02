@@ -60,6 +60,7 @@ from ..auth import (
 )
 from ..coordinator_lines import gate_coordinator_lines
 from ..db import session_scope
+from ..event_data import read_event_data
 from ..events import bus
 from ..maintenance_epic import get_or_create_maintenance_epic
 from ..models import (
@@ -444,7 +445,7 @@ def _commit_and_publish(db: Session, story: Story, kind: str, data: dict) -> Sto
     )
     target = story_target_branch(db, story)
     db.commit()
-    promote.delete_branch(db, promoted)
+    promote.delete_after_close(db, promoted)
     if kind == "status" and story.status == StoryStatus.DONE and not target:
         review_trigger.mark_dirty(story.project_id)
     project_executor = _project_executor(db, story)
@@ -1951,6 +1952,37 @@ def approve_story(
     touched, approval finishes the story (prep only once ≥1 child story
     links back via depends_on). Code stories at the spec gate need write
     tools enabled (409 otherwise)."""
+    # the fetch of an approve without a worktree runs with no session open, and
+    # before the writes below: closing the session later would commit or lose them
+    ctx = snapshot = root = fetched = None
+    with session_scope(request.app.state.engine) as db:
+        story = db.get(Story, story_id)
+        if (
+            story is not None
+            and (story.kind or StoryKind.CODE) == StoryKind.CODE
+            and story.status == StoryStatus.HUMAN_REVIEW
+            and story.base_ref
+            and not finish.is_parked(story)
+            and story.pr_index is not None
+        ):
+            project = db.get(Project, story.project_id) if story.project_id else None
+            if (
+                project is not None
+                and project.delivery == ProjectDelivery.PUSH
+                and not workspaces.worktree_exists(project.root, story_id)
+            ):
+                root = project.root
+                snapshot = _head_snapshot(story)
+                try:
+                    ctx = finish.head_context(db, story)
+                except (workspaces.RemoteError, forge_errors.PullRequestError) as e:
+                    fetched = e
+    if ctx is not None:
+        try:
+            fetched = finish.fetch_head(ctx)
+        except (workspaces.RemoteError, forge_errors.PullRequestError) as e:
+            # raised at the landing, so the other gates still answer first
+            fetched = e
     with session_scope(request.app.state.engine) as db:
         story = _get_story(db, story_id)
         _refuse_task(story)
@@ -1962,6 +1994,15 @@ def approve_story(
             raise HTTPException(
                 status_code=409,
                 detail=f"only stories in human review can be approved (story is {story.status})",
+            )
+        # checked here: `_close_if_pr_merged` may restore a worktree later
+        if snapshot is not None and (
+            _head_snapshot(story) != snapshot
+            or workspaces.worktree_exists(root, story_id)
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="cannot approve: the story changed during the fetch; approve again",
             )
         if finish.is_parked(story):
             # the code may be unverified and unreviewed
@@ -2036,16 +2077,9 @@ def approve_story(
             kind = story.kind or StoryKind.CODE
             story.spec_rejects = 0  # a human approved the spec: reject loop over
             record_event(db, story.id, "spec_approved", {"by": payload.by})
-            children: list[Story] = []
+            children: list[str] = []
             if kind == StoryKind.PREP:
-                # Python-side parse of depends_on (NOT a SQL substring match,
-                # which would false-positive on id prefixes) — a child is any
-                # story whose depends_on list contains this id.
-                children = [
-                    candidate
-                    for candidate in db.exec(select(Story)).all()
-                    if story_id in json.loads(candidate.depends_on or "[]")
-                ]
+                children = unblock.dependent_ids(db, {story_id})
                 if not children:
                     raise HTTPException(
                         status_code=409,
@@ -2103,6 +2137,7 @@ def approve_story(
                 payload.override_verify,
                 payload.justification,
                 actor=actor_fields(request),
+                fetched=fetched,
             )
 
         from ..guardrails import ToolPolicy
@@ -2131,6 +2166,17 @@ def approve_story(
         )
 
 
+def _head_snapshot(story: Story) -> tuple:
+    """What must not change while the approved head is fetched."""
+    return (
+        story.base_ref,
+        story.pushed_sha,
+        story.approved_sha,
+        story.code_reject_head,
+        story.pr_index,
+    )
+
+
 def _land_executed_story(
     engine,
     background_tasks,
@@ -2143,6 +2189,7 @@ def _land_executed_story(
     *,
     conflict_round: bool = False,
     actor: dict[str, str] | None = None,
+    fetched: str | Exception | None = None,
 ) -> StoryOut:
     """The code gate's landing branch, shared by the HTTP endpoint and the
     auto gate (which passes approved_by="auto (gate)" and never an override).
@@ -2238,6 +2285,7 @@ def _land_executed_story(
                 story_id,
                 "note",
                 {
+                    "feedback": False,
                     "reason": f"verify override approved: {justification}",
                     "by": approved_by,
                 },
@@ -2276,6 +2324,7 @@ def _land_executed_story(
             push_project,
             approved_by,
             conflict_round=conflict_round,
+            fetched=fetched,
         )
     # resolved before discard, which may clear the story's git config
     target = story_target_branch(db, story)
@@ -2405,11 +2454,20 @@ def _note_approved_files(db: Session, story: Story, project_root: str, sha: str)
 
 
 def _approve_fetched_branch(
-    db: Session, story: Story, prev: str, approved_by: str | None
+    db: Session,
+    story: Story,
+    prev: str,
+    approved_by: str | None,
+    fetched: str | Exception | None = None,
 ) -> None:
-    """Approve again without a worktree: the fetched tip of the story branch."""
+    """Approve again without a worktree: the fetched tip of the story branch.
+
+    `fetched` is the tip, or the fetch error, of a fetch the caller already
+    ran; without it the fetch runs here."""
     try:
-        head = finish.fetched_head(db, story)
+        if isinstance(fetched, Exception):
+            raise fetched
+        head = finish.fetched_head(db, story) if fetched is None else fetched
         finish.check_approval(db, story, head)
     except workspaces.NoOwnWorkError:
         _refuse_no_work(db, story, prev, approved_by)
@@ -2495,6 +2553,7 @@ def _approve_push(
     approved_by: str | None,
     *,
     conflict_round: bool = False,
+    fetched: str | Exception | None = None,
 ) -> StoryOut:
     """Push-mode approval: push `fubala/<story>` to the remote (plus an
     optional Gitea pull request) instead of merging into the root checkout.
@@ -2524,7 +2583,7 @@ def _approve_push(
     if story.pr_index is not None and not workspaces.worktree_exists(
         project.root, story_id
     ):
-        _approve_fetched_branch(db, story, prev, approved_by)
+        _approve_fetched_branch(db, story, prev, approved_by, fetched)
         if (story.error or "").startswith("land failed: main moved during land"):
             # main moved under a green suite: a bare re-enter would read the
             # same red head again, so update the branch first (the helper
@@ -2713,6 +2772,7 @@ def _deliver_push_inner(
                     "adopted_worktree_head": True,
                     "from_branch": getattr(pushed, "head_branch", "") or "(detached)",
                     "pushed_sha": pushed_sha,
+                    "feedback": False,
                     "reason": (
                         "story branch adopted the worktree HEAD "
                         f"({getattr(pushed, 'head_branch', '') or 'detached'}) "
@@ -3254,14 +3314,15 @@ def reject_story(story_id: str, payload: RejectBody, request: Request) -> StoryO
         # update_story never writes this column).
         story.human_rejected = True
         finish.clear_approval(story)
+        story.approved_by = None
         gate_decisions.record(
             db, story.id, "reject", gate, payload.by, actor_fields(request),
             reason=payload.reason,
         )  # fmt: skip
-        _commit_and_publish(db, story, "status", {"from": prev, "to": story.status})
         # the gate marker rides as a SEPARATE event: the reason event must
         # stay exactly {reason, by} so `_reject_feedback` / `prev_feedback`
-        # never mistake bookkeeping for a gripe
+        # never mistake bookkeeping for a gripe. Both must be recorded before
+        # the commit: a pickup can follow it at once
         if gate == "code":
             record_event(
                 db,
@@ -3275,6 +3336,7 @@ def reject_story(story_id: str, payload: RejectBody, request: Request) -> StoryO
                 },
             )
         record_event(db, story.id, "note", {"reason": payload.reason, "by": payload.by})
+        _commit_and_publish(db, story, "status", {"from": prev, "to": story.status})
         return _effective_out(db, story)
 
 
@@ -3337,7 +3399,7 @@ def _cascade_restore_target(db: Session, dependent: Story) -> str | None:
     ).all()
     cascade = None
     for event in reversed(events):
-        if event.kind == "status" and unblock.event_data(event).get("to") in (
+        if event.kind == "status" and read_event_data(event.data).get("to") in (
             StoryStatus.FAILED,
             StoryStatus.BLOCKED,
         ):
@@ -3345,7 +3407,7 @@ def _cascade_restore_target(db: Session, dependent: Story) -> str | None:
             break
     if cascade is None:
         return None
-    cascade_data = unblock.event_data(cascade)
+    cascade_data = read_event_data(cascade.data)
     restored = cascade_data.get("resume_to") or cascade_data.get("from")
     if restored not in (StoryStatus.BACKLOG, StoryStatus.QUEUED):
         return None
@@ -3355,7 +3417,7 @@ def _cascade_restore_target(db: Session, dependent: Story) -> str | None:
         if (
             event.kind == "note"
             and event.id > cascade.id
-            and unblock.event_data(event).get("edited") is True
+            and read_event_data(event.data).get("edited") is True
         ):
             return None  # PATCHed since the cascade
     for dep_id in json.loads(dependent.depends_on or "[]"):
@@ -3382,15 +3444,11 @@ def _reopen_cascade_dependents(
     """
     visited = _visited if _visited is not None else set()
     visited.add(retried.id)
-    # Python-side parse of depends_on (mirrors the prep scan in approve_story,
-    # NOT a SQL substring match, which would false-positive on id prefixes)
-    candidates = [
-        candidate
-        for candidate in db.exec(select(Story)).all()
-        if retried.id in json.loads(candidate.depends_on or "[]")
-    ]
-    for dependent in candidates:
-        if dependent.id in visited:
+    for dependent_id in unblock.dependent_ids(db, {retried.id}):
+        if dependent_id in visited:
+            continue
+        dependent = db.get(Story, dependent_id)
+        if dependent is None:
             continue
         restored = _cascade_restore_target(db, dependent)
         if restored is None:
@@ -3448,8 +3506,9 @@ def _refuse_changed_tree(engine, story_id: str, project_id: str | None, verify: 
     comparison after verify. Git runs outside any session (pool rule)."""
     wt = workspaces.worktree_path(_retry_project_root(engine, project_id), story_id)
     try:
+        tree = workspaces.worktree_tree(wt)  # raises for a missing worktree
         same = not workspaces.merge_in_progress(wt) and (
-            verify is None or workspaces.worktree_tree(wt) == json.loads(verify)["tree"]
+            verify is None or tree == json.loads(verify)["tree"]
         )
     except (workspaces.WorkspaceError, OSError, ValueError, KeyError, TypeError):
         same = False
@@ -3984,6 +4043,7 @@ def _update_branch_and_reland(
             )
             rerun_note: dict = {
                 "delivery": "push",
+                "feedback": False,
                 "retry_land": True,
                 "up_to_date": True,
                 "pr_index": story.pr_index,
@@ -4208,7 +4268,13 @@ def unland_story(
                 db,
                 story_id,
                 "note",
-                {"unland": True, "by": payload.by, "pr_index": None, "reason": "no pull request"},
+                {
+                    "unland": True,
+                    "by": payload.by,
+                    "pr_index": None,
+                    "feedback": False,
+                    "reason": "no pull request",
+                },
             )
             return _commit_and_publish(
                 db,

@@ -14,6 +14,7 @@ from typing import Any
 from sqlmodel import Session, select
 
 from . import workspaces
+from .db import session_scope
 from .epic_tasks import open_tasks
 from .models import (
     Epic,
@@ -36,7 +37,7 @@ def _log(db: Session, epic_id: str, kind: str, data: dict[str, Any]) -> None:
 def on_story_done(db: Session, story: Story) -> dict[str, Any] | None:
     """Call at every DONE site, before the commit. Closes the prototype epic
     of a promote story and returns the branch-deletion arguments for
-    `delete_branch` (call it after the commit), or None."""
+    `delete_after_close` or `delete_branch` (call it after the commit), or None."""
     epic_id = story.promote_of_epic
     if not epic_id:
         return None
@@ -88,16 +89,40 @@ def delete_branch(db: Session, args: dict[str, Any] | None) -> None:
     work: every caller is already a sync function off the event loop."""
     if not args:
         return
+    kind, data = _delete_ref(args)
+    _log(db, args["epic_id"], kind, data)
+    db.commit()
+
+
+def delete_after_close(db: Session, args: dict[str, Any] | None) -> None:
+    """`delete_branch` once the `session_scope` of `db` has closed, so no git
+    runs with it open. A plain Session has no such hook: delete at once."""
+    if not args:
+        return
+    callbacks = db.info.get("after_close")
+    if callbacks is None:
+        delete_branch(db, args)
+        return
+    engine = db.get_bind()
+
+    def cleanup() -> None:
+        kind, data = _delete_ref(args)
+        with session_scope(engine) as after:
+            _log(after, args["epic_id"], kind, data)
+
+    callbacks.append(cleanup)
+
+
+def _delete_ref(args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """The git part: the event kind and data of the deletion. No session."""
     try:
         sha = workspaces.delete_target_branch(
             args["root"], args["target"], delivery=args["delivery"], repo_row=args["repo"]
         )
-        kind, data = "promote_branch_deleted", {"target_branch": args["target"], "tip_sha": sha}
+        return "promote_branch_deleted", {"target_branch": args["target"], "tip_sha": sha}
     except Exception as e:  # noqa: BLE001 - the story is done either way
         log.warning("promote: deleting %s failed: %s", args["target"], e)
-        kind, data = "promote_branch_delete_failed", {
+        return "promote_branch_delete_failed", {
             "target_branch": args["target"],
             "error": str(e),
         }
-    _log(db, args["epic_id"], kind, data)
-    db.commit()

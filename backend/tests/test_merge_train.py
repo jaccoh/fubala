@@ -1766,6 +1766,35 @@ def test_tests_failed_in_ci_bounces_a_one_member_batch(tmp_path, monkeypatch):
         _stop_server(server)
 
 
+def test_ci_log_tail_redacts_a_password_behind_a_colour_code(tmp_path, monkeypatch):
+    value = "v" * 24
+    server = _fake_train_gitea()
+    client = None
+    try:
+        client, project, _repo, _bare = _make_train(
+            tmp_path, monkeypatch, server, window=1
+        )
+        t = Train(client, server, project["id"])
+        sid = _run_story(client, project["id"])
+        batch = _depart(t, 1, what="the batch to open")
+        _fail_job_log(
+            server, batch["head_sha"], f"{RUN_3549_LOG}\n\x1b[31mpassword={value}\x1b[0m\n"
+        )
+        t.seed_batch_pr("failure", "Failing after 61s")
+        wait_for_condition(
+            lambda: client.get(f"/api/v1/stories/{sid}").json()["status"]
+            == "human_review",
+            what="the bounce",
+        )
+        note = next(n for n in t.story(sid)["_notes"] if "log_tail" in n)
+        assert "password=[REDACTED]" in note["log_tail"]
+        assert value not in note["log_tail"]
+    finally:
+        if client:
+            _close_clients(client)
+        _stop_server(server)
+
+
 def test_tests_failed_in_ci_bisects_a_two_member_batch(tmp_path, monkeypatch):
     server = _fake_train_gitea()
     client = None
@@ -2316,3 +2345,41 @@ def test_classify_no_room_only_on_output_lines(logs, want):
     from app import train
 
     assert train._classify_ci_failure("f", logs) == want
+
+
+@pytest.mark.parametrize("kind", ["pytest", "code", "infra"])
+def test_merge_train_stores_ci_log_text_redacted(tmp_path, monkeypatch, kind):
+    from app import train as train_module
+
+    # no retries: the infra failure bounces at once, with its log tail
+    monkeypatch.setattr(train_module, "INFRA_RETRY_CAP", 0)
+    token = "fubal_" + "a" * 30
+    log = {
+        "pytest": f"FAILED tests/a.py::test_one[{token}] - boom\n1 failed in 1.00s\n",
+        "code": (CI_LOGS / "run_4327.log").read_text() + f"\nkey {token}\n",
+        "infra": f"key {token}\nTimeout waiting for test pod to start\n",
+    }[kind]
+    server = _fake_train_gitea()
+    client = None
+    try:
+        client, project, _repo, _bare = _make_train(
+            tmp_path, monkeypatch, server, window=1
+        )
+        t = Train(client, server, project["id"])
+        sid = _run_story(client, project["id"])
+        batch = _depart(t, 1, what="the batch to open")
+        _fail_job_log(server, batch["head_sha"], log)
+        t.seed_batch_pr("failure", "Failing after 15s")
+        wait_for_condition(
+            lambda: client.get(f"/api/v1/stories/{sid}").json()["status"]
+            == "human_review",
+            what="the bounce",
+        )
+        story = t.story(sid)
+        stored = json.dumps([story["error"], story["_notes"], t.batches()])
+        assert "[REDACTED:fubala-token]" in stored
+        assert "fubal_" not in stored
+    finally:
+        if client:
+            _close_clients(client)
+        _stop_server(server)

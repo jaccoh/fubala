@@ -24,6 +24,7 @@ if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
 from app.db import _pg_url, init_db  # noqa: E402
+from app.migrations import schema_migrations  # noqa: E402
 
 BATCH = 1000
 NULL_MARK = "\x00NULL"
@@ -98,6 +99,7 @@ def sorted_tables() -> list[Table]:
 
 def check_tables(sqlite_engine: Engine, tables: list[Table]) -> None:
     present = {n for n in inspect(sqlite_engine).get_table_names() if not n.startswith("sqlite_")}
+    present.discard(schema_migrations.name)  # the target keeps its own record
     known = {t.name for t in tables}
     extra = sorted(present - known)
     if extra:
@@ -113,6 +115,9 @@ def copy(sqlite_engine: Engine, pg_engine: Engine, tables: list[Table]) -> None:
     names = ", ".join(quote(t.name) for t in tables)
     with pg_engine.begin() as pg, sqlite_engine.connect() as src:
         pg.execute(text(f"TRUNCATE {names} RESTART IDENTITY CASCADE"))
+        # unmarked: the next start runs the baseline on the copied data
+        if inspect(pg).has_table(schema_migrations.name):
+            pg.execute(schema_migrations.delete())
         for table in tables:
             try:
                 result = src.execution_options(stream_results=True, yield_per=BATCH).execute(

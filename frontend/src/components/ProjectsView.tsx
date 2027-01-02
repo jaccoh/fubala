@@ -314,6 +314,11 @@ export function ProjectCard({ project }: { project: Project }) {
           placeholder="e.g. cd backend_root && uv run pytest -q"
           className="mt-1 w-full rounded-lg border border-zinc-700/70 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-200 placeholder-zinc-600 outline-none focus:border-zinc-500"
         />
+        {project.verify_command_set === false && (
+          <span className="mt-1 block text-[10px] text-amber-400">
+            No verify command: the automatic code gate leaves every code story to a human.
+          </span>
+        )}
       </label>
 
       <label className="mt-2 block">

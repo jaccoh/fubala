@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from app.review_evidence import CHECKLIST_ITEMS
+from app.review_evidence import CHECKLIST_ITEMS, parse_mutations
 
 PROMPT = Path(__file__).resolve().parent.parent / "prompts" / "code_reviewer.md"
 
@@ -54,3 +54,12 @@ def test_move_check_and_static_findings_explained():
         "semgrep",
     ):
         assert term in text
+
+
+def test_mutations_example_names_real_files_from_the_repository_root():
+    root = PROMPT.parents[2]
+    _found, entries = parse_mutations(_text())
+    assert any(e.get("tests") for e in entries)
+    for entry in entries:
+        for name in (entry["path"], *entry.get("tests", [])):
+            assert not Path(name).is_absolute() and (root / name).is_file(), name

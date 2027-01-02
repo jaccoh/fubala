@@ -147,6 +147,22 @@ async def use(runner, sid: str, ex, order: list, **kw) -> None:
         await asyncio.to_thread(ex.close)
 
 
+def block_later_attempts(ex) -> threading.Event:
+    """The first attempt in the slot runs, later ones wait for the event."""
+    go = threading.Event()
+    attempt = ex.prepare_in_wait
+    calls: list[None] = []
+
+    def gated() -> None:
+        calls.append(None)
+        if len(calls) > 1:
+            assert go.wait(WAIT)
+        attempt()
+
+    ex.prepare_in_wait = gated
+    return go
+
+
 # ---- the call sites ----------------------------------------------------------
 
 
@@ -301,8 +317,6 @@ def test_a_disabled_executor_with_cap_0_still_requeues(tmp_path, when):
 def test_a_later_waiter_never_takes_the_room_of_a_parked_one(
     tmp_path, monkeypatch, case
 ):
-    # A looks again only when the test says so: room appears before its poll
-    monkeypatch.setattr(runner_mod, "POD_ROOM_POLL_S", 0.3)
     slots = 2 if case == "max_slots" else 1
     runner, _root = setup(tmp_path, slots=slots)
     fields = {}
@@ -317,6 +331,8 @@ def test_a_later_waiter_never_takes_the_room_of_a_parked_one(
     kube = RoomKube(room=0)
     a_ex, b_ex = executor(runner, a, kube), executor(runner, b, kube)
     order: list[str] = []
+    # A looks again only when the test says so: room appears before its next look
+    a_looks = block_later_attempts(a_ex)
 
     async def scenario() -> None:
         kw = {"short": case == "short"}
@@ -337,9 +353,12 @@ def test_a_later_waiter_never_takes_the_room_of_a_parked_one(
             await until(parked(runner, a))
             kube.room = 1
             second = asyncio.create_task(use(runner, b, b_ex, order, **kw))
-        await until(lambda: room_notes(runner, b) and parked(runner, b)())
-        assert room_notes(runner, b) == [f"waiting for pod room: behind parked story {a}"]
-        assert b_ex.pod_name is None
+        try:
+            await until(lambda: room_notes(runner, b) and parked(runner, b)())
+            assert room_notes(runner, b) == [f"waiting for pod room: behind parked story {a}"]
+            assert b_ex.pod_name is None
+        finally:
+            a_looks.set()
         await asyncio.wait_for(asyncio.gather(first, second), WAIT)
 
     asyncio.run(scenario())
@@ -347,20 +366,23 @@ def test_a_later_waiter_never_takes_the_room_of_a_parked_one(
     assert order == [a, b]
 
 
-def test_an_urgent_newcomer_tries_before_a_normal_parked_story(tmp_path, monkeypatch):
-    monkeypatch.setattr(runner_mod, "POD_ROOM_POLL_S", 0.3)
+def test_an_urgent_newcomer_tries_before_a_normal_parked_story(tmp_path):
     runner, _root = setup(tmp_path)
     a = add_story(runner, "a", StoryStatus.EXECUTING)
     b = add_story(runner, "b", StoryStatus.EXECUTING, priority=StoryPriority.URGENT)
     kube = RoomKube(room=0)
     a_ex, b_ex = executor(runner, a, kube), executor(runner, b, kube)
     order: list[str] = []
+    a_looks = block_later_attempts(a_ex)
 
     async def scenario() -> None:
         first = asyncio.create_task(use(runner, a, a_ex, order))
         await until(parked(runner, a))
         kube.room = 1
-        await asyncio.wait_for(use(runner, b, b_ex, order), WAIT)
+        try:
+            await asyncio.wait_for(use(runner, b, b_ex, order), WAIT)
+        finally:
+            a_looks.set()
         await asyncio.wait_for(first, WAIT)
 
     asyncio.run(scenario())
@@ -398,6 +420,142 @@ def test_a_parked_story_at_its_cap_does_not_block_another_project(tmp_path):
     asyncio.run(scenario())
 
     assert order == [c, a]
+
+
+def test_a_full_fallback_cap_parks_and_retries_at_the_fallback_pause(
+    tmp_path, monkeypatch
+):
+    # only the fallback pause can bring the story back within the test
+    monkeypatch.setattr(runner_mod, "POD_ROOM_POLL_S", 3600)
+    runner, _root = setup(tmp_path)
+    a = add_story(runner, "a", StoryStatus.EXECUTING)
+    kube = RoomKube(room=1)
+    kube.node = "stor01"  # the backend's node
+    ex = executor(runner, a, kube, worker_fallback_parallel=1)
+    pods._FALLBACK_HELD.add("other")
+    order: list[str] = []
+
+    async def scenario() -> None:
+        task = asyncio.create_task(use(runner, a, ex, order))
+        await until(parked(runner, a))
+        assert not task.done()
+        pods.release_fallback("other")
+        await asyncio.wait_for(task, WAIT)
+
+    asyncio.run(scenario())
+
+    assert order == [a]
+    (note,) = room_notes(runner, a)
+    assert "fallback" in note
+    assert requeues(runner, a) == []
+
+
+def test_another_error_while_parked_ends_the_wait_with_the_slot(tmp_path, caplog):
+    runner, _root = setup(tmp_path)
+    a = add_story(runner, "a", StoryStatus.EXECUTING)
+    kube = RoomKube(room=0)
+    ex = executor(runner, a, kube)
+    broken = threading.Event()
+    attempt = ex.prepare_in_wait
+
+    def prepare_in_wait() -> None:
+        if broken.is_set():
+            raise RuntimeError("boom")
+        attempt()
+
+    ex.prepare_in_wait = prepare_in_wait
+    held: list[tuple[list[str], str | None]] = []
+
+    async def body() -> None:
+        async with runner._test_slot(a, executor=ex):
+            held.append((runner._test_pool.holders(), ex.pod_name))
+
+    async def scenario() -> None:
+        task = asyncio.create_task(body())
+        await until(parked(runner, a))
+        broken.set()
+        await asyncio.wait_for(task, WAIT)
+
+    asyncio.run(scenario())
+
+    assert held == [([a], None)]
+    assert any(
+        r.levelname == "WARNING" and a in r.getMessage() and "boom" in r.getMessage()
+        for r in caplog.records
+    )
+    assert runner._test_pool.holders() == [] == runner._test_pool.waiting()
+
+
+def test_a_pod_that_ends_in_the_wait_to_resume_parks_the_story_again(tmp_path):
+    runner, _root = setup(tmp_path)
+    a = add_story(runner, "a", StoryStatus.EXECUTING)
+    kube = RoomKube(room=0)
+    ex = executor(runner, a, kube)
+    live: list[bool] = []
+
+    async def body() -> None:
+        async with runner._test_slot(a, executor=ex):
+            live.append(ex.pod_name in kube.live() and ex.pod_name not in kube.ended)
+            await asyncio.to_thread(ex.close)
+
+    async def scenario() -> None:
+        task = asyncio.create_task(body())
+        await until(parked(runner, a))
+        await runner._test_pool.acquire("holder")
+        kube.room = 1
+        # A made its pod and now queues for the slot
+        await until(
+            lambda: any(w.story_id == a and not w.parked for w in runner._test_pool._waiters)
+        )
+        kube.ended.update(kube.live())
+        kube.room = 0
+        runner._test_pool.release("holder")
+        await until(parked(runner, a))
+        assert not task.done()
+        kube.room = 1
+        await asyncio.wait_for(task, WAIT)
+
+    asyncio.run(scenario())
+
+    assert live == [True]
+    assert len(room_notes(runner, a)) == 1
+
+
+def test_no_leader_is_noted_as_the_project_cap(tmp_path, monkeypatch):
+    runner, _root = setup(tmp_path, slots=2)
+    with Session(runner.engine) as db:
+        project = Project(name="p", root=str(tmp_path), max_slots=1)
+        db.add(project)
+        db.commit()
+        pid = project.id
+    a = add_story(runner, "a", StoryStatus.EXECUTING, project_id=pid)
+    kube = RoomKube(room=1)
+    ex = executor(runner, a, kube)
+    order: list[str] = []
+    granted = runner._after_test_grant
+
+    async def after_grant(sid: str, queued_at: float) -> None:
+        await granted(sid, queued_at)
+        if "h" not in runner._test_pool.holders():
+            # as if the cap was raised between the two grants
+            await runner._test_pool.acquire("h", project_id=pid, max_slots=None)
+
+    monkeypatch.setattr(runner, "_after_test_grant", after_grant)
+
+    async def scenario() -> None:
+        task = asyncio.create_task(use(runner, a, ex, order))
+        await until(parked(runner, a))
+        monkeypatch.setattr(runner, "_after_test_grant", granted)
+        assert not task.done()
+        runner._test_pool.release("h")
+        await asyncio.wait_for(task, WAIT)
+
+    asyncio.run(scenario())
+
+    assert order == [a]
+    assert room_notes(runner, a) == [
+        "waiting for pod room: the project is at its slot cap"
+    ]
 
 
 # ---- cancel, drain, watchdog --------------------------------------------------
@@ -516,3 +674,222 @@ def test_a_long_parked_wait_is_not_cancelled_by_the_watchdog(tmp_path, monkeypat
     asyncio.run(scenario())
 
     assert order == [a]
+
+
+# ---- taking an idle pod -------------------------------------------------------
+
+
+def deleted_reasons(log: list, sid: str) -> list[str]:
+    return [d["reason"] for s, kind, d in log if s == sid and kind == "pod_deleted"]
+
+
+async def queue_asker(runner, root, kube):
+    """A story without a pod, first in line behind a holder of the only test
+    slot. Urgent, so it stays ahead of the waiters queued after it."""
+    await runner._test_pool.acquire("holder")
+    sid, _wt = story(runner, root, "asker", priority=StoryPriority.URGENT)
+    ex = executor(runner, sid, kube)
+    go = asyncio.Event()
+
+    async def hold() -> None:
+        async with runner._test_slot(sid, executor=ex):
+            await go.wait()
+            await asyncio.to_thread(ex.close)
+
+    task = asyncio.create_task(hold())
+    await until(lambda: sid in runner._test_pool.waiting())
+    return sid, ex, go, task
+
+
+async def queue_blocker(runner) -> asyncio.Task:
+    """Takes the slot when the asker parks, so that no waiter gets its turn."""
+    task = asyncio.create_task(runner._test_pool.acquire("next", urgent=True))
+    await until(lambda: "next" in runner._test_pool.waiting())
+    return task
+
+
+async def idle_waiters(runner, root, kube, *urgent: bool):
+    """Stories with a live pod queued for the test slot."""
+    log: list = []
+    order: list[str] = []
+    waiters = []
+    for n, is_urgent in enumerate(urgent):
+        priority = StoryPriority.URGENT if is_urgent else StoryPriority.NORMAL
+        sid, wt = story(runner, root, f"w{n}", priority=priority)
+        ex = executor(runner, sid, kube)
+        ex._on_pod_event = lambda kind, data, sid=sid: log.append((sid, kind, data))
+        await asyncio.to_thread(ex.prepare)
+        task = asyncio.create_task(use(runner, sid, ex, order))
+        await until(lambda sid=sid: sid in runner._test_pool.waiting())
+        waiters.append((sid, wt, ex, task))
+    return waiters, order, log
+
+
+async def finish(kube, *tasks) -> None:
+    kube.room = 10
+    await asyncio.wait_for(asyncio.gather(*tasks), WAIT)
+
+
+@pytest.mark.parametrize(
+    ("urgent", "victim"),
+    [((False, False, False), 2), ((False, False, True), 1)],
+    ids=["last in line", "by rank, not arrival"],
+)
+def test_a_full_quota_takes_the_pod_furthest_from_its_turn(tmp_path, urgent, victim):
+    runner, root = setup(tmp_path)
+    kube = RoomKube(room=3)
+
+    async def scenario() -> None:
+        _sid, asker_ex, go, asking = await queue_asker(runner, root, kube)
+        waiters, order, log = await idle_waiters(runner, root, kube, *urgent)
+        line = [w[0] for w in waiters]
+        runner._test_pool.release("holder")
+        await until(lambda: asker_ex.node_name is not None)
+        taken, _wt, taken_ex, _task = waiters[victim]
+        assert len(kube.deleted) == 1
+        assert deleted_reasons(log, taken) == ["returned_in_wait"]
+        assert taken_ex.pod_name is None
+        assert runner._test_pool.waiting() == line
+        kube.room = 10
+        go.set()
+        await finish(kube, asking, *(w[3] for w in waiters))
+        turn = [line[i] for i in ((2, 0, 1) if urgent[2] else (0, 1, 2))]
+        assert order == turn  # and `use` saw a (new) pod for each of them
+        assert len(kube.created) == 5  # three waiters, the asker, one again
+
+    asyncio.run(scenario())
+
+
+def test_a_taken_pod_gets_no_kept_note_from_the_timer(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner_mod, "POD_RETURN_WAIT_S", 0.3)
+    runner, root = setup(tmp_path)
+    kube = RoomKube(room=1)
+
+    async def scenario() -> None:
+        _sid, asker_ex, go, asking = await queue_asker(runner, root, kube)
+        waiters, _order, _log = await idle_waiters(runner, root, kube, False)
+        sid, _wt, _ex, task = waiters[0]
+        runner._test_pool.release("holder")
+        await until(lambda: asker_ex.node_name is not None)
+        await asyncio.sleep(0.5)  # past the timer, still waiting
+        assert room_notes(runner, sid) == [] and len(kube.deleted) == 1
+        go.set()
+        await finish(kube, asking, task)
+        assert room_notes(runner, sid) == [] and len(kube.created) == 3
+
+    asyncio.run(scenario())
+
+
+def test_a_stale_quota_costs_only_one_pod(tmp_path):
+    runner, root = setup(tmp_path)
+
+    class StaleKube(RoomKube):
+        stale = 6  # reads that still count the deleted pod
+
+        def read_resource_quota(self, name):
+            quota = super().read_resource_quota(name)
+            if self.deleted and self.stale:
+                self.stale -= 1
+                quota["used"]["pods"] = str(self.room)
+            return quota
+
+    kube = StaleKube(room=3)
+
+    async def scenario() -> None:
+        _sid, asker_ex, go, asking = await queue_asker(runner, root, kube)
+        blocker = await queue_blocker(runner)
+        waiters, _order, log = await idle_waiters(runner, root, kube, False, False, False)
+        runner._test_pool.release("holder")
+        await until(lambda: asker_ex.node_name is not None)
+        assert kube.stale == 0 and len(kube.deleted) == 1
+        assert deleted_reasons(log, waiters[2][0]) == ["returned_in_wait"]
+        await blocker
+        go.set()
+        runner._test_pool.release("next")
+        await finish(kube, asking, *(w[3] for w in waiters))
+
+    asyncio.run(scenario())
+
+
+def _busy(runner, sid, wt, ex, monkeypatch):
+    locked, free = threading.Event(), threading.Event()
+
+    def command() -> None:
+        with ex._lock:
+            locked.set()
+            free.wait(WAIT)
+
+    thread = threading.Thread(target=command)
+    thread.start()
+    assert locked.wait(WAIT)
+
+    def stop() -> None:
+        free.set()
+        thread.join(WAIT)
+
+    return stop
+
+
+def _uncommitted(runner, sid, wt, ex, monkeypatch):
+    (wt / "new.txt").write_text("not committed\n")
+
+
+def _differs(runner, sid, wt, ex, monkeypatch):
+    ex.mode, ex._synced_sha = "pod", "abc"
+    monkeypatch.setattr(ex, "_tree_of", lambda directory: "other")
+
+
+def _marked(runner, sid, wt, ex, monkeypatch):
+    runner._pod_kept.add(sid)
+
+
+def _ended(runner, sid, wt, ex, monkeypatch):
+    ex._kube.ended.add(ex.pod_name)
+
+
+@pytest.mark.parametrize("spoil", [_busy, _uncommitted, _differs, _marked, _ended])
+def test_a_pod_that_cannot_be_taken_stays(tmp_path, monkeypatch, spoil):
+    runner, root = setup(tmp_path)
+    kube = RoomKube(room=1)
+
+    async def scenario() -> None:
+        asker, _asker_ex, go, asking = await queue_asker(runner, root, kube)
+        blocker = await queue_blocker(runner)
+        waiters, _order, _log = await idle_waiters(runner, root, kube, False)
+        sid, wt, ex, task = waiters[0]
+        stop = spoil(runner, sid, wt, ex, monkeypatch)
+        runner._test_pool.release("holder")
+        await until(lambda: room_notes(runner, asker) and parked(runner, asker)())
+        await asyncio.sleep(0.05)  # some polls
+        assert kube.deleted == [] and ex.pod_name is not None
+        assert room_notes(runner, sid) == []
+        assert (sid in runner._pod_kept) == (spoil not in (_busy, _ended))
+        if stop is not None:
+            stop()
+        kube.room = 10
+        await blocker
+        go.set()
+        runner._test_pool.release("next")
+        await finish(kube, asking, task)
+        assert sid not in runner._pod_kept
+
+    asyncio.run(scenario())
+
+
+def test_the_next_furthest_pod_goes_when_the_furthest_cannot(tmp_path):
+    runner, root = setup(tmp_path)
+    kube = RoomKube(room=2)
+
+    async def scenario() -> None:
+        _sid, asker_ex, go, asking = await queue_asker(runner, root, kube)
+        waiters, _order, log = await idle_waiters(runner, root, kube, False, False)
+        _uncommitted(runner, waiters[1][0], waiters[1][1], waiters[1][2], None)
+        runner._test_pool.release("holder")
+        await until(lambda: asker_ex.node_name is not None)
+        assert len(kube.deleted) == 1
+        assert deleted_reasons(log, waiters[0][0]) == ["returned_in_wait"]
+        assert waiters[1][2].pod_name is not None
+        go.set()
+        await finish(kube, asking, *(w[3] for w in waiters))
+
+    asyncio.run(scenario())

@@ -510,6 +510,8 @@ export interface Project {
   root: string;
   extra_paths: string[];
   verify_command: string | null;
+  /** False when neither the project nor the app setting has a verify command. */
+  verify_command_set?: boolean;
   enabled: boolean;
   /** Actor allowed to triage Intake stories; unset means any actor may. */
   coordinator?: string | null;

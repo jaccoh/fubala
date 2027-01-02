@@ -586,6 +586,27 @@ def test_a_landed_story_appears_once_with_the_higher_hit(client):
     assert f"(fact {fact_id} [doubtful])" in out and "doubtful: because" in out
 
 
+def test_a_retired_landing_comes_after_a_live_fact(client):
+    res = _post(client, "walrus decision")
+    assert res.status_code == 201, res.text
+    retired = _landing(client, "Landed: walrus pelican", story_id="gone", state="retired")
+    found = _found(client, "walrus pelican", sources="facts")
+    assert found == [("fact", res.json()["id"]), ("fact", retired)]
+
+
+def test_a_retired_landing_marks_its_storys_text_and_gives_way_to_a_current_one(client):
+    _add(client, _story("s1", "Ferry", description="ferry harbour tide"))
+    _index(client)
+    retired = _landing(client, "Landed: ferry", story_id="s1", day=2, state="retired")
+    (hit,) = _search(client, "ferry harbour tide")["hits"]
+    assert (hit["type"], hit["id"], hit["fact_id"]) == ("story", "s1", retired)
+    assert hit["fact_state"] == "retired"
+    # older than the retired one: the state decides, not the date
+    current = _landing(client, "Landed: ferry", story_id="s1", day=1)
+    (hit,) = _search(client, "ferry harbour tide")["hits"]
+    assert (hit["type"], hit["fact_id"], hit["fact_state"]) == ("story", current, "current")
+
+
 @pytest.mark.parametrize("higher", ["fact", "text"])
 def test_checked_facts_do_not_push_a_landed_story_out(client, higher):
     for topic in ("harbour", "invoice", "kettle", "lantern", "meadow", "quartz"):

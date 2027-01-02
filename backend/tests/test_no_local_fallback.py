@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 from conftest import MINIMAL_SPEC
 from sqlmodel import Session, select
-from test_land_conflict_round import Env, git
+from test_land_conflict_round import LANDED, Env, git
 from test_pod_executor import FakeKube
 from test_pod_headless import LocalPodKube, needs_setsid
 from test_review_session import (
@@ -517,6 +517,52 @@ def test_a_changing_error_text_is_noted_once(tmp_path, monkeypatch, local):
 
     assert local == []
     assert _shown(r).count("waiting for a worker pod: ") == 1
+
+
+def test_a_conflict_round_reads_the_target_after_the_pod_wait(
+    tmp_path, monkeypatch, local, land_calls
+):
+    """The target moves while the round waits: base, ids and merge stay one tip."""
+    kube = ScriptedKube([(0, _result("VERDICT: APPROVED"))], node="dev1")
+    env = _conflict_env(tmp_path, monkeypatch, kube)
+    _claude(monkeypatch, env.runner)
+    env.main_commit("b.txt", "b changed on main\n")
+    assert env.conflict(["a.txt"])
+    second = "0123456789abcdef0123456789abcdef"
+    real_prepare = pods.PodExecutor.prepare
+    real_sync = runner.StoryRunner._sync_push_root
+    moved: list[str] = []
+    prepared: list[bool] = []
+    synced_after_prepare: list[bool] = []
+
+    def prepare(ex):
+        if not moved:
+            (env.repo / "c.txt").write_text("c changed during the wait\n")
+            git(env.repo, "commit", "-qam", f"story {second}: coder output")
+            moved.append(git(env.repo, "rev-parse", "HEAD").strip())
+            real_prepare(ex)
+            prepared.append(True)
+        else:
+            real_prepare(ex)
+
+    def sync(self, *args):
+        synced_after_prepare.append(bool(prepared))
+        real_sync(self, *args)
+
+    monkeypatch.setattr(pods.PodExecutor, "prepare", prepare)
+    monkeypatch.setattr(runner.StoryRunner, "_sync_push_root", sync)
+
+    _round(env)
+
+    merged = git(env.wt, "rev-parse", "HEAD^2").strip()
+    assert [merged] == moved
+    (take_in,) = [e for e in _events(env.runner, env.sid) if "base_ref_to" in e]
+    assert (env.story().base_ref, take_in["base_ref_to"]) == (merged, merged)
+    (note,) = env.round_notes()
+    assert note["outcome"] == "re-landing", note["park_reason"]
+    assert set(note["landed_ids"]) == {LANDED, second}
+    assert synced_after_prepare[0] is True
+    assert local == [] and len(land_calls) == 1
 
 
 @pytest.mark.parametrize("pod", ["first", "replacement"])

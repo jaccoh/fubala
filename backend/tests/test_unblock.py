@@ -2,6 +2,7 @@
 (app/unblock.py). Each test names the DONE site it drives."""
 
 import json
+import re
 import threading
 
 import pytest
@@ -10,6 +11,7 @@ from headless_helpers import (
     use_script_fake,
     wait_for_status,
 )
+from sqlalchemy import event
 from sqlmodel import Session, select
 from test_delivery_push import ScriptedGW
 from test_failed_lane import (
@@ -248,3 +250,138 @@ def test_boot_sweep_resumes_grandchild_regardless_of_order(client):
     unblock.sweep_resumable(engine)
     assert _state(engine, child)[0] == "queued"
     assert _state(engine, grand)[0] == "queued"
+
+
+def _hold_scheduler(client, monkeypatch) -> None:
+    ticked = threading.Event()
+
+    async def _idle_tick(max_parallel):
+        ticked.set()
+
+    monkeypatch.setattr(client.app.state.story_runner, "_tick", _idle_tick)
+    assert ticked.wait(5), "stubbed scheduler tick was never observed"
+
+
+def _scan_by_live_dependents(client, engine):
+    dep = _add(engine, "dep", StoryStatus.FAILED)
+    child = _add(engine, "c", StoryStatus.QUEUED, [dep])
+
+    def run():
+        with Session(engine) as db:
+            assert [s.id for s in unblock.live_dependents(db, {dep})] == [child]
+
+    return run
+
+
+def _scan_by_prep_approve(client, engine):
+    prep = _add(engine, "prep", StoryStatus.HUMAN_REVIEW, kind=StoryKind.PREP, spec="s")
+    _add(engine, "c", StoryStatus.BACKLOG, [prep])
+
+    def run():
+        res = client.post(f"/api/v1/stories/{prep}/approve", json={"by": "t"})
+        assert res.status_code == 200, res.text
+
+    return run
+
+
+def _scan_by_cascade_restore(client, engine):
+    dep = _add(engine, "dep", StoryStatus.FAILED, kind=StoryKind.INFO, spec="s")
+    child = _add(engine, "c", StoryStatus.FAILED, [dep], error="dependency failed: dep")
+    with Session(engine) as db:
+        data = json.dumps({"from": "queued", "to": "failed"})
+        db.add(StoryEvent(story_id=child, kind="status", data=data))
+        db.commit()
+
+    def run():
+        res = client.post(f"/api/v1/stories/{dep}/retry", json={"stage": "human_review"})
+        assert res.status_code == 200, res.text
+        assert _state(engine, child)[0] == "queued"
+
+    return run
+
+
+def _scan_by_create_block_children(client, engine):
+    prep = _add(engine, "prep", StoryStatus.BACKLOG, kind=StoryKind.PREP)
+    _add(engine, "c", StoryStatus.BACKLOG, [prep])
+    runner = client.app.state.story_runner
+    return lambda: runner._create_block_children(prep, StoryKind.PREP, "text")
+
+
+def _scan_by_child_section(client, engine):
+    prep = _add(engine, "prep", StoryStatus.BACKLOG, kind=StoryKind.PREP)
+    child = _add(engine, "c", StoryStatus.BACKLOG, [prep])
+    runner = client.app.state.story_runner
+
+    def run():
+        assert f"- {child}: c" in runner._with_child_section(prep, StoryKind.PREP, "text")
+
+    return run
+
+
+@pytest.mark.parametrize(
+    "place",
+    [
+        _scan_by_live_dependents,
+        _scan_by_prep_approve,
+        _scan_by_cascade_restore,
+        _scan_by_create_block_children,
+        _scan_by_child_section,
+    ],
+)
+def test_dependency_scan_reads_no_long_text_column(client, monkeypatch, place):
+    _hold_scheduler(client, monkeypatch)
+    engine = client.app.state.engine
+    run = place(client, engine)
+    statements = []
+
+    def record(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        run()
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    scans = [
+        s
+        for s in statements
+        if s.startswith("SELECT") and re.search(r"FROM stories\b", s) and "WHERE" not in s
+    ]
+    assert scans
+    long_text = re.compile(r"stories\.(description|acceptance|spec|code_diff)\b")
+    assert not [m.group(0) for s in scans for m in long_text.finditer(s)]
+
+
+def test_child_order_is_insertion_order_and_live_dependents_sorts_by_id(client, monkeypatch):
+    _hold_scheduler(client, monkeypatch)
+    engine = client.app.state.engine
+    prep = _add(engine, "prep", StoryStatus.BACKLOG, kind=StoryKind.PREP)
+    ids = ["c" * 32, "b" * 32, "a" * 32]
+    for sid in ids:
+        _add(engine, sid[0], StoryStatus.BACKLOG, [prep], id=sid)
+    section = client.app.state.story_runner._with_child_section(prep, StoryKind.PREP, "text")
+    assert re.findall(r"^- (\w+):", section, flags=re.MULTILINE) == ids
+    with Session(engine) as db:
+        assert [s.id for s in unblock.live_dependents(db, {prep})] == sorted(ids)
+
+
+def test_dependency_on_a_longer_id_is_no_dependent_of_its_prefix(client, monkeypatch):
+    _hold_scheduler(client, monkeypatch)
+    engine = client.app.state.engine
+    child = _add(engine, "c", StoryStatus.BACKLOG, ["abcd"])
+    with Session(engine) as db:
+        assert unblock.dependent_ids(db, {"abc"}) == []
+        assert unblock.dependent_ids(db, {"abcd"}) == [child]
+
+
+def test_live_dependents_rows_can_be_changed(client, monkeypatch):
+    _hold_scheduler(client, monkeypatch)
+    engine = client.app.state.engine
+    child = _add(engine, "c", StoryStatus.BACKLOG, ["dep"])
+    with Session(engine) as db:
+        [story] = unblock.live_dependents(db, {"dep"})
+        story.title = "changed"
+        db.add(story)
+        db.commit()
+    with Session(engine) as db:
+        assert db.get(Story, child).title == "changed"

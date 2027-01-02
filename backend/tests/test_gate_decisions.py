@@ -20,9 +20,18 @@ from app import mcp_tools
 from app.auth import token_hash
 from app.db import session_scope
 from app.main import create_app
-from app.models import HumanToken, Story, StoryEvent, StoryKind, StoryStatus, utcnow
+from app.models import (
+    HumanToken,
+    Project,
+    Story,
+    StoryEvent,
+    StoryKind,
+    StoryStatus,
+    utcnow,
+)
+from app.routers import stories
 from app.runner import StoryRunner
-from app.settings_store import set_api_token
+from app.settings_store import save_settings, set_api_token
 
 LEGACY = "fubal_legacy"
 HUMAN = "fubal_human"
@@ -33,6 +42,12 @@ HUMAN_H = {"Authorization": f"Bearer {HUMAN}"}
 def add_human_token(engine) -> None:
     with session_scope(engine) as db:
         db.add(HumanToken(label="alex", token_hash=token_hash(HUMAN), hint="uman"))
+
+
+def drop_human_tokens(c) -> None:
+    with session_scope(c.app.state.engine) as db:
+        for row in db.exec(select(HumanToken)).all():
+            db.delete(row)
 
 
 @pytest.fixture
@@ -151,8 +166,44 @@ def test_reject_and_retry(client, headers, expected):
     assert recorded(client, queued) == []
 
 
+@pytest.mark.parametrize("base_ref", [None, "abc"], ids=["spec", "code"])
+def test_reject_commits_the_reason_with_the_status(client, monkeypatch, base_ref):
+    sid = new_story(client, base_ref=base_ref)
+    publish = stories.bus.publish
+    snapshots = []
+
+    def spy(kind, data):
+        story = data.get("story") or {}
+        if story.get("id") == sid and story.get("status") == StoryStatus.QUEUED:
+            # a second session sees only what is committed by now
+            with Session(client.app.state.engine) as db:
+                rows = db.exec(
+                    select(StoryEvent).where(StoryEvent.story_id == sid).order_by(StoryEvent.id)
+                ).all()
+                snapshots.append([(e.kind, json.loads(e.data)) for e in rows])
+        publish(kind, data)
+
+    monkeypatch.setattr(stories.bus, "publish", spy)
+    res = post(client, sid, "reject", AGENT_H, reason="not this", by="bo")
+    assert res.status_code == 200, res.text
+    assert len(snapshots) == 1
+    (events,) = snapshots
+    assert "gate_decision" in [kind for kind, _ in events]
+    notes = [i for i, (kind, data) in enumerate(events) if kind == "note" and "reason" in data]
+    assert len(notes) == 1, events
+    (at,) = notes
+    assert events[at][1] == {"reason": "not this", "by": "bo"}
+    markers = [i for i, (_, data) in enumerate(events) if data.get("code_reject")]
+    if base_ref:
+        assert markers == [at - 1]
+        marker = events[at - 1][1]
+        assert (marker["gate"], marker["by"]) == ("code", "bo")
+    else:
+        assert markers == []
+
+
 @pytest.mark.parametrize("headers,expected", ROLES)
-def test_override_and_discard(client, guard_world, headers, expected):
+def test_override_records_the_role(client, guard_world, headers, expected):
     sid = seed(client, guard_world[0])
     with session_scope(client.app.state.engine) as db:
         db.get(Story, sid).verify_result = json.dumps({"passed": False, "attempts": 1})
@@ -167,16 +218,105 @@ def test_override_and_discard(client, guard_world, headers, expected):
     (row,) = decided(client, sid)
     assert row["text"].endswith(", verify overridden, review skipped")
 
-    other = seed(client, guard_world[0])
-    commit_file(wt_of(guard_world, other), "feature.txt")
-    res = post(client, other, "discard", headers, by="boss", reason="old")
-    if res.status_code != 200:  # unmerged code: a human or the coordinator
-        res = post(client, other, "discard", HUMAN_H, by="boss", reason="old")
-        expected = ("human", "alex")
-    assert res.status_code == 200, res.text
-    assert who(client, other) == expected
-    (discard,) = client.get(f"/api/v1/stories/{other}/discards", headers=AGENT_H).json()
+
+@pytest.mark.parametrize(
+    "headers,by,status,expected",
+    [
+        (AGENT_H, "other", 403, None),
+        (AGENT_H, "boss", 200, ("agent", None)),
+        (HUMAN_H, "other", 200, ("human", "alex")),
+        (AGENT_H, "other", 200, ("legacy", None)),
+    ],
+    ids=["agent", "coordinator", "human", "legacy"],
+)
+def test_discard_of_unmerged_code_per_role(client, guard_world, headers, by, status, expected):
+    if expected == ("legacy", None):
+        drop_human_tokens(client)
+    sid = seed(client, guard_world[0], work=False)
+    commit_file(wt_of(guard_world, sid), "feature.txt")
+    with session_scope(client.app.state.engine) as db:
+        db.get(Project, db.get(Story, sid).project_id).coordinator = "boss"
+    res = post(client, sid, "discard", headers, by=by, reason="old")
+    assert res.status_code == status, res.text
+    discards = client.get(f"/api/v1/stories/{sid}/discards", headers=AGENT_H).json()
+    if expected is None:
+        assert recorded(client, sid) == [] and discards == []
+        return
+    assert who(client, sid) == expected
+    (discard,) = discards
     assert discard["actor_role"] == expected[0]
+
+
+def test_legacy_approval_wording(client):
+    drop_human_tokens(client)
+    sid = new_story(client)
+    assert post(client, sid, "approve", AGENT_H).status_code == 200
+    (row,) = decided(client, sid)
+    assert row["text"] == "approved by local (shared token, no owner token set)"
+
+
+@pytest.mark.parametrize(
+    "verb,status,body",
+    [
+        ("discard", StoryStatus.HUMAN_REVIEW, {"by": "boss"}),
+        ("retry", StoryStatus.FAILED, {"stage": "human_review"}),
+    ],
+)
+def test_a_secret_in_the_reason_is_redacted(client, verb, status, body):
+    secret = "sk-ant-abcdefgh12345678ijkl"
+    sid = new_story(client, status, base_ref="abc")
+    res = post(client, sid, verb, HUMAN_H, reason=f"leaked {secret}", **body)
+    assert res.status_code == 200, res.text
+    with Session(client.app.state.engine) as db:
+        rows = db.exec(select(StoryEvent.data).where(StoryEvent.story_id == sid)).all()
+    assert all(secret not in data for data in rows)
+    decisions = decided(client, sid)
+    assert secret not in json.dumps(decisions)
+    (row,) = decisions
+    assert row["reason"] == "leaked [REDACTED:anthropic-key]"
+
+
+def test_reject_clears_the_approver(client):
+    save_settings(client.app.state.engine, {"write_tools_enabled": True})
+    sid = new_story(client, kind=StoryKind.CODE)
+    assert post(client, sid, "approve", AGENT_H).status_code == 200
+    with session_scope(client.app.state.engine) as db:
+        story = db.get(Story, sid)
+        assert story.approved_by
+        story.status = StoryStatus.HUMAN_REVIEW
+    assert post(client, sid, "reject", AGENT_H, reason="no").status_code == 200
+    with Session(client.app.state.engine) as db:
+        assert db.get(Story, sid).approved_by is None
+
+
+@pytest.mark.parametrize("headers,expected", ROLES)
+@pytest.mark.parametrize(
+    "tool,args,status",
+    [
+        ("reject_story", {"reason": "no"}, StoryStatus.HUMAN_REVIEW),
+        ("discard_story", {"by": "boss"}, StoryStatus.HUMAN_REVIEW),
+        ("retry_story", {"stage": "human_review"}, StoryStatus.FAILED),
+    ],
+)
+def test_mcp_gate_tools_record_the_role(client, headers, expected, tool, args, status):
+    sid = new_story(client, status, base_ref="abc")
+    token = headers["Authorization"].split()[1]
+    call(client, tool, {"story_id": sid, **args}, bearer=token)
+    assert who(client, sid) == expected
+
+
+@pytest.mark.parametrize("headers,expected", ROLES)
+def test_mcp_force_merge_records_every_member(tmp_path, monkeypatch, headers, expected):
+    with train_env(tmp_path, monkeypatch) as (t, server, sids, batch):
+        set_api_token(t.client.app.state.engine, LEGACY)
+        add_human_token(t.client.app.state.engine)
+        _ci(t, batch, {"ci / test": "success"})
+        args = {"project_id": t.project_id, "batch_id": batch["id"], "by": "ops", "reason": "r"}
+        token = headers["Authorization"].split()[1]
+        call(t.client, "force_merge_train_batch", args, bearer=token)
+        for sid in sids:
+            forced = [d for d in recorded(t.client, sid) if d["decision"] == "force_merge"]
+            assert [(d["actor_role"], d.get("actor_label")) for d in forced] == [expected]
 
 
 def test_a_green_approve_does_not_claim_an_override(client, guard_world):

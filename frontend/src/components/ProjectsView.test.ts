@@ -210,3 +210,13 @@ describe("ProjectCard post-merge result and landing pause", () => {
     expect(errors).toEqual([detail]);
   });
 });
+
+describe("ProjectCard verify command", () => {
+  const line = "No verify command: the automatic code gate leaves every code story to a human.";
+
+  it("shows the line only when verify_command_set is false", () => {
+    expect(render(project({ verify_command_set: false }))).toContain(line);
+    expect(render(project({ verify_command_set: true }))).not.toContain(line);
+    expect(render(project({}))).not.toContain(line);
+  });
+});

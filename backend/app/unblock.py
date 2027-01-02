@@ -17,6 +17,7 @@ from sqlalchemy.engine import Engine
 from sqlmodel import Session, select
 
 from .db import session_scope
+from .event_data import read_event_data
 from .events import bus
 from .models import Story, StoryEvent, StoryStatus, utcnow
 
@@ -31,22 +32,26 @@ _STILL_BAD = (
 )
 
 
-def event_data(event: StoryEvent) -> dict:
-    """Parsed `data` JSON of an event; junk (or a non-object payload) parses
-    to {} so a malformed row can never crash a restore decision."""
-    try:
-        parsed = json.loads(event.data or "{}")
-    except ValueError:
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
-
-
 def depends_on(story: Story) -> list[str]:
+    return _parse_depends_on(story.depends_on)
+
+
+def _parse_depends_on(raw: str | None) -> list[str]:
     try:
-        parsed = json.loads(story.depends_on or "[]")
+        parsed = json.loads(raw or "[]")
     except ValueError:
         return []
     return [d for d in parsed if isinstance(d, str)] if isinstance(parsed, list) else []
+
+
+def dependent_ids(db: Session, story_ids: set[str]) -> list[str]:
+    """Ids (in scan order) of the stories that depend on any of `story_ids`.
+
+    Reads only id and depends_on and parses the JSON in Python: a SQL substring
+    match would give false hits on id prefixes.
+    """
+    rows = db.exec(select(Story.id, Story.depends_on)).all()
+    return [sid for sid, raw in rows if story_ids & set(_parse_depends_on(raw))]
 
 
 def live_dependents(
@@ -57,18 +62,19 @@ def live_dependents(
     exclude: set[str] = frozenset(),
 ) -> list[Story]:
     """Stories (sorted by id) that depend on any of `story_ids` and are not done or superseded."""
+    ids = [i for i in dependent_ids(db, story_ids) if i not in exclude]
+    if not ids:
+        return []
     return sorted(
         (
             s
-            for s in db.exec(select(Story)).all()
-            if s.id not in exclude
-            and s.status not in (StoryStatus.DONE, StoryStatus.SUPERSEDED)
+            for s in db.exec(select(Story).where(Story.id.in_(ids))).all()
+            if s.status not in (StoryStatus.DONE, StoryStatus.SUPERSEDED)
             and not (
                 skip_cancelled
                 and s.status == StoryStatus.FAILED
                 and (s.error or "").startswith("cancelled by ")
             )
-            and story_ids & set(depends_on(s))
         ),
         key=lambda s: s.id,
     )
@@ -81,7 +87,7 @@ def _block_event(db: Session, dependent: Story) -> dict | None:
         .order_by(StoryEvent.id.desc())
     ).all()
     for event in events:
-        data = event_data(event)
+        data = read_event_data(event.data)
         if data.get("to") == StoryStatus.BLOCKED:
             return data
     return None
@@ -121,7 +127,8 @@ def _resume(db: Session, dependent: Story, target: str, note: str) -> dict[str, 
             data=json.dumps({"from": StoryStatus.BLOCKED, "to": target, "resumed": True}),
         )
     )
-    db.add(StoryEvent(story_id=dependent.id, kind="note", data=json.dumps({"reason": note})))
+    data = {"feedback": False, "reason": note}
+    db.add(StoryEvent(story_id=dependent.id, kind="note", data=json.dumps(data)))
     return story_payload(dependent)
 
 

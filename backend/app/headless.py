@@ -32,6 +32,7 @@ land in an event, log or note.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import queue
@@ -46,7 +47,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import code_graph, procs
@@ -96,6 +97,8 @@ STREAM_TEXT_CAP = 2000
 STREAM_INPUT_CAP = 160
 # the event excerpt inside an unexplained-exit reason
 CRASH_EXCERPT_CAP = 300
+# kill, pkill or killall as a whole word: not `--kill-after`, not `skill`
+KILL_COMMAND_RE = re.compile(r"(?<![\w-])(?:kill|pkill|killall)(?![\w-])")
 # how far back the transcript fallback looks for a flagged API error
 TRANSCRIPT_TAIL_LINES = 20
 
@@ -495,16 +498,14 @@ def build_prompt(
     return "\n".join(parts)
 
 
-def child_argv(
-    prompt: str, config: HeadlessConfig, resume_session_id: str | None = None
-) -> list[str]:
+def child_argv(config: HeadlessConfig, resume_session_id: str | None = None) -> list[str]:
     """The exact argv the CLI is invoked with (stream-json + verbose for the
     live watch, AskUserQuestion disallowed so the child can never block on a
-    question nobody answers)."""
+    question nobody answers). The prompt goes on stdin: a command line that
+    holds story text can be matched by the coder's own `ps | grep | kill`."""
     argv = [
         CLAUDE_BIN,
         "-p",
-        prompt,
         "--output-format",
         "stream-json",
         "--verbose",
@@ -524,6 +525,20 @@ def child_argv(
     for add_dir in config.add_dirs:
         argv += ["--add-dir", add_dir]
     return argv
+
+
+def _prompt_file(prompt: str) -> IO[bytes]:
+    """The prompt as an unnamed temp file, rewound, for the CLI's stdin. A
+    file, not a pipe: complete before launch, and it cannot block."""
+    handle = tempfile.TemporaryFile()
+    try:
+        handle.write(prompt.encode())
+        handle.seek(0)
+    except OSError:
+        with contextlib.suppress(OSError):
+            handle.close()
+        raise
+    return handle
 
 
 def _kill_process_group(pid: int) -> None:
@@ -1050,6 +1065,29 @@ def _event_excerpt(event: dict[str, Any], secrets: tuple[str, ...]) -> str:
     return _clip(_redact(text, secrets).strip(), CRASH_EXCERPT_CAP)
 
 
+def _self_kill_hint(stream: StreamReader) -> str | None:
+    """The hint for a signal exit whose last tool call was a kill command
+    (a guess: the command may have matched the CLI itself)."""
+    for event in reversed(stream.events):
+        message = event.get("message")
+        if not isinstance(message, dict):
+            continue
+        for block in reversed(list(_content_blocks(message))):
+            if block.get("type") != "tool_use":
+                continue
+            raw = block.get("input")
+            command = raw.get("command") if isinstance(raw, dict) else None
+            if (
+                block.get("name") != "Bash"
+                or not isinstance(command, str)
+                or not KILL_COMMAND_RE.search(command)
+            ):
+                return None
+            command = _clip(_redact(command, stream.secrets), CRASH_EXCERPT_CAP)
+            return f"the run probably ended its own process: {command}"
+    return None
+
+
 def _crash_reason(
     exit_code: int | None, stderr_tail: str, stream: StreamReader, duration_ms: int
 ) -> str:
@@ -1083,6 +1121,9 @@ def _crash_reason(
     else:
         parts.append("no stream events")
     parts.append(f"stderr: {stderr_tail}" if stderr_tail else "stderr empty")
+    # SIGTERM / SIGKILL, as a shell status or as Popen's negative code
+    if exit_code in (143, 137, -15, -9) and (hint := _self_kill_hint(stream)):
+        parts.insert(0, hint)
     return f"{head}: " + "; ".join(parts)
 
 
@@ -1420,7 +1461,7 @@ def run_code_stage(
         )
     env = _child_env(config)
     env["CLAUDE_CONFIG_DIR"] = str(config_dir)
-    argv = child_argv(prompt, config, resume_session_id)
+    argv = child_argv(config, resume_session_id)
     finished = False
     transcript_path: Path | None = None
     stderr = ""
@@ -1431,14 +1472,24 @@ def run_code_stage(
         # own session + Popen+register under the module lock (app.procs): the
         # tree is killable by cancel/stop and the /proc sweep, and can never
         # be swept between its first /proc appearance and its registration
-        child, pgid = procs.popen(
-            argv,
-            story_id=story_id,
-            cwd=str(worktree),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
+        try:
+            prompt_file = _prompt_file(prompt)
+        except OSError as e:
+            return HeadlessOutcome(
+                outcome="fix",
+                reason=f"the prompt could not be written: {e}",
+                duration_ms=int((time.monotonic() - started) * 1000),
+            )
+        with prompt_file:
+            child, pgid = procs.popen(
+                argv,
+                story_id=story_id,
+                cwd=str(worktree),
+                env=env,
+                stdin=prompt_file,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
         child_pgid = pgid
         try:
             # stdout is the stream-json channel; read it line by line so the

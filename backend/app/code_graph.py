@@ -69,7 +69,11 @@ POD_DATA_DIR = "/tmp/code-graph"
 SUBCOMMANDS = ("build", "update", "detect-changes", "impact", "mcp")
 
 REPORT_CAP = 12000
-UNAVAILABLE = "impact report unavailable"
+UNAVAILABLE = "impact report missing"
+# the pod prints the report on one line; pods.MAX_OUTPUT keeps only the tail
+POD_REPORT_CAP = 200_000
+# exit codes of the failed steps of pod_impact_command
+POD_STEP_EXITS = {"build": 11, "update": 12, "detect-changes": 13}
 
 
 def graph_dir(story_id: str) -> Path:
@@ -348,16 +352,49 @@ def load(name):
         return {}
 
 
+def pick(item, *keys):
+    return {k: item[k] for k in keys if k in item}
+
+
+# only what render_report uses, so the line stays under POD_REPORT_CAP
 changes, impact = load("changes.json"), load("impact.json")
-callers = {}
-for f in (changes.get("changed_functions") or [])[:60]:
-    if isinstance(f, dict) and not f.get("is_test"):
-        qn = str(f.get("qualified_name", ""))
-        try:
-            callers[qn] = _callers(d + "/graph.db", qn)[:30]
-        except Exception:
-            callers[qn] = []
-print(json.dumps({"changes": changes, "impact": impact, "callers": callers}))
+functions, callers = [], {}
+if changes:
+    functions = [
+        pick(f, "name", "qualified_name", "file_path", "line_start")
+        for f in changes.get("changed_functions") or []
+        if isinstance(f, dict) and not f.get("is_test")
+    ][:60]
+    flows = [
+        pick(f, "name", "criticality")
+        for f in (changes.get("affected_flows") or [])[:20]
+        if isinstance(f, dict)
+    ]
+    changes = {"changed_functions": functions, "affected_flows": flows}
+if impact:
+    impact = {
+        "summary": str(impact.get("summary") or "")[:REPORT_CAP],
+        "impacted_files": (impact.get("impacted_files") or [])[:30],
+    }
+for f in functions:
+    qn = str(f.get("qualified_name", ""))
+    try:
+        callers[qn] = _callers(d + "/graph.db", qn)[:30]
+    except Exception:
+        callers[qn] = []
+
+
+def dump():
+    names = [str(f.get("qualified_name", "")) for f in functions]
+    kept = {qn: callers[qn] for qn in names}
+    return json.dumps({"changes": changes, "impact": impact, "callers": kept})
+
+
+out = dump()
+while functions and len(out) > POD_REPORT_CAP:
+    functions.pop()
+    out = dump()
+print(out)
 """
 
 
@@ -373,49 +410,89 @@ def pod_impact_command(repo_dir: str, base_ref: str) -> str:
 
     d = POD_DATA_DIR
     py = "from __future__ import annotations\nimport sqlite3\n" + inspect.getsource(_callers)
+    py += f"REPORT_CAP = {REPORT_CAP}\nPOD_REPORT_CAP = {POD_REPORT_CAP}\n"
     py = py + "\n" + _POD_REPORT_PY
     base = ("--base", base_ref)
     steps = [
         f"mkdir -p {d}",
         f"export CRG_DATA_DIR={d} CRG_HOME={d}/_home",
-        f"{cmd('build', limit=POD_BUILD_TIMEOUT)} >/dev/null 2>&1 || exit 1",
-        f"{cmd('update', *base, limit=REPORT_TIMEOUT)} >/dev/null 2>&1 || exit 1",
+        f"{cmd('build', limit=POD_BUILD_TIMEOUT)} >/dev/null 2>&1 "
+        f"|| exit {POD_STEP_EXITS['build']}",
+        f"{cmd('update', *base, limit=REPORT_TIMEOUT)} >/dev/null 2>&1 "
+        f"|| exit {POD_STEP_EXITS['update']}",
         f"{cmd('detect-changes', *base, limit=REPORT_TIMEOUT)} "
-        f">{d}/changes.json 2>/dev/null || exit 1",
+        f">{d}/changes.json 2>/dev/null || exit {POD_STEP_EXITS['detect-changes']}",
         f"{cmd('impact', *base, limit=REPORT_TIMEOUT)} >{d}/impact.json 2>/dev/null || true",
         f"python3 -I -c {shlex.quote(py)} {d}",
     ]
     return "\n".join(steps)
 
 
-def parse_pod_impact(out: str, repo_dir: str) -> str | None:
-    """The report from `pod_impact_command` output (its last JSON line), or
-    None. Fails open."""
+def pod_exit_reason(rc: int) -> str:
+    """Why `pod_impact_command` gave no report, from its exit code."""
+    if rc == 124:
+        return "the pod command timed out"
+    for step, code in POD_STEP_EXITS.items():
+        if rc == code:
+            return f"the {step} step failed or timed out in the pod"
+    return f"the pod command exited with code {rc}"
+
+
+def _find_pod_report(out: str) -> tuple[dict[str, Any] | None, bool]:
+    """(report, saw_empty). Lines starting with `{`, last to first; on each the
+    consecutive JSON values from the line start, up to the first non-JSON text.
+    Only a top-level non-empty `changes` counts, never a nested fragment."""
+    decoder = json.JSONDecoder()
+    saw_empty = False
+    for line in reversed((out or "").splitlines()):
+        line = line.strip()
+        pos = 0
+        while line.startswith("{") and pos < len(line):
+            try:
+                data, end = decoder.raw_decode(line, pos)
+            except (ValueError, RecursionError):
+                break
+            if isinstance(data, dict) and "changes" in data:
+                if isinstance(data["changes"], dict) and data["changes"]:
+                    return data, saw_empty
+                saw_empty = True
+            pos = len(line) - len(line[end:].lstrip())
+    return None, saw_empty
+
+
+def parse_pod_impact(out: str, repo_dir: str) -> tuple[str | None, str | None]:
+    """`(report, reason)` from `pod_impact_command` output, exactly one of them
+    None. The reason is fixed text plus numbers, never pod output. Fails open."""
     try:
-        lines = [ln.strip() for ln in (out or "").splitlines() if ln.strip().startswith("{")]
-        if not lines:
-            return None
-        data = json.loads(lines[-1])
-        changes = data.get("changes")
-        if not isinstance(changes, dict) or not changes:
-            return None
+        data, saw_empty = _find_pod_report(out)
+        if data is None:
+            reason = (
+                "the pod report has empty changes"
+                if saw_empty
+                else f"no report found in {len(out or '')} characters of pod output"
+            )
+            log.warning("code graph pod report: %s", reason)
+            return None, reason
         impact = data.get("impact")
         table = data.get("callers") if isinstance(data.get("callers"), dict) else {}
-        return render_report(
-            changes,
+        report = render_report(
+            data["changes"],
             impact if isinstance(impact, dict) and impact else None,
             lambda qn: [(str(n), str(f), bool(c)) for n, f, c in table.get(qn) or []],
             Path(repo_dir),
         )
+        return report, None
     except Exception:  # noqa: BLE001 - fail open
-        log.warning("code graph pod report unparseable", exc_info=True)
-        return None
+        reason = "the pod report could not be rendered"
+        log.warning("code graph pod report: %s", reason, exc_info=True)
+        return None, reason
 
 
-def report_section(report: str | None) -> str:
+def report_section(report: str | None, reason: str | None = None) -> str:
     """The review-prompt section: always fenced (impact output is data)."""
     if not report:
-        return f"## Impact report\n{UNAVAILABLE}"
+        missing = f"{UNAVAILABLE}: {reason}" if reason else UNAVAILABLE
+        return f"## Impact report\n{missing}"
     fence = "```"
     while fence in report:
         fence += "`"

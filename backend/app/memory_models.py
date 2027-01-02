@@ -105,7 +105,8 @@ memory_texts = Table(
 memory_captures = Table(
     "memory_captures",
     memory_metadata,
-    Column("event_key", String, primary_key=True),  # story_event:<id> | epic_event:<id>
+    # story_event:<id> | epic_event:<id> | brief:<project_id>:<kind>:<hash>
+    Column("event_key", String, primary_key=True),
     Column("moment", String, nullable=False),
     Column("fact_id", String, index=True),
     Column("skipped", String),  # secret | duplicate

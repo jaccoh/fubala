@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 from datetime import UTC, date, datetime, timedelta
 
 import anyio
@@ -12,7 +13,7 @@ from mcp.client import Client
 from sqlalchemy import select
 from sqlmodel import Session
 
-from app import memory_batch, memory_brief, memory_capture
+from app import guardrails, memory_batch, memory_brief, memory_capture
 from app.main import create_app
 from app.mcp_tools import build_mcp_server
 from app.memory_models import (
@@ -167,6 +168,22 @@ def test_preview_counts_every_line_and_writes_nothing(client):
     assert _memory(client) == [[], [], [], []]
 
 
+def test_a_deep_indented_fence_is_not_placed(client):
+    block = ["    ```sh", "    make deploy", "    - not a rule", "    ```"]
+    shallow = ["```", "    ```", "still inside", "```"]
+    body = "\n".join(
+        ["## Owner rules", "- Deploys run from a script:", "  - like this:", *block]
+        + ["- Backups run every night.", *shallow, "- Logs are kept."]
+    )
+    _brief(client, body)
+    data = _migrate(client, "preview").json()
+    assert [n["text"] for n in data["not_placed"]] == [x.strip() for x in block + shallow]
+    lines = data["lines"]
+    parts = ("fact", "hand_written", "skipped", "not_placed")
+    assert sum(lines[k] for k in parts) == lines["total"]
+    assert lines["fact"] == 4 and data["facts"]["owner_rule"] == 3
+
+
 def test_apply_stores_candidates_once_and_new_lines_later(client, caplog):
     _brief(client, FIRST, at=datetime(2025, 12, 5, tzinfo=UTC))
     _brief(client, BRIEF, version=2)
@@ -234,6 +251,44 @@ def test_apply_stores_candidates_once_and_new_lines_later(client, caplog):
 )
 def test_dates(value, expected):
     assert memory_brief.first_date(value, date(2026, 12, 20)) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("the owner said “ship on Monday”", "ship on Monday"),
+        (
+            'the owner said “ship on Monday” and "never on Friday"',
+            "ship on Monday | never on Friday",
+        ),
+    ],
+)
+def test_quotes(value, expected):
+    assert memory_brief.quotes(value, "owner") == expected
+
+
+def test_a_custom_owner_name_marks_the_quote(client):
+    text = 'Marc said "no releases on Sunday".'
+    res = client.patch("/api/v1/settings", json={"owner_name": "Marc"})
+    assert res.status_code == 200, res.text
+    _brief(client, f"## Owner rules\n- {text}\n")
+    assert _migrate(client).status_code == 200
+    assert _fact(client, "Marc said")["doc"]["source"]["quote"] == "no releases on Sunday"
+    assert memory_brief.quotes(text, "owner") is None
+
+
+def test_a_secret_only_in_the_joined_item_is_skipped(client, monkeypatch):
+    invented = (re.compile(r"zorblat [0-9]{8}"), "[REDACTED:zorblat]")
+    patterns = [*guardrails.SECRET_PATTERNS, invented]
+    monkeypatch.setattr(guardrails, "SECRET_PATTERNS", patterns)
+    monkeypatch.setattr(memory_brief, "SECRET_PATTERNS", patterns)
+    body = "## Owner rules\n- The door opens with zorblat\n  12345678 at night.\n"
+    assert memory_brief.secret_lines(body) == set()
+    _brief(client, body)
+    res = _migrate(client, "preview")
+    assert res.status_code == 200, res.text
+    assert res.json()["skipped"] == [{"section": "Owner rules", "line": n} for n in (2, 3)]
+    assert "12345678" not in res.text
 
 
 def test_the_list_and_accept(client):
@@ -309,6 +364,21 @@ def test_replace_hint(client):
     (newer,) = [line for line in lines if line.startswith(f"- {new}")]
     assert newer.endswith(f"seems to replace {old}")
     assert not any("seems to replace" in line for line in lines if line != newer)
+
+
+def test_replace_hint_to_a_current_rule(client):
+    _brief(client, "## Owner rules\n- 1 Dec backups run every night\n")
+    _migrate(client)
+    old = _fact(client, "1 Dec")["id"]
+    # a dated rule without a quote is listed as an incident: name it to accept it
+    assert _accept(client, _rules(client)["list_id"], also_accept=[old]).status_code == 200
+    assert _fact(client, "1 Dec")["state"] == "current"
+    _brief(client, "## Owner rules\n- 9 Dec backups run every hour\n", version=2)
+    _migrate(client)
+    new = _fact(client, "9 Dec")["id"]
+    lines = _rules(client)["markdown"].splitlines()
+    (newer,) = [line for line in lines if line.startswith(f"- {new}")]
+    assert newer.endswith(f"seems to replace {old}")
 
 
 def test_only_a_human_or_the_coordinator_writes(client):

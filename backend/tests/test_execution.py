@@ -911,6 +911,7 @@ def test_missing_verdict_twice_rejects_at_human_gate(tmp_path, monkeypatch, lega
             if e["kind"] == "note"
         ]
         assert {
+            "feedback": False,
             "reason": "code review produced no verdict",
             "by": "code-reviewer",
         } in notes, f"missing no-verdict note, got: {notes}"

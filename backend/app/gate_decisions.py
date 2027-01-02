@@ -10,6 +10,7 @@ from typing import Any
 from sqlmodel import Session, select
 
 from .event_data import read_event_data
+from .guardrails import redact_secrets
 from .models import StoryEvent, StoryStatus
 from .schemas import as_utc_iso
 
@@ -45,7 +46,7 @@ def record(
         "gate": gate,
         "by": by,
         **actor,
-        "reason": reason,
+        "reason": redact_secrets(reason) if reason else reason,
         "override_verify": override_verify,
         "review_skipped": review_skipped,
     }

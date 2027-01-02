@@ -2,6 +2,18 @@
 
 Setup and operations detail, moved from the front page [README](../README.md) without changes.
 
+## Database
+
+A server uses **Postgres**: set `FUBALA_DATABASE_URL` to a `postgresql://` URL
+(it wins over `FUBALA_DATABASE_PATH`). The server needs `max_connections` >= 100.
+
+SQLite is only for tests and a local try, such as the quickstart below. It runs
+without the memory.
+
+The schema is brought up to date at start, in numbered steps recorded in
+`schema_migrations`. On Postgres each step is one transaction; a failing step
+stops the start with its number and name.
+
 ## Quickstart
 
 Prerequisites: Python 3.14+, Node 20+, [`uv`](https://docs.astral.sh/uv/).
@@ -28,7 +40,13 @@ database keeps its settings.
    make backend
    ```
 
-2. Issue the first human token (the secret works once):
+   Note the generated value (`echo "$FUBALA_OWNER_BOOTSTRAP"` before
+   `make backend`); step 2 needs it.
+
+2. Issue the first human token (the secret works once). Run this in a second
+   terminal, and first export the same value there
+   (`export FUBALA_OWNER_BOOTSTRAP=<the value from step 1>`); do not generate
+   a new one:
 
    ```sh
    curl -s http://localhost:8000/api/v1/auth/bootstrap \
@@ -61,7 +79,7 @@ Every spec, review and code session runs through Claude Code headless (the
 Providers live in the database and are managed from the **Providers** page:
 click **+ Add provider**, pick a preset, and adjust the name, slug, base URL
 or key. Models can be added and removed, each with a **cost tier** ($/$$/$$$).
-Keys entered in the UI are stored locally in SQLite (self-hosted tradeoff).
+Keys entered in the UI are stored in the database (self-hosted tradeoff).
 Rows of removed provider kinds are disabled, not deleted, so old story model
 ids still display.
 
@@ -232,7 +250,8 @@ AI review, the gates and landing are Fubala's own.
   `echo` is the test provider.
 - Per phase you choose the model and the `--effort` level in Settings →
   Application (`spec_model`, `review_model`, `spec_effort`, `code_effort`,
-  `review_effort`).
+  `review_effort`). `review_model_alternative` (API or MCP only) is used for a
+  code review whose reviewer is the model that wrote the code.
 - Bounded by `headless_timeout_seconds` (default 2400). With worker pods
   enabled (`run_executor`, `FUBALA_WORKER_IMAGE_REPO`, `worker_image`) the run
   happens in a per-story pod instead of the server's own container.
@@ -246,14 +265,16 @@ installs it for the non-root runtime user.
 
 ### Where runs execute (`run_executor`)
 
-- `in_process` (the default): the coder, verify and review run as processes of
+- `in_process`: the coder, verify and review run as processes of
   the Fubala server. In-process means that AI-written code runs on that machine
   with the server user's rights: it can read and change whatever that user can.
   Choose it for local development only. The server logs a warning at start.
 - `verify`: verify runs happen in worker pods; the coder still runs in the
   server process with the server user's rights. When no pod can be had, verify
   runs in-process.
-- `pod`: spec, coder, verify and review runs happen in worker pods. Without a
+- `pod` (the default for a new install; an existing database keeps its
+  setting, `in_process` if never set): spec, coder, verify and review runs
+  happen in worker pods. Without a
   usable pod a run **waits** (the story shows the reason) and retries by itself;
   it never starts on the server. A waiting review keeps its stage and its work.
 
@@ -413,8 +434,10 @@ tokens in the settings store or env, never in the repo.
 ## Worker pod quota preflight
 
 Before creating a worker pod, Fubala reads the namespace ResourceQuota with a named `get`
-(never `list`). A pod the quota would refuse is not created: the story is requeued with
-`waiting: namespace quota full (...)`. If the quota cannot be read, the old Pending wait runs.
+(never `list`). A pod the quota would refuse is not created. Without a test slot, the story is
+requeued with `waiting: namespace quota full (...)` (a story in `ai_review` keeps its status and
+is retried). With a test slot, it parks: it keeps its status and place, gives the slot up, and
+tries again until there is room. If the quota cannot be read, the old Pending wait runs.
 The fubala-namespace worker Role:
 
 ```yaml

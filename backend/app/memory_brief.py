@@ -27,6 +27,7 @@ REPLACE_OVERLAP = 0.3  # Jaccard word overlap for "seems to replace"
 
 _SUBHEADING = re.compile(r"^\s{0,3}#{3,6}(\s|$)")
 _RULER = re.compile(r"^\s{0,3}([-*_])(\s*\1){2,}\s*$")
+_DEEP_FENCE = re.compile(r"^\s*(?:`{3,}[^`]*$|~~~)")  # a fence at any indent
 _MARKER = re.compile(r"^(?:[-*+]|\d{1,9}[.)])(?:\s+|$)")
 _PREFIX = re.compile(r"^(rule|non-goal|status|next):\s*", re.IGNORECASE)
 
@@ -75,7 +76,8 @@ def split(body: str) -> tuple[list[Item], list[tuple[int, str, str]]]:
     other: list[tuple[int, str, str]] = []
     section, found = "", None
     current: Item | None = None
-    fence = blank = False
+    closers: tuple[re.Pattern, ...] = ()  # what closes the open fence
+    blank = False
 
     def close() -> None:
         nonlocal current
@@ -97,11 +99,17 @@ def split(body: str) -> tuple[list[Item], list[tuple[int, str, str]]]:
             blank = True
             continue
         after_blank, blank = blank, False
-        if _FENCE.match(line):
-            fence = not fence
+        if closers:
+            if any(pattern.match(line) for pattern in closers):
+                closers = ()
             put(number)
             continue
-        if fence:
+        if _FENCE.match(line):
+            closers = (_FENCE,)
+            put(number)
+            continue
+        if _DEEP_FENCE.match(line):
+            closers = (_FENCE, _DEEP_FENCE)
             put(number)
             continue
         heading = _SECTION_HEADING.match(line)

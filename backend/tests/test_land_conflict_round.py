@@ -1303,6 +1303,29 @@ def test_a_large_resolution_parks_without_a_review(tmp_path, monkeypatch, land_c
     )
 
 
+def test_a_large_story_diff_is_truncated_and_reviewed(tmp_path, monkeypatch, land_calls):
+    env = Env(tmp_path)
+    (env.wt / "a.txt").write_text("ONE\ntwo\nthree\n" + _big_text("story"))
+    workspaces.commit(str(env.repo), env.sid, f"story {env.sid}: coder output")
+    env.main_commit("a.txt", "uno\ntwo\nthree\n")
+    resolved = "ONE and uno\ntwo\nthree\n" + _big_text("story")
+    stub_coder(monkeypatch, env, {"a.txt": resolved}, [])
+    env.conflict(["a.txt"])
+
+    env.run()
+
+    assert env.story().error is None
+    assert len(land_calls) == 1
+    (call,) = env.gateway.calls
+    prompt = call["messages"][-1]["content"]
+    story_diff, resolution = prompt.split("## Committed resolution", 1)
+    assert "[... truncated ...]" in story_diff
+    assert "story line 1999" not in story_diff
+    assert "+ONE and uno" in resolution
+    assert "[... truncated ...]" not in resolution
+    assert len(_review_delta(env)) < CONFLICT_REVIEW_MAX_DIFF_CHARS
+
+
 def test_clean_merge_is_reviewed_with_an_empty_delta(tmp_path, land_calls):
     env = Env(tmp_path)
     env.main_commit("b.txt", "b changed on main\n")
@@ -1338,7 +1361,10 @@ def test_rerun_after_the_merge_commit_still_reviews_the_resolution(
     assert len(prompts) == 1
     assert len(land_calls) == 1
     (call,) = env.gateway.calls
-    assert "+ONE and uno" in call["messages"][-1]["content"]
+    prompt = call["messages"][-1]["content"]
+    assert "committed unchanged" not in prompt
+    _, resolution = prompt.split("## Committed resolution", 1)
+    assert "+ONE and uno" in resolution
 
 
 # ---- the old head's CI run --------------------------------------------------
@@ -1409,6 +1435,35 @@ def test_round_waits_for_the_run_of_the_remote_head(tmp_path, monkeypatch, land_
     assert len(land_calls) == 1
 
 
+def break_get_url(monkeypatch, failures: int = 10**6) -> list[int]:
+    """The next `failures` `remote get-url origin` calls fail; returns the hits."""
+    real, hits = workspaces._git, []
+
+    def fake(root, *args, **kwargs):
+        if args == ("remote", "get-url", "origin") and len(hits) < failures:
+            hits.append(1)
+            raise workspaces.WorkspaceError("git failed: timed out")
+        return real(root, *args, **kwargs)
+
+    monkeypatch.setattr(workspaces, "_git", fake)
+    return hits
+
+
+def test_unreadable_origin_still_waits_for_the_remote_head(tmp_path, monkeypatch, land_calls):
+    env, polls = _pr_env(tmp_path, monkeypatch, ["completed"], land_calls, pushed_sha=None)
+    bare = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+    git(env.repo, "remote", "add", "origin", str(bare))
+    head = git(env.wt, "rev-parse", "HEAD").strip()
+    git(env.wt, "push", "-q", "origin", f"HEAD:refs/heads/fubala/{env.sid}")
+    hits = break_get_url(monkeypatch, 1)
+
+    asyncio.run(env.runner._wait_for_old_run(env.sid, str(env.repo), None))
+
+    assert hits
+    assert polls == [(head, 0)]
+
+
 def test_round_pushes_at_the_wait_cap_and_says_so(tmp_path, monkeypatch, land_calls):
     assert runner_module.CONFLICT_ROUND_RUN_WAIT_CAP_S == 7200
     monkeypatch.setattr(runner_module, "CONFLICT_ROUND_RUN_WAIT_CAP_S", 0)
@@ -1452,3 +1507,23 @@ def test_a_round_waiting_past_the_verify_cap_is_not_parked(tmp_path, monkeypatch
 
     assert env.story().status == StoryStatus.LANDING
     assert env.round_notes() == []
+
+
+def test_unreadable_origin_parks_the_round_and_lands_nothing(tmp_path, monkeypatch, land_calls):
+    env = Env(tmp_path, delivery="push")
+    bare = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+    git(env.repo, "remote", "add", "origin", str(bare))
+    env.main_commit("b.txt", "b changed on main\n")
+    assert env.conflict(["a.txt"])
+    head = git(env.wt, "rev-parse", "HEAD")
+    hits = break_get_url(monkeypatch, 1)
+
+    asyncio.run(env.runner._run_conflict_round(env.sid))
+
+    assert hits
+    story = env.story()
+    assert story.status == StoryStatus.HUMAN_REVIEW
+    assert "cannot tell whether origin exists: git failed: timed out" in story.error
+    assert land_calls == []
+    assert git(env.wt, "rev-parse", "HEAD") == head

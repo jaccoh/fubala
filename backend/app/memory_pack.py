@@ -75,6 +75,14 @@ def flat(value) -> str:
     return " ".join(str(value).split())
 
 
+def _presented(row, partners: dict) -> dict:
+    return {
+        **memory.present(row),
+        "created_at": row["created_at"],
+        "contradicts": partners.get(row["id"], []),
+    }
+
+
 def select_facts(conn: Connection, project_id: str | None, epic_id: str | None) -> list[dict]:
     c = memory_facts.c
     scopes = [c.scope == "general"]
@@ -87,12 +95,7 @@ def select_facts(conn: Connection, project_id: str | None, epic_id: str | None) 
     )
     partners = memory_contradictions.partners(conn)
     return [
-        {
-            **memory.present(row),
-            "created_at": row["created_at"],
-            "landing": row["landing"],
-            "contradicts": partners.get(row["id"], []),
-        }
+        {**_presented(row, partners), "landing": row["landing"]}
         for row in conn.execute(query).mappings()
     ]
 
@@ -123,9 +126,7 @@ def epic_facts(conn: Connection, project_id: str | None, epic_id: str | None) ->
     partners = memory_contradictions.partners(conn)
     return [
         {
-            **memory.present(row),
-            "created_at": row["created_at"],
-            "contradicts": partners.get(row["id"], []),
+            **_presented(row, partners),
             "epic": {
                 "id": row["epic_id"],
                 "title": row["epic_title"],
